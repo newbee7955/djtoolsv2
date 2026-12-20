@@ -1,0 +1,22 @@
+{
+  "version": "Doujiao2-Preview8",
+  "views": {
+    "markdown-editor": 2025.172,
+    "dev-toys": 1780.404,
+    "settings": 770.584,
+    "knowledge-base": 934.412,
+    "file-workspace": 812.888
+  },
+  "first_check_ms": 50.939,
+  "before": {
+    "processes": 12,
+    "private_mib": 220.0,
+    "ws_mib": 355.171875
+  },
+  "after": {
+    "processes": 12,
+    "private_mib": 219.93359375,
+    "ws_mib": 355.11328125
+  },
+  "second_check_ms": 68.827
+}

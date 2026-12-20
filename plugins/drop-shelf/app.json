@@ -1,0 +1,26 @@
+{
+  "api": 3,
+  "id": "drop-shelf",
+  "title": "文件暂存岛",
+  "version": "2.10.0",
+  "summary": "将文件、图片和文本拖入可停靠的浮窗，拖出、复制路径或打包导出。",
+  "order": 12,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "drop-shelf",
+  "keywords": [
+    "zhuomianwenjianzancundao",
+    "wenjianzancundao",
+    "zancundao",
+    "wjzcd",
+    "zcd",
+    "浮窗",
+    "暂存岛",
+    "拖拽",
+    "收纳",
+    "ZIP"
+  ]
+}

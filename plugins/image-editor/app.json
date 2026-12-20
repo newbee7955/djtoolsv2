@@ -1,0 +1,42 @@
+{
+  "api": 3,
+  "id": "image-editor",
+  "title": "图片编辑器",
+  "version": "2.10.0",
+  "summary": "框选时直接标注、打码、贴图和复制，支持粘贴、裁剪与本地图库。",
+  "order": 11,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "image-editor",
+  "keywords": [
+    "qingliangtupianbianji",
+    "tupianbianjiqi",
+    "tpbjq",
+    "tpbj",
+    "图片编辑器",
+    "截图",
+    "标注",
+    "贴图",
+    "马赛克",
+    "裁剪",
+    "画布"
+  ],
+  "actions": [
+    {
+      "title": "划选截图",
+      "keywords": [
+        "jietu",
+        "jt",
+        "截图",
+        "Alt A",
+        "Ctrl Shift A"
+      ],
+      "args": [
+        "--signal=capture"
+      ]
+    }
+  ]
+}

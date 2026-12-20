@@ -1,0 +1,16 @@
+/target/
+/dist/
+/build/
+*.pdb
+*.exe
+*.djp
+*.key
+*.log
+*.sqlite*
+/native/target/
+*.djn
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.env
+.env.*

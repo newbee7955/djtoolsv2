@@ -1,0 +1,12 @@
+[package]
+name = "dj-dev-toys"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[features]
+candidate = []
+
+[dependencies]
+dj-devtools-engine = { path = "engine" }
+dj-plugin-sdk.workspace = true

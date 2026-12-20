@@ -1,0 +1,12 @@
+[package]
+name="dj-gpui"
+version="1.0.0"
+edition="2021"
+publish=false
+
+[lib]
+name="dj_gpui_v1"
+crate-type=["dylib"]
+
+[dependencies]
+gpui-kit={version="=1.0.0", default-features=false,features=["gpui-pre","component","assets"]}

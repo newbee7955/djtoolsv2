@@ -1,0 +1,472 @@
+#![windows_subsystem = "windows"]
+#[path = "../center.rs"]
+mod center;
+use anyhow::{bail, ensure, Context, Result};
+use dj_native::{profile_dir, public_key, Action, App, Store, PROFILE};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn find(name: &str) -> HWND {
+    unsafe { FindWindowW(wide(name).as_ptr(), std::ptr::null()) }
+}
+struct Host {
+    profile: String,
+    store: Store,
+    base: PathBuf,
+    ui: dj_native::UiSession,
+}
+impl Host {
+    fn catalog(&self) -> PathBuf {
+        self.base.join("plugins")
+    }
+    fn handle(&self, id: &str) -> HWND {
+        find(&format!("Doujiao2.Native.{}.{}", self.profile, id))
+    }
+    fn runtime(&self, app: &App) -> Result<Option<PathBuf>> {
+        match &app.runtime {
+            Some(r) => {
+                let start = std::time::Instant::now();
+                let result = self.ui.resolve(r)?;
+                dj_native::timing::record(&self.profile, "runtime", start);
+                Ok(Some(result))
+            }
+            None => Ok(None),
+        }
+    }
+    fn command(&self, id: &str) -> Result<Command> {
+        self.prepare(id, |_| Ok(()))
+    }
+    fn prepare(&self, id: &str, stage: impl Fn(u8) -> Result<()>) -> Result<Command> {
+        stage(1)?;
+        let start = std::time::Instant::now();
+        let image = self.store.entry(id)?;
+        dj_native::timing::record(&self.profile, "plugin_check", start);
+        let mut c = Command::new(&image);
+        stage(2)?;
+        let rt = self.runtime(&self.store.list()?.get(id).context("未安装插件")?.current)?;
+        c.env_remove("DOUJIAO_UI");
+        if let Some(engine) = rt {
+            c.env("DOUJIAO_UI", engine);
+        }
+        c.current_dir(image.parent().unwrap())
+            .arg("--profile")
+            .arg(&self.profile)
+            .env("DOUJIAO_HOST", env::current_exe()?)
+            .env(
+                "DOUJIAO_HOST_VERSION",
+                include_str!("../../../release-version.txt").trim(),
+            )
+            .env("DOUJIAO_PROFILE", &self.profile)
+            .env("DOUJIAO_ID", id)
+            .env("DOUJIAO_DOCK", id);
+        Ok(c)
+    }
+    fn launch(&self, id: &str, args: &[String]) -> Result<()> {
+        self.launch_tracked(id, args, |_| Ok(()))
+    }
+    fn launch_tracked(
+        &self,
+        id: &str,
+        args: &[String],
+        stage: impl Fn(u8) -> Result<()>,
+    ) -> Result<()> {
+        let command = &mut self.prepare(id, &stage)?;
+        stage(3)?;
+        // An existing, verified controller can open or focus its own view.
+        // Preserve the normal delivery path for ingest, links and other arguments.
+        if args.is_empty() {
+            let handle = self.handle(id);
+            if !handle.is_null() && center::activate_controller(handle, command.get_program()) {
+                return stage(4);
+            }
+        }
+        let start = std::time::Instant::now();
+        command.args(args).spawn().context("插件启动失败")?;
+        dj_native::timing::record(&self.profile, "controller_spawn", start);
+        stage(4)
+    }
+    fn start_services(&self) -> Result<()> {
+        let image = self.base.join("dj-services.exe");
+        if !image.exists() && !self.store.list()?.contains_key(dj_native::SETTINGS) {
+            return Ok(());
+        }
+        if self.handle(dj_native::SERVICES).is_null() {
+            let _pin = dj_native::release_file(&self.base, "dj-services.exe", &public_key()?)?;
+            Command::new(image)
+                .current_dir(&self.base)
+                .env("DOUJIAO_PROFILE", &self.profile)
+                .env("DOUJIAO_HOST", env::current_exe()?)
+                .env(
+                    "DOUJIAO_HOST_VERSION",
+                    include_str!("../../../release-version.txt").trim(),
+                )
+                .env("DOUJIAO_MANAGER_PID", std::process::id().to_string())
+                .spawn()
+                .context("公共服务启动失败")?;
+        }
+        Ok(())
+    }
+    fn start_background(&self, foreground: &[String]) -> Result<()> {
+        let services = self.start_services();
+        for s in self.store.list()?.values().filter(|s| {
+            s.enabled
+                && s.current.background
+                && !foreground.contains(&s.current.id)
+                && !dj_native::system_plugin(&s.current.id)
+        }) {
+            if self.handle(&s.current.id).is_null() {
+                if let Err(e) = self.launch(&s.current.id, &["--hidden".into()]) {
+                    center::alert(&format!("{} 无法启动\n{e:#}", s.current.title))
+                }
+            }
+        }
+        services
+    }
+    fn stop(&self, id: &str) -> Result<()> {
+        let w = self.handle(id);
+        if w.is_null() {
+            return Ok(());
+        }
+        unsafe { PostMessageW(w, WM_CLOSE, 0, 0) };
+        for _ in 0..60 {
+            if self.handle(id).is_null() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(45))
+        }
+        bail!("请先处理插件窗口中未保存的内容并关闭该窗口，然后重试")
+    }
+    fn install(&self, p: &Path, expected: Option<&App>) -> Result<()> {
+        let app = self.store.inspect(p)?;
+        ensure!(
+            expected.is_none_or(|e| e == &app),
+            "安装文件已改变，请重新选择"
+        );
+        let runtime = self.runtime(&app)?;
+        self.store.install_validated(p, Some(&app), |exe| {
+            // Reject broken packages while the previous application is still open.
+            let mut prepare = Command::new(exe);
+            prepare.env_remove("DOUJIAO_UI");
+            if let Some(path) = &runtime {
+                prepare.env("DOUJIAO_UI", path);
+            }
+            let mut child = prepare
+                .arg(if app.api == 3 {
+                    "--check-ui"
+                } else {
+                    "--check"
+                })
+                .arg("--profile")
+                .arg(&self.profile)
+                .env("DOUJIAO_PROFILE", &self.profile)
+                .env("DOUJIAO_ID", &app.id)
+                .env("DOUJIAO_HOST", env::current_exe()?)
+                .env(
+                    "DOUJIAO_HOST_VERSION",
+                    include_str!("../../../release-version.txt").trim(),
+                )
+                .current_dir(exe.parent().unwrap())
+                .spawn()
+                .context("插件预检未能启动")?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(45);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    ensure!(status.success(), "插件自检失败，现有版本未切换");
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("插件自检超时，现有版本未切换")
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.stop(&app.id)
+        })?;
+        Ok(())
+    }
+    fn change(&self, id: &str, a: Action) -> Result<()> {
+        dj_native::check_action(id, &a)?;
+        if matches!(a, Action::Rollback | Action::Enable) {
+            let idx = self.store.list()?;
+            let slot = idx.get(id).context("插件未安装")?;
+            self.runtime(if matches!(a, Action::Rollback) {
+                slot.previous.as_ref().context("没有上一个版本")?
+            } else {
+                &slot.current
+            })?;
+        }
+        self.stop(id)?;
+        if matches!(a, Action::Disable | Action::Remove)
+            && self.store.list()?.get(id).is_some_and(|s| {
+                s.enabled && s.current.background && !dj_native::system_plugin(&s.current.id)
+            })
+        {
+            if let Ok(mut command) = self.command(id) {
+                ensure!(
+                    command.arg("--deactivate").status()?.success(),
+                    "插件未能移除系统集成，操作已取消"
+                );
+            }
+        }
+        self.store.change(id, a)
+    }
+    fn initialize(&self) -> Result<()> {
+        let existing = self.store.list()?;
+        let first = !self.store.initialized();
+        let marker = profile_dir(&self.profile)?
+            .join("native-v1")
+            .join("bundles-2.6");
+        // A successful import is remembered independently of apps.json so a
+        // subsequent uninstall is never undone on the next launch.
+        let introduce = first || !marker.exists();
+        let media_marker = marker.with_file_name("bundles-2.8");
+        let add_media = first || !media_marker.exists();
+        if existing
+            .get(dj_native::SETTINGS)
+            .is_some_and(|s| !s.enabled)
+        {
+            self.store.change(dj_native::SETTINGS, Action::Enable)?;
+        }
+        // Use only the versions shipped for known built-ins. Never adopt an
+        // arbitrary upgrade candidate from the external plugin catalog.
+        let bundled = |id: &str| match id {
+            "samba-manager" | "markdown-editor" | "remote-assist" | "clipboard-history"
+            | "video-downloader" | "knowledge-base" | "object-storage" | "file-workspace"
+            | "time-album" | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer"
+            | "screen-recorder" | "settings" | "dev-toys" => "2.10.0",
+            _ => "",
+        };
+        let upgrade = |s: &dj_native::Slot| {
+            let Ok(current) = semver::Version::parse(&s.current.version) else {
+                return false;
+            };
+            current.major == 2
+                && current.minor >= 4
+                && semver::Version::parse(bundled(&s.current.id))
+                    .is_ok_and(|target| current.cmp_precedence(&target).is_lt())
+                && s.previous.as_ref().is_none_or(|old| {
+                    semver::Version::parse(&old.version)
+                        .is_ok_and(|prev| prev.cmp_precedence(&current).is_lt())
+                })
+        };
+        if !introduce
+            && !add_media
+            && existing.contains_key(dj_native::SETTINGS)
+            && !existing.values().any(upgrade)
+        {
+            return Ok(());
+        }
+        let mut packages = self.store.available(&self.catalog())?;
+        packages.retain(|(a, _)| {
+            if first {
+                return true;
+            }
+            match existing.get(&a.id) {
+                Some(slot) => a.version == bundled(&a.id) && upgrade(slot),
+                None => {
+                    dj_native::system_plugin(&a.id)
+                        || (add_media
+                            && a.version == bundled(&a.id)
+                            && matches!(
+                                a.id.as_str(),
+                                "remote-assist"
+                                    | "video-analyzer"
+                                    | "object-storage"
+                                    | "screen-recorder"
+                            ))
+                        || (introduce
+                            && matches!(
+                                a.id.as_str(),
+                                "clipboard-history"
+                                    | "lan-transfer"
+                                    | "image-editor"
+                                    | "drop-shelf"
+                            ))
+                }
+            }
+        });
+        for (a, _) in &packages {
+            self.runtime(a)?;
+        }
+        for (a, p) in packages {
+            self.store.install_checked(&p, Some(&a))?;
+        }
+        if add_media && self.store.initialized() {
+            std::fs::write(media_marker, b"2.8.0")?;
+        }
+        if introduce && self.store.initialized() {
+            std::fs::write(marker, b"2.6.0")?;
+        }
+        Ok(())
+    }
+    fn verify(&self) -> Result<()> {
+        if self.store.list()?.contains_key(dj_native::SETTINGS) {
+            dj_native::release_file(&self.base, "dj-services.exe", &public_key()?)?;
+            dj_native::release_file(&self.base, "dj-core.exe", &public_key()?)?;
+        }
+        for s in self.store.list()?.values().filter(|s| s.enabled) {
+            self.runtime(&s.current)?;
+            self.store.entry(&s.current.id)?;
+        }
+        Ok(())
+    }
+}
+fn run() -> Result<()> {
+    let mut args = env::args().skip(1).filter(|a| a != "--batch").peekable();
+    let profile = if args.peek().is_some_and(|a| a == "--profile") {
+        args.next();
+        args.next().context("缺少配置名")?
+    } else {
+        PROFILE.into()
+    };
+    let root = profile_dir(&profile)?;
+    let base = env::current_exe()?.parent().unwrap().to_owned();
+    let host = Host {
+        store: Store::new(root, public_key()?),
+        profile,
+        ui: dj_native::UiSession::new(base.join("runtime"), public_key()?),
+        base,
+    };
+    let op = args.next().unwrap_or_default();
+    let mut arg = || args.peek().cloned().context("缺少插件或文件参数");
+    match op.as_str() {
+        "--list" => {
+            println!("{}", serde_json::to_string_pretty(&host.store.list()?)?);
+            Ok(())
+        }
+        "--init" => host.initialize(),
+        "--verify" => host.verify(),
+        "--install" | "--upgrade" => host.install(Path::new(&arg()?), None),
+        "--enable" => host.change(&arg()?, Action::Enable),
+        "--disable" => host.change(&arg()?, Action::Disable),
+        "--rollback" => host.change(&arg()?, Action::Rollback),
+        "--uninstall" => host.change(&arg()?, Action::Remove),
+        "--open" => {
+            let id = args.next().context("缺少插件号")?;
+            let more = args.collect::<Vec<String>>();
+            ensure!(
+                more.iter()
+                    .all(|s| s.starts_with("--kb-ingest=") || s == "--receive" || s == "--ask"),
+                "不支持的插件参数"
+            );
+            manager(host, true, Some((id, more)), false)
+        }
+        "--check-app" | "--check-ui" => {
+            let id = arg()?;
+            ensure!(
+                host.command(&id)?
+                    .arg(if op == "--check-ui" {
+                        "--check-ui"
+                    } else {
+                        "--check"
+                    })
+                    .status()?
+                    .success(),
+                "插件自检失败"
+            );
+            Ok(())
+        }
+        "--stop" => host.stop(&arg()?),
+        "--self-test" => {
+            let tmp = tempfile::tempdir()?;
+            for (a, file) in host.store.available(&host.catalog())? {
+                let store = Store::new(tmp.path().join(&a.id), public_key()?);
+                host.runtime(&a)?;
+                store.install(&file)?;
+                store.entry(&a.id)?;
+                if dj_native::system_plugin(&a.id) {
+                    ensure!(store.change(&a.id, Action::Disable).is_err());
+                    ensure!(store.change(&a.id, Action::Remove).is_err());
+                    store.entry(&a.id)?;
+                    continue;
+                }
+                store.change(&a.id, Action::Disable)?;
+                ensure!(store.entry(&a.id).is_err());
+                store.change(&a.id, Action::Enable)?;
+                store.change(&a.id, Action::Remove)?;
+                ensure!(store.list()?.is_empty());
+            }
+            Ok(())
+        }
+        "--after-exit" => {
+            let _image = dj_native::release_file(&host.base, "dj-core.exe", &public_key()?)?;
+            let _services = dj_native::release_file(&host.base, "dj-services.exe", &public_key()?)?;
+            let old = find(&format!("Doujiao2.Manager.{}", host.profile));
+            if !old.is_null() {
+                center::request_exit(old)?;
+                for _ in 0..1200 {
+                    if unsafe { IsWindow(old) } == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                ensure!(
+                    unsafe { IsWindow(old) } == 0,
+                    "旧版本仍在运行，切换已取消。保存工作并退出后可从新目录启动。"
+                );
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            manager(host, false, None, true)
+        }
+        "--hidden" | "" | "--center" => manager(host, op == "--hidden", None, op == "--center"),
+        _ => bail!("未知参数"),
+    }
+}
+fn main() {
+    if let Err(err) = run() {
+        if env::args().any(|s| s == "--batch") {
+            eprintln!("{err:#}");
+        } else {
+            center::alert(&format!("{err:#}"))
+        }
+        std::process::exit(1)
+    }
+}
+
+fn manager(
+    host: Host,
+    hidden: bool,
+    request: Option<(String, Vec<String>)>,
+    center: bool,
+) -> Result<()> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = format!("Doujiao2.Manager.{}", host.profile);
+    let id = wide(&format!("Local\\{name}"));
+    let lock = unsafe { CreateMutexW(std::ptr::null(), 0, id.as_ptr()) };
+    let exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+    ensure!(!lock.is_null(), "插件中心单实例锁不可用");
+    let _mutex = unsafe { OwnedHandle::from_raw_handle(lock) };
+    if exists {
+        if hidden && request.is_none() {
+            return Ok(());
+        }
+        for _ in 0..200 {
+            let other = find(&name);
+            if !other.is_null() {
+                if let Some((ref id, ref args)) = request {
+                    return host.launch(id, args);
+                }
+                unsafe {
+                    PostMessageW(other, WM_APP + 2, center as usize, 0);
+                    SetForegroundWindow(other);
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50))
+        }
+        bail!("插件中心正在初始化，请稍候")
+    }
+    let begin = std::time::Instant::now();
+    host.initialize()?;
+    dj_native::timing::record(&host.profile, "initialize", begin);
+    center::run(host, &name, hidden, request)
+}

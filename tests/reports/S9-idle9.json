@@ -1,0 +1,379 @@
+{
+  "version": "Doujiao2-Preview9",
+  "views": {
+    "markdown-editor": 1699.645,
+    "dev-toys": 1538.381,
+    "settings": 609.238,
+    "knowledge-base": 445.979,
+    "file-workspace": 689.038
+  },
+  "first_check_ms": 83.354,
+  "before": {
+    "processes": 12,
+    "private_mib": 219.72265625,
+    "ws_mib": 350.9921875
+  },
+  "after": {
+    "processes": 8,
+    "private_mib": 216.26953125,
+    "ws_mib": 326.74609375
+  },
+  "second_check_ms": 265.902,
+  "events": [
+    {
+      "offset_us": 0,
+      "stage": "runtime",
+      "elapsed_us": 47141
+    },
+    {
+      "offset_us": 626,
+      "stage": "runtime",
+      "elapsed_us": 180
+    },
+    {
+      "offset_us": 1528,
+      "stage": "runtime",
+      "elapsed_us": 380
+    },
+    {
+      "offset_us": 1989,
+      "stage": "runtime",
+      "elapsed_us": 153
+    },
+    {
+      "offset_us": 2367,
+      "stage": "runtime",
+      "elapsed_us": 140
+    },
+    {
+      "offset_us": 351903,
+      "stage": "initialize",
+      "elapsed_us": 107
+    },
+    {
+      "offset_us": 377247,
+      "stage": "catalog",
+      "elapsed_us": 12526
+    },
+    {
+      "offset_us": 407216,
+      "stage": "shell_present",
+      "elapsed_us": 42496
+    },
+    {
+      "offset_us": 809701,
+      "stage": "plugin_check",
+      "elapsed_us": 401474
+    },
+    {
+      "offset_us": 867025,
+      "stage": "runtime",
+      "elapsed_us": 56727
+    },
+    {
+      "offset_us": 1394888,
+      "stage": "plugin_check",
+      "elapsed_us": 21753
+    },
+    {
+      "offset_us": 1395979,
+      "stage": "runtime",
+      "elapsed_us": 255
+    },
+    {
+      "offset_us": 1851649,
+      "stage": "controller_spawn",
+      "elapsed_us": 984135
+    },
+    {
+      "offset_us": 1874085,
+      "stage": "plugin_check",
+      "elapsed_us": 21922
+    },
+    {
+      "offset_us": 1875489,
+      "stage": "runtime",
+      "elapsed_us": 283
+    },
+    {
+      "offset_us": 2608006,
+      "stage": "controller_spawn",
+      "elapsed_us": 1211499
+    },
+    {
+      "offset_us": 2644782,
+      "stage": "services",
+      "elapsed_us": 20187
+    },
+    {
+      "offset_us": 2655252,
+      "stage": "renderer_spawn",
+      "elapsed_us": 10066
+    },
+    {
+      "offset_us": 2721943,
+      "stage": "view_check_load",
+      "elapsed_us": 54049
+    },
+    {
+      "offset_us": 2946411,
+      "stage": "gpui_init",
+      "elapsed_us": 223998
+    },
+    {
+      "offset_us": 2969088,
+      "stage": "gpui_view",
+      "elapsed_us": 246674
+    },
+    {
+      "offset_us": 3002309,
+      "stage": "runtime",
+      "elapsed_us": 406
+    },
+    {
+      "offset_us": 3005032,
+      "stage": "window_attach",
+      "elapsed_us": 35174
+    },
+    {
+      "offset_us": 3055057,
+      "stage": "initial_state",
+      "elapsed_us": 85753
+    },
+    {
+      "offset_us": 3286915,
+      "stage": "controller_spawn",
+      "elapsed_us": 1410902
+    },
+    {
+      "offset_us": 3287362,
+      "stage": "background_dispatch",
+      "elapsed_us": 2879455
+    },
+    {
+      "offset_us": 3927851,
+      "stage": "worker_install_check",
+      "elapsed_us": 176654
+    },
+    {
+      "offset_us": 4170204,
+      "stage": "worker_start",
+      "elapsed_us": 241761
+    },
+    {
+      "offset_us": 5212778,
+      "stage": "plugin_check",
+      "elapsed_us": 11045
+    },
+    {
+      "offset_us": 5213549,
+      "stage": "runtime",
+      "elapsed_us": 210
+    },
+    {
+      "offset_us": 5473292,
+      "stage": "controller_spawn",
+      "elapsed_us": 254806
+    },
+    {
+      "offset_us": 5502772,
+      "stage": "renderer_spawn",
+      "elapsed_us": 12261
+    },
+    {
+      "offset_us": 6414238,
+      "stage": "initial_state",
+      "elapsed_us": 910745
+    },
+    {
+      "offset_us": 6629539,
+      "stage": "gpui_init",
+      "elapsed_us": 215047
+    },
+    {
+      "offset_us": 6656260,
+      "stage": "gpui_view",
+      "elapsed_us": 241767
+    },
+    {
+      "offset_us": 6679287,
+      "stage": "runtime",
+      "elapsed_us": 184
+    },
+    {
+      "offset_us": 6681557,
+      "stage": "window_attach",
+      "elapsed_us": 24676
+    },
+    {
+      "offset_us": 7903238,
+      "stage": "plugin_check",
+      "elapsed_us": 21002
+    },
+    {
+      "offset_us": 7904541,
+      "stage": "runtime",
+      "elapsed_us": 446
+    },
+    {
+      "offset_us": 7918545,
+      "stage": "services",
+      "elapsed_us": 11867
+    },
+    {
+      "offset_us": 7932694,
+      "stage": "renderer_spawn",
+      "elapsed_us": 13547
+    },
+    {
+      "offset_us": 8021552,
+      "stage": "view_check_load",
+      "elapsed_us": 73431
+    },
+    {
+      "offset_us": 8342132,
+      "stage": "gpui_init",
+      "elapsed_us": 319742
+    },
+    {
+      "offset_us": 8380280,
+      "stage": "gpui_view",
+      "elapsed_us": 357890
+    },
+    {
+      "offset_us": 8421478,
+      "stage": "runtime",
+      "elapsed_us": 356
+    },
+    {
+      "offset_us": 8426391,
+      "stage": "window_attach",
+      "elapsed_us": 45049
+    },
+    {
+      "offset_us": 8528385,
+      "stage": "initial_state",
+      "elapsed_us": 147979
+    },
+    {
+      "offset_us": 18697956,
+      "stage": "idle_worker_release",
+      "elapsed_us": 7385
+    },
+    {
+      "offset_us": 20447349,
+      "stage": "idle_worker_release",
+      "elapsed_us": 7044
+    },
+    {
+      "offset_us": 24383019,
+      "stage": "worker_start",
+      "elapsed_us": 192266
+    },
+    {
+      "offset_us": 25985582,
+      "stage": "plugin_check",
+      "elapsed_us": 28046
+    },
+    {
+      "offset_us": 25986765,
+      "stage": "runtime",
+      "elapsed_us": 216
+    },
+    {
+      "offset_us": 25995500,
+      "stage": "services",
+      "elapsed_us": 7369
+    },
+    {
+      "offset_us": 26006690,
+      "stage": "renderer_spawn",
+      "elapsed_us": 10623
+    },
+    {
+      "offset_us": 26079511,
+      "stage": "view_check_load",
+      "elapsed_us": 59339
+    },
+    {
+      "offset_us": 26279393,
+      "stage": "gpui_init",
+      "elapsed_us": 199021
+    },
+    {
+      "offset_us": 26301357,
+      "stage": "gpui_view",
+      "elapsed_us": 220985
+    },
+    {
+      "offset_us": 26302195,
+      "stage": "initial_state",
+      "elapsed_us": 737
+    },
+    {
+      "offset_us": 26342483,
+      "stage": "runtime",
+      "elapsed_us": 223
+    },
+    {
+      "offset_us": 26345294,
+      "stage": "window_attach",
+      "elapsed_us": 43353
+    },
+    {
+      "offset_us": 26649569,
+      "stage": "worker_install_check",
+      "elapsed_us": 343940
+    },
+    {
+      "offset_us": 26957243,
+      "stage": "plugin_check",
+      "elapsed_us": 3250
+    },
+    {
+      "offset_us": 26958382,
+      "stage": "runtime",
+      "elapsed_us": 283
+    },
+    {
+      "offset_us": 27135233,
+      "stage": "worker_start",
+      "elapsed_us": 485032
+    },
+    {
+      "offset_us": 27213765,
+      "stage": "controller_spawn",
+      "elapsed_us": 255049
+    },
+    {
+      "offset_us": 27245158,
+      "stage": "renderer_spawn",
+      "elapsed_us": 13044
+    },
+    {
+      "offset_us": 27257972,
+      "stage": "initial_state",
+      "elapsed_us": 11927
+    },
+    {
+      "offset_us": 27529406,
+      "stage": "gpui_init",
+      "elapsed_us": 268669
+    },
+    {
+      "offset_us": 27560755,
+      "stage": "gpui_view",
+      "elapsed_us": 300018
+    },
+    {
+      "offset_us": 27581006,
+      "stage": "runtime",
+      "elapsed_us": 240
+    },
+    {
+      "offset_us": 27583900,
+      "stage": "window_attach",
+      "elapsed_us": 22259
+    }
+  ]
+}

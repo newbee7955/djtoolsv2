@@ -1,0 +1,67 @@
+{
+  "api": 3,
+  "id": "settings",
+  "title": "应用设置",
+  "version": "2.10.0",
+  "summary": "管理全局 AI 服务、模型、主题、偏好、备份、代理和本机工具授权。",
+  "order": 5,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "settings",
+  "keywords": [
+    "yingyongshezhi",
+    "yysz",
+    "shezhi",
+    "sz",
+    "配置",
+    "系统",
+    "偏好",
+    "代理",
+    "更新",
+    "备份",
+    "主题",
+    "AI"
+  ],
+  "actions": [
+    {
+      "title": "外观与主题",
+      "keywords": [
+        "waiguan",
+        "zhuti",
+        "wg",
+        "zt",
+        "字体",
+        "颜色",
+        "主题"
+      ],
+      "args": [
+        "--section=theme"
+      ]
+    },
+    {
+      "title": "快捷键",
+      "keywords": [
+        "kuaijiejian",
+        "kjj",
+        "热键"
+      ],
+      "args": [
+        "--section=keys"
+      ]
+    },
+    {
+      "title": "AI 服务",
+      "keywords": [
+        "aifuwu",
+        "模型",
+        "API"
+      ],
+      "args": [
+        "--section=ai"
+      ]
+    }
+  ]
+}

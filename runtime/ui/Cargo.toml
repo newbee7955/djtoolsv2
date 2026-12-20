@@ -1,0 +1,19 @@
+[package]
+name="dj-ui"
+version="2.2.1"
+edition="2021"
+publish=false
+build="build.rs"
+[build-dependencies]
+embed-resource="3.0.12"
+[dependencies]
+dj-visual.workspace=true
+raw-window-handle = "0.6"
+dj-surface={path="../protocol"}
+gpui-kit={package="dj-gpui",path="../gpui"}
+dj-native={path="../../native"}
+base64.workspace=true
+async-channel="2"
+windows-sys.workspace=true
+[features]
+perf=[]

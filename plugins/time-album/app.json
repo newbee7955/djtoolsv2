@@ -1,0 +1,63 @@
+{
+  "api": 3,
+  "id": "time-album",
+  "title": "时光相册",
+  "version": "2.10.0",
+  "summary": "原生时光相册：本地目录与 S3/OSS/COS/MinIO 对象存储只读相册、EXIF 与离线地点轨迹、以图搜图与重复整理、人脸识别人物分组与本地视频画面检索。",
+  "order": 8,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "time-album",
+  "keywords": [
+    "shiguangxiangce",
+    "sgxc",
+    "xiangce",
+    "xc",
+    "照片",
+    "图片",
+    "人物",
+    "搜图",
+    "OCR",
+    "地图",
+    "旅行"
+  ],
+  "actions": [
+    {
+      "title": "时间轴",
+      "keywords": [
+        "shijianzhou",
+        "sjz",
+        "年月"
+      ],
+      "args": [
+        "--section=timeline"
+      ]
+    },
+    {
+      "title": "照片地图",
+      "keywords": [
+        "zhaopianditu",
+        "ditu",
+        "dt",
+        "足迹"
+      ],
+      "args": [
+        "--section=map"
+      ]
+    },
+    {
+      "title": "旅行分组",
+      "keywords": [
+        "lvxingfenzu",
+        "lxfz",
+        "旅程"
+      ],
+      "args": [
+        "--section=trips"
+      ]
+    }
+  ]
+}

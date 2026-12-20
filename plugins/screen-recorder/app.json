@@ -1,0 +1,12 @@
+{
+  "api": 3,
+  "id": "screen-recorder",
+  "title": "屏幕录制与 GIF",
+  "version": "2.10.0",
+  "summary": "框选区域或指定显示器，录成 MP4 或 GIF。支持系统声音、麦克风混音和屏幕批注。",
+  "order": 16,
+  "background": false,
+  "runtime": { "api": 2, "min": "2.2.0" },
+  "icon": "screen-recorder",
+  "keywords": ["pingmuluzhi", "pmlz", "luping", "lp", "录屏", "录制", "动图", "GIF", "MP4", "屏幕批注", "麦克风", "混音"]
+}

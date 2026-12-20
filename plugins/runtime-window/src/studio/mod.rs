@@ -1,0 +1,1357 @@
+use super::*;
+use dj_studio::{fs, kb, Manage, Op, Shelf, Tool, Update};
+use dj_studio::{Appearance, Home, Options, Parts, Shortcut};
+use fs::Op as F;
+use kb::{Action as A, Filter, Op as K};
+use std::collections::HashMap;
+use std::time::Duration;
+#[cfg(feature = "album")]
+#[path = "../../../time-album/ui/mod.rs"]
+mod album;
+#[cfg(feature = "analyzer")]
+#[path = "../../../video-analyzer/ui/mod.rs"]
+mod analyzer;
+#[cfg(feature = "assist")]
+#[path = "../../../remote-assist/ui/mod.rs"]
+mod assist;
+#[cfg(feature = "clips")]
+#[path = "../../../clipboard-history/ui/mod.rs"]
+mod clips;
+#[cfg(feature = "lan")]
+#[path = "../../../lan-transfer/ui/mod.rs"]
+mod lan;
+#[cfg(feature = "picture")]
+#[path = "../../../image-editor/ui/mod.rs"]
+mod picture;
+#[cfg(feature = "recorder")]
+#[path = "../../../screen-recorder/ui/mod.rs"]
+mod recorder;
+#[cfg(feature = "stash")]
+#[path = "../../../drop-shelf/ui/mod.rs"]
+mod stash;
+#[cfg(feature = "storage")]
+#[path = "../../../object-storage/ui/mod.rs"]
+mod storage;
+
+#[cfg(feature = "downloader")]
+#[path = "../../../video-downloader/ui/mod.rs"]
+mod downloader;
+#[cfg(feature = "markdown")]
+#[path = "../../../markdown-editor/ui/mod.rs"]
+mod editor;
+#[cfg(feature = "files")]
+#[path = "../../../file-workspace/ui/mod.rs"]
+mod files;
+#[cfg(feature = "knowledge")]
+#[path = "../../../knowledge-base/ui/mod.rs"]
+mod knowledge;
+mod layout;
+#[cfg(feature = "samba")]
+#[path = "../../../samba-manager/ui/mod.rs"]
+mod samba;
+#[cfg(feature = "settings")]
+#[path = "../../../settings/ui/mod.rs"]
+mod settings;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Page {
+    Files,
+    Editor,
+    Library,
+    Records,
+    Timeline,
+    Agents,
+    Capture,
+    Article,
+    Compose,
+    Ask,
+    Connections,
+    KnowledgeSettings,
+    Settings,
+    Plugins,
+    Legacy,
+    #[cfg(feature = "downloader")]
+    Downloader,
+    #[cfg(feature = "samba")]
+    Samba,
+    #[cfg(feature = "album")]
+    Album,
+    Clips,
+    Lan,
+    Picture,
+    Stash,
+    Assist,
+    Analyzer,
+    Storage,
+    Recorder,
+}
+#[derive(Copy, Clone, PartialEq)]
+enum Mode {
+    Instant,
+    Source,
+    Split,
+    Preview,
+}
+#[derive(Copy, Clone, PartialEq)]
+enum Pane {
+    Documents,
+    Write,
+    Find,
+    Outline,
+    Versions,
+    Table,
+    Check,
+}
+#[derive(Copy, Clone, PartialEq)]
+enum List {
+    Folder,
+    Recent,
+    Starred,
+    Trash,
+    Drafts,
+    Search,
+}
+#[derive(Clone, Copy)]
+enum Name {
+    New,
+    Folder,
+    Move,
+    Copy,
+}
+type Field = &'static str;
+type Ctx<'a> = Context<'a, Desktop>;
+pub(crate) struct Book {
+    page: Page,
+    started: bool,
+    options: Options,
+    ai: dj_studio::ai::View,
+    #[cfg(feature = "settings")]
+    ai_panel: settings::ai::Panel,
+    prefs: dj_studio::prefs::View,
+    #[cfg(feature = "settings")]
+    prefs_panel: settings::prefs::Panel,
+    tools: dj_studio::tools::View,
+    #[cfg(feature = "settings")]
+    tools_panel: settings::ai_tools::Panel,
+    #[cfg(feature = "settings")]
+    section: settings::Section,
+    #[cfg(feature = "settings")]
+    theme_editor: settings::theme::Editor,
+    #[cfg(feature = "settings")]
+    collapsed: [bool; 4],
+    parts: Parts,
+    restore_mode: dj_studio::RestoreMode,
+    count: usize,
+    shelf: Shelf,
+    files: fs::View,
+    #[cfg(feature = "markdown")]
+    document_scroll: UniformListScrollHandle,
+    lib: kb::View,
+    filter: Filter,
+    query: String,
+    fields: HashMap<Field, Entity<InputState>>,
+    #[cfg(feature = "markdown")]
+    inline: Entity<TextareaState>,
+    inline_range: std::ops::Range<usize>,
+    inline_scroll: ScrollHandle,
+    autosave: bool,
+    ignored_version: String,
+    saving_document: bool,
+    editor: Entity<TextareaState>,
+    body: Entity<TextareaState>,
+    diff: Entity<TextareaState>,
+    doc: Option<fs::Document>,
+    dirty: bool,
+    revision: u64,
+    drafted: u64,
+    drafting: Option<u64>,
+    forget_on_success: bool,
+    finish: bool,
+    quit: bool,
+    mode: Mode,
+    pane: Pane,
+    list: List,
+    selected: String,
+    op: Option<Name>,
+    history: Vec<fs::Revision>,
+    checked: String,
+    editing: Option<i64>,
+    private: bool,
+    #[cfg(feature = "knowledge")]
+    records: dj_studio::records::View,
+    #[cfg(feature = "knowledge")]
+    records_panel: knowledge::records::Panel,
+    #[cfg(feature = "knowledge")]
+    sources: dj_studio::sources::View,
+    #[cfg(feature = "knowledge")]
+    sources_panel: knowledge::sources::Panel,
+    #[cfg(feature = "knowledge")]
+    agents: dj_studio::agents::View,
+    #[cfg(feature = "knowledge")]
+    agents_panel: knowledge::agents::Panel,
+    #[cfg(feature = "knowledge")]
+    capture: dj_studio::capture::View,
+    #[cfg(feature = "knowledge")]
+    capture_panel: knowledge::capture::Panel,
+
+    external: bool,
+    chat_id: Option<i64>,
+    partial: String,
+    cancellable: bool,
+    #[cfg(feature = "knowledge")]
+    filters_panel: knowledge::filters::Panel,
+    digest: Option<kb::Turn>,
+    #[cfg(feature = "downloader")]
+    dl: dj_studio::downloader::View,
+    #[cfg(feature = "downloader")]
+    dl_panel: downloader::Panel,
+    #[cfg(feature = "samba")]
+    smb: dj_studio::samba::View,
+    #[cfg(feature = "samba")]
+    smb_panel: samba::Panel,
+    #[cfg(feature = "album")]
+    album: dj_studio::album::View,
+    #[cfg(feature = "album")]
+    album_panel: album::Panel,
+    #[cfg(feature = "clips")]
+    clips_panel: clips::Panel,
+    #[cfg(feature = "clips")]
+    clips: dj_studio::clips::View,
+    #[cfg(feature = "lan")]
+    lan_panel: lan::Panel,
+    #[cfg(feature = "lan")]
+    lan: dj_studio::lan::View,
+    #[cfg(feature = "picture")]
+    picture_panel: picture::Panel,
+    #[cfg(feature = "picture")]
+    picture: dj_studio::picture::View,
+    #[cfg(feature = "stash")]
+    stash_panel: stash::Panel,
+    #[cfg(feature = "stash")]
+    stash: dj_studio::stash::View,
+    #[cfg(feature = "assist")]
+    assist_panel: assist::Panel,
+    #[cfg(feature = "assist")]
+    assist: dj_studio::assist::View,
+    #[cfg(feature = "analyzer")]
+    analyzer_panel: analyzer::Panel,
+    #[cfg(feature = "analyzer")]
+    analyzer: dj_studio::analyzer::View,
+    #[cfg(feature = "storage")]
+    storage_panel: storage::Panel,
+    #[cfg(feature = "storage")]
+    storage: dj_studio::storage::View,
+    #[cfg(feature = "recorder")]
+    recorder_panel: recorder::Panel,
+    #[cfg(feature = "recorder")]
+    recorder: dj_studio::recorder::View,
+
+    after: Option<Box<Op>>,
+    next: Option<Page>,
+    return_to: Page,
+}
+impl Book {
+    pub(crate) fn download_dir(&self) -> &str {
+        &self.prefs.downloads
+    }
+    fn unsynced(&self) -> bool {
+        if self.dirty {
+            self.drafted != self.revision
+        } else {
+            self.drafted != 0
+        }
+    }
+    fn forget_doc(&mut self) {
+        self.doc = None;
+        self.dirty = false;
+        self.drafted = 0;
+        self.drafting = None;
+        self.revision += 1;
+        self.history.clear();
+        self.checked.clear();
+    }
+    pub fn is_legacy(&self) -> bool {
+        self.page == Page::Legacy
+    }
+    pub fn new(w: &mut Window, cx: &mut Ctx) -> Self {
+        let mut fields = HashMap::new();
+        for (id, label) in [
+            ("path", "名称或相对路径，如 读书/摘要.md"),
+            #[cfg(not(feature = "markdown"))]
+            ("files", "搜索文件名和正文"),
+            #[cfg(feature = "markdown")]
+            ("files", "搜索当前目录中的名称"),
+            ("find", "查找"),
+            #[cfg(feature = "markdown")]
+            ("version-name", "里程碑名称或 Git 提交说明"),
+            ("replace", "替换为"),
+            ("query", "搜索标题、标签或正文"),
+            ("title", "资料标题"),
+            ("category", "分类，如 项目资料"),
+            ("tags", "标签，用逗号分隔"),
+            ("ask", "向已发布且可用的资料提问"),
+            ("chat-name", "对话名称"),
+            ("backup-pass", "至少 8 个字符的备份密码"),
+            ("backup-confirm", "再次输入密码（导出时使用）"),
+        ] {
+            fields.insert(
+                id,
+                cx.new(|cx| {
+                    InputState::new(w, cx)
+                        .placeholder(label)
+                        .masked(matches!(id, "token" | "backup-pass" | "backup-confirm"))
+                }),
+            );
+        }
+        Self {
+            page: Page::Files,
+            started: false,
+            options: Options::default(),
+            ai: Default::default(),
+            prefs: Default::default(),
+            #[cfg(feature = "settings")]
+            ai_panel: settings::ai::Panel::new(w, cx),
+            #[cfg(feature = "settings")]
+            prefs_panel: settings::prefs::Panel::new(w, cx),
+            tools: Default::default(),
+            #[cfg(feature = "settings")]
+            tools_panel: settings::ai_tools::Panel::new(w, cx),
+            #[cfg(feature = "settings")]
+            section: settings::Section::General,
+            #[cfg(feature = "settings")]
+            theme_editor: settings::theme::Editor::new(w, cx),
+            #[cfg(feature = "settings")]
+            collapsed: [false; 4],
+            parts: Parts::default(),
+            restore_mode: dj_studio::RestoreMode::Overwrite,
+            count: 0,
+            shelf: Shelf::default(),
+            files: fs::View::default(),
+            lib: kb::View::default(),
+            filter: Filter::All,
+            query: String::new(),
+            fields,
+            #[cfg(feature = "markdown")]
+            inline: cx.new(|cx| TextareaState::new(w, cx)),
+            inline_range: 0..0,
+            inline_scroll: ScrollHandle::new(),
+            autosave: false,
+            ignored_version: String::new(),
+            saving_document: false,
+            editor: cx.new(|cx| TextareaState::new(w, cx).placeholder("写下你的内容…")),
+            body: cx.new(|cx| TextareaState::new(w, cx).placeholder("正文，支持 Markdown")),
+            diff: cx.new(|cx| TextareaState::new(w, cx).placeholder("选择历史版本查看差异")),
+            doc: None,
+            dirty: false,
+            revision: 0,
+            drafted: 0,
+            drafting: None,
+            forget_on_success: false,
+            finish: false,
+            quit: false,
+            mode: Mode::Split,
+            pane: Pane::Write,
+            list: List::Folder,
+            selected: String::new(),
+            op: None,
+            #[cfg(feature = "markdown")]
+            document_scroll: Default::default(),
+            history: vec![],
+            checked: String::new(),
+            editing: None,
+            private: false,
+            #[cfg(feature = "knowledge")]
+            records: Default::default(),
+            #[cfg(feature = "knowledge")]
+            records_panel: knowledge::records::Panel::new(w, cx),
+            #[cfg(feature = "knowledge")]
+            sources: Default::default(),
+            #[cfg(feature = "knowledge")]
+            sources_panel: knowledge::sources::Panel::new(w, cx),
+            #[cfg(feature = "knowledge")]
+            agents: Default::default(),
+            #[cfg(feature = "knowledge")]
+            agents_panel: knowledge::agents::Panel::new(w, cx),
+            #[cfg(feature = "knowledge")]
+            capture: Default::default(),
+            #[cfg(feature = "knowledge")]
+            capture_panel: knowledge::capture::Panel::new(w, cx),
+
+            external: false,
+            chat_id: None,
+            partial: String::new(),
+            cancellable: false,
+            #[cfg(feature = "knowledge")]
+            filters_panel: knowledge::filters::Panel::new(w, cx),
+            digest: None,
+            #[cfg(feature = "downloader")]
+            dl: Default::default(),
+            #[cfg(feature = "downloader")]
+            dl_panel: downloader::Panel::new(w, cx),
+            #[cfg(feature = "samba")]
+            smb: Default::default(),
+            #[cfg(feature = "samba")]
+            smb_panel: samba::Panel::new(w, cx),
+            #[cfg(feature = "album")]
+            album: Default::default(),
+            #[cfg(feature = "album")]
+            album_panel: album::Panel::new(w, cx),
+            #[cfg(feature = "clips")]
+            clips_panel: clips::Panel::new(w, cx),
+            #[cfg(feature = "clips")]
+            clips: Default::default(),
+            #[cfg(feature = "lan")]
+            lan_panel: lan::Panel::new(w, cx),
+            #[cfg(feature = "lan")]
+            lan: Default::default(),
+            #[cfg(feature = "picture")]
+            picture_panel: picture::Panel::new(w, cx),
+            #[cfg(feature = "picture")]
+            picture: Default::default(),
+            #[cfg(feature = "stash")]
+            stash_panel: stash::Panel::new(w, cx),
+            #[cfg(feature = "stash")]
+            stash: Default::default(),
+            #[cfg(feature = "assist")]
+            assist_panel: assist::Panel::new(w, cx),
+            #[cfg(feature = "assist")]
+            assist: Default::default(),
+            #[cfg(feature = "analyzer")]
+            analyzer_panel: analyzer::Panel::new(w, cx),
+            #[cfg(feature = "analyzer")]
+            analyzer: Default::default(),
+            #[cfg(feature = "storage")]
+            storage_panel: storage::Panel::new(w, cx),
+            #[cfg(feature = "storage")]
+            storage: Default::default(),
+            #[cfg(feature = "recorder")]
+            recorder_panel: recorder::Panel::new(w, cx),
+            #[cfg(feature = "recorder")]
+            recorder: Default::default(),
+
+            after: None,
+            next: None,
+            return_to: Page::Library,
+        }
+    }
+}
+fn name(s: &str) -> String {
+    s.rsplit('/').next().unwrap_or(s).into()
+}
+fn date(n: i64) -> String {
+    chrono::DateTime::from_timestamp(n, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+fn short(t: &str, n: usize) -> String {
+    let s = t
+        .chars()
+        .take(n + 1)
+        .collect::<String>()
+        .replace(['\n', '\r'], " ");
+    if s.chars().count() > n {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    } else {
+        s
+    }
+}
+impl Desktop {
+    fn val(&self, id: Field, cx: &App) -> String {
+        self.desk.fields[id].read(cx).value().to_string()
+    }
+    fn set(&self, id: Field, value: &str, w: &mut Window, cx: &mut Ctx) {
+        self.desk.fields[id].update(cx, |f, cx| f.set_value(value.to_owned(), w, cx));
+    }
+    fn field(&self, id: Field) -> Input {
+        match id {
+            "files" | "find" | "query" => kit::search(&self.desk.fields[id]),
+            _ => kit::input(&self.desk.fields[id]),
+        }
+    }
+    fn text(&self, cx: &App) -> String {
+        self.desk.editor.read(cx).value().to_string()
+    }
+    pub(crate) fn initialize(&mut self, w: &mut Window, cx: &mut Ctx) {
+        #[cfg(feature = "markdown")]
+        self.init_editor(w, cx);
+        #[cfg(feature = "markdown")]
+        cx.subscribe_in(&self.desk.editor, w, |s, _, event: &InputEvent, _, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let Some(d) = s.desk.doc.as_ref() else { return };
+            let value = s.text(cx);
+            s.desk.dirty = d.text != value;
+            s.desk.revision += 1;
+            s.desk.checked.clear();
+            let rev = s.desk.revision;
+            cx.notify();
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                let _ = view.update(cx, |s, cx| {
+                    if s.desk.revision == rev
+                        && s.desk.page == Page::Editor
+                        && !s.busy
+                        && !s.composing_markdown(cx)
+                    {
+                        if s.desk.autosave
+                            && s.desk.dirty
+                            && s.desk.doc.as_ref().is_some_and(|d| !d.read_only)
+                        {
+                            s.save(cx)
+                        } else {
+                            s.draft(cx)
+                        }
+                    }
+                });
+            })
+            .detach();
+        })
+        .detach();
+        for id in ["query", "files", "ask", "path", "find"] {
+            cx.subscribe_in(
+                &self.desk.fields[id],
+                w,
+                move |s, _, e: &InputEvent, w, cx| {
+                    #[cfg(feature = "knowledge")]
+                    if id == "query" && matches!(e, InputEvent::Change) {
+                        s.query_changed(cx);
+                    }
+                    #[cfg(feature = "markdown")]
+                    if id == "files" && matches!(e, InputEvent::Change) {
+                        s.desk
+                            .document_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }
+                    if !s.busy && matches!(e, InputEvent::PressEnter { .. }) {
+                        match id {
+                            #[cfg(feature = "files")]
+                            "files" => s.search_files(cx),
+                            #[cfg(feature = "knowledge")]
+                            "query" => s.list_notes(s.desk.filter, 0, cx),
+                            #[cfg(feature = "knowledge")]
+                            "ask" => s.ask(cx),
+                            #[cfg(feature = "files")]
+                            "path" => s.commit_name(cx),
+                            #[cfg(feature = "markdown")]
+                            "find" => s.find(w, cx),
+                            #[cfg(all(feature = "markdown", not(feature = "files")))]
+                            "path" => s.commit_document_name(cx),
+                            #[cfg(all(feature = "markdown", not(feature = "files")))]
+                            "files" => s.first_document(w, cx),
+                            _ => {}
+                        }
+                    }
+                },
+            )
+            .detach();
+        }
+        let weak = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |s, cx| s.should_close(false, cx))
+                .unwrap_or(true)
+        });
+        #[cfg(feature = "tools")]
+        {
+            self.desk.page = Page::Legacy;
+            self.send(Request::Open, cx);
+        }
+        #[cfg(not(feature = "tools"))]
+        self.dispatch(Op::Start, cx);
+    }
+    pub(crate) fn has_unsaved(&self) -> bool {
+        #[cfg(feature = "analyzer")]
+        if self.desk.analyzer.busy || self.desk.analyzer.tasks.iter().any(|t| t.chat_dirty) {
+            return true;
+        }
+        #[cfg(feature = "recorder")]
+        if self.desk.recorder_panel.dirty {
+            return true;
+        }
+        #[cfg(feature = "picture")]
+        if self.desk.picture_panel.dirty {
+            return true;
+        }
+        self.desk.dirty || self.desk.page == Page::Compose
+    }
+    pub(crate) fn should_close(&mut self, quit: bool, cx: &mut Ctx) -> bool {
+        if self.busy {
+            self.alert("请等待当前操作完成后再关闭", cx);
+            return false;
+        }
+        #[cfg(feature = "markdown")]
+        if self.composing_markdown(cx) {
+            self.alert("请先完成输入法选字再关闭", cx);
+            return false;
+        }
+        self.desk.quit = quit;
+        #[cfg(feature = "analyzer")]
+        {
+            if self.desk.analyzer.busy {
+                self.alert("分析仍在运行，请先停止任务再关闭", cx);
+                return false;
+            }
+            if self.desk.analyzer.tasks.iter().any(|t| t.chat_dirty) {
+                self.confirm(
+                    "追问记录尚未保存，确认放弃并关闭？",
+                    cx,
+                    |s, w, _| s.end_session(w),
+                );
+                return false;
+            }
+        }
+        #[cfg(feature = "recorder")]
+        if self.desk.recorder_panel.dirty {
+            self.confirm(
+                "正在录制，关闭会丢弃本次录制。确定取消并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        #[cfg(feature = "picture")]
+        if self.desk.picture_panel.dirty {
+            self.confirm(
+                "画布有未保存的更改，确认放弃并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        if self.desk.page == Page::Compose {
+            self.confirm(
+                "知识库表单尚未提交，确定放弃并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        #[cfg(feature = "markdown")]
+        if self.desk.unsynced() {
+            if self.desk.dirty && self.text(cx).len() > fs::MAX_TEXT_BYTES {
+                self.confirm(
+                    "正文过长，未写入文件或草稿。确认放弃本次未保存的修改并关闭？",
+                    cx,
+                    |s, w, _| s.end_session(w),
+                );
+            } else {
+                self.desk.finish = true;
+                self.draft(cx);
+            }
+            return false;
+        }
+        #[cfg(feature = "downloader")]
+        if self.dl_has_active_tasks() {
+            self.confirm(
+                "仍有视频正在下载或合并，确认取消并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        #[cfg(feature = "samba")]
+        if self.smb_has_active_transfers() {
+            self.confirm(
+                "仍有 Samba 文件正在传输，确认取消并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        #[cfg(feature = "album")]
+        if self.album_has_active_job() {
+            self.confirm(
+                "时光相册仍有后台索引/扫描任务运行中，确认中止并关闭？",
+                cx,
+                |s, w, _| s.end_session(w),
+            );
+            return false;
+        }
+        true
+    }
+    pub(crate) fn end_session(&self, w: &mut Window) {
+        if self.desk.quit {
+            let _ = self.tx.send(Client::Quit);
+        } else {
+            w.remove_window();
+        }
+    }
+    fn dispatch(&mut self, op: Op, cx: &mut Ctx) {
+        if self.busy {
+            return;
+        }
+        self.desk.saving_document = matches!(&op, Op::Files(F::Save { .. }));
+        self.desk.forget_on_success = match &op {
+            Op::Files(F::Move { path, .. } | F::Trash { path }) => {
+                self.desk.doc.as_ref().is_some_and(|d| {
+                    let current = d.path.to_lowercase();
+                    let affected = path.to_lowercase();
+                    current == affected || current.starts_with(&format!("{affected}/"))
+                })
+            }
+            _ => false,
+        };
+        self.desk.partial.clear();
+        self.desk.digest = None;
+        self.desk.cancellable = matches!(&op, Op::Ai(action) if matches!(&**action,dj_studio::ai::Op::ImportLocal{..}))
+            || matches!(
+                &op,
+                Op::Digest { .. }
+                    | Op::AskModel { .. }
+                    | Op::DownloadModel(_)
+                    | Op::Rebuild(_)
+                    | Op::Hybrid { .. }
+            );
+        let request = Client::Studio(Box::new(op));
+        if dj_studio::write(&mut std::io::sink(), &request).is_err() {
+            self.failed("内容过长，请拆分".into(), cx);
+            return;
+        }
+        self.busy = true;
+        self.warning = false;
+        self.notice = if self.desk.drafting.is_some() {
+            "正在保留本地草稿…"
+        } else {
+            "正在处理…"
+        }
+        .into();
+        if self.tx.send(request).is_err() {
+            self.failed("核心连接已断开".into(), cx);
+        }
+        cx.notify()
+    }
+    fn request(&mut self, op: Op, next: Option<Page>, cx: &mut Ctx) {
+        if self.busy {
+            return;
+        }
+        #[cfg(feature = "markdown")]
+        if self.composing_markdown(cx) {
+            self.alert("请先完成输入法选字", cx);
+            return;
+        }
+        self.desk.next = next;
+        #[cfg(feature = "markdown")]
+        if self.desk.page == Page::Editor
+            && self.desk.unsynced()
+            && !matches!(
+                op,
+                Op::SaveAs { .. } | Op::Files(F::Save { .. } | F::Draft { .. })
+            )
+        {
+            self.desk.after = Some(Box::new(op));
+            self.draft(cx);
+            return;
+        }
+        self.require(op, cx)
+    }
+    fn require(&mut self, op: Op, cx: &mut Ctx) {
+        #[cfg(feature = "files")]
+        if matches!(
+            op,
+            Op::Files(F::Open { .. } | F::Create { .. }) | Op::PreviewBatch(_)
+        ) {
+            self.desk.next = None;
+            self.dispatch(op, cx);
+            return;
+        }
+        #[cfg(feature = "markdown")]
+        if matches!(op, Op::Propose { .. }) {
+            self.desk.next = None;
+        }
+        self.dispatch(op, cx)
+    }
+    pub(crate) fn receive_part(&mut self, part: String, cx: &mut Ctx) {
+        if self.busy && self.desk.cancellable && self.desk.partial.len() < 65536 {
+            self.desk.partial.push_str(&part);
+            cx.notify();
+        }
+    }
+    pub(crate) fn failed(&mut self, reason: String, cx: &mut Ctx) {
+        #[cfg(feature = "album")]
+        self.album_failed();
+        #[cfg(feature = "knowledge")]
+        {
+            self.agents_failed();
+            self.desk.capture_panel.pending.clear();
+        }
+        self.desk.partial.clear();
+        self.desk.cancellable = false;
+        self.busy = false;
+        self.desk.after = None;
+        self.desk.next = None;
+        self.desk.finish = false;
+        self.desk.drafting = None;
+        self.desk.forget_on_success = false;
+        self.alert(reason, cx)
+    }
+    pub(crate) fn received(&mut self, v: Update, w: &mut Window, cx: &mut Ctx) {
+        self.desk.partial.clear();
+        self.desk.cancellable = false;
+        self.busy = false;
+        self.warning = false;
+        self.notice.clear();
+        #[cfg(feature = "knowledge")]
+        let v = {
+            let mut v = v;
+            if self.knowledge_append(&mut v, cx) {
+                cx.notify();
+                return;
+            }
+            v
+        };
+        match v {
+            Update::Ready {
+                profile,
+                files,
+                configuration,
+            } => {
+                self.desk.shelf = *profile;
+                self.desk.files = *files;
+                self.desk.page = Page::Files;
+                self.apply_configuration(*configuration, w, cx);
+                if !self.desk.started {
+                    self.desk.started = true;
+                    #[cfg(feature = "knowledge")]
+                    {
+                        self.go(Page::Records, w, cx);
+                        return;
+                    }
+                    #[cfg(feature = "settings")]
+                    {
+                        self.desk.page = Page::Settings;
+                    }
+                    #[cfg(feature = "markdown")]
+                    {
+                        self.desk.page = Page::Editor;
+                    }
+                    #[cfg(feature = "downloader")]
+                    {
+                        self.desk.page = Page::Downloader;
+                        self.dl_dispatch(dj_studio::downloader::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "samba")]
+                    {
+                        self.desk.page = Page::Samba;
+                        self.smb_dispatch(dj_studio::samba::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "clips")]
+                    {
+                        self.desk.page = Page::Clips;
+                        self.clips_dispatch(dj_studio::clips::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "lan")]
+                    {
+                        self.desk.page = Page::Lan;
+                        self.lan_dispatch(dj_studio::lan::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "picture")]
+                    {
+                        self.desk.page = Page::Picture;
+                        self.picture_dispatch(dj_studio::picture::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "stash")]
+                    {
+                        self.desk.page = Page::Stash;
+                        self.stash_dispatch(dj_studio::stash::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "assist")]
+                    {
+                        self.desk.page = Page::Assist;
+                        self.assist_dispatch(dj_studio::assist::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "analyzer")]
+                    {
+                        self.desk.page = Page::Analyzer;
+                        self.analyzer_dispatch(dj_studio::analyzer::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "storage")]
+                    {
+                        self.desk.page = Page::Storage;
+                        self.storage_dispatch(dj_studio::storage::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "recorder")]
+                    {
+                        self.desk.page = Page::Recorder;
+                        self.recorder_dispatch(dj_studio::recorder::Op::Refresh, cx);
+                        return;
+                    }
+                    #[cfg(feature = "album")]
+                    {
+                        self.desk.page = Page::Album;
+                        self.album_dispatch(dj_studio::album::Op::Refresh, cx);
+                        return;
+                    }
+                }
+            }
+            #[cfg(feature = "knowledge")]
+            Update::Records(view) => {
+                self.desk.records = *view;
+                self.received_records(w, cx);
+            }
+            #[cfg(feature = "knowledge")]
+            Update::Sources(view) => {
+                self.desk.sources = *view;
+                self.received_sources(w, cx);
+            }
+            #[cfg(feature = "knowledge")]
+            Update::Agents(view) => {
+                self.desk.agents = *view;
+                self.received_agents(w, cx);
+            }
+            #[cfg(feature = "knowledge")]
+            Update::Capture(view) => {
+                self.desk.capture = *view;
+                self.received_capture(w, cx);
+            }
+            Update::Configuration(config) => self.apply_configuration(*config, w, cx),
+            #[cfg(feature = "downloader")]
+            Update::Downloader(view) => {
+                self.desk.dl = *view;
+                self.received_downloader(w, cx);
+            }
+            #[cfg(feature = "samba")]
+            Update::Samba(view) => {
+                self.desk.smb = *view;
+                self.received_samba(w, cx);
+            }
+            #[cfg(feature = "clips")]
+            Update::Clips(view) => {
+                self.desk.clips = *view;
+                self.received_clips(w, cx);
+            }
+            #[cfg(feature = "lan")]
+            Update::Lan(view) => {
+                self.desk.lan = *view;
+                self.received_lan(w, cx);
+            }
+            #[cfg(feature = "picture")]
+            Update::Picture(view) => {
+                self.desk.picture = *view;
+                self.received_picture(w, cx);
+            }
+            #[cfg(feature = "stash")]
+            Update::Stash(view) => {
+                self.desk.stash = *view;
+                self.received_stash(w, cx);
+            }
+            #[cfg(feature = "assist")]
+            Update::Assist(view) => {
+                self.desk.assist = *view;
+                self.received_assist(w, cx);
+            }
+            #[cfg(feature = "analyzer")]
+            Update::Analyzer(view) => {
+                self.desk.analyzer = *view;
+                self.received_analyzer(w, cx);
+            }
+            #[cfg(feature = "storage")]
+            Update::Storage(view) => {
+                self.desk.storage.apply_update(*view);
+                self.received_storage(w, cx);
+            }
+            #[cfg(feature = "recorder")]
+            Update::Recorder(view) => {
+                self.desk.recorder = *view;
+                self.received_recorder(w, cx);
+            }
+            #[cfg(feature = "album")]
+            Update::Album(view) => {
+                self.apply_album_update(*view, w, cx);
+            }
+            #[cfg(feature = "settings")]
+            Update::Tools(view) => {
+                self.notice = view.notice.clone();
+                self.desk.tools = *view;
+                self.received_tools(w, cx);
+            }
+            #[cfg(feature = "settings")]
+            Update::Ai(view) => {
+                if view.embedding_id() != self.desk.ai.embedding_id() {
+                    self.desk.count = 0
+                }
+                self.notice = view.notice.clone();
+                self.warning = view.failed;
+                self.desk.ai = *view;
+                self.received_ai(w, cx);
+            }
+            #[cfg(feature = "settings")]
+            Update::Prefs(view) => {
+                self.notice = view.notice.clone();
+                self.desk.prefs = *view;
+                self.received_prefs(w, cx)
+            }
+            Update::Index { count, notice } => {
+                self.desk.count = count;
+                self.notice = notice;
+            }
+            Update::Restore { nonce, summary } => {
+                self.ask_user(summary, cx, move |s, yes, _, cx| {
+                    s.dispatch(
+                        if yes {
+                            Op::RestoreConfig(nonce)
+                        } else {
+                            Op::CancelRestore
+                        },
+                        cx,
+                    );
+                });
+                return;
+            }
+            #[cfg(feature = "markdown")]
+            Update::Drafted => {
+                let sent = self.desk.drafting.take().unwrap_or_default();
+                if sent != self.desk.revision {
+                    // Input changed during I/O. Keep the pending navigation or
+                    // close until the newest content (or a revert) is durable.
+                    self.desk.drafted = sent;
+                    self.draft(cx);
+                    return;
+                }
+                if self.desk.dirty {
+                    self.desk.drafted = sent;
+                    self.notice = "已保存本地恢复草稿".into();
+                } else {
+                    self.desk.drafted = 0;
+                    self.notice = "已恢复文件原文".into();
+                }
+                if self.desk.finish {
+                    self.desk.finish = false;
+                    self.end_session(w);
+                    return;
+                }
+            }
+            Update::Checked(text) => {
+                self.desk.checked = text;
+                self.desk.pane = Pane::Check;
+            }
+            Update::Files(mut v) => {
+                self.notice = v.message.clone();
+                #[cfg(feature = "markdown")]
+                if let Some(d) = v.external.take() {
+                    if d.version != self.desk.ignored_version {
+                        self.ask_user("磁盘文件已变化，重新载入并放弃当前编辑内容？选择否将忽略此版本并保留保存冲突保护。",cx,move|s,yes,w,cx|{
+                            if yes{s.load_external(d,w,cx)}else{s.desk.ignored_version=d.version;s.desk.autosave=false;}
+                        });
+                    } else {
+                        self.notice = "已忽略磁盘版本。当前内容可另存为。".into();
+                        cx.notify()
+                    }
+                    return;
+                }
+                if let Some(value) = v.clipboard.take() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                    self.notice = "版本正文已复制".into();
+                }
+                #[cfg(feature = "markdown")]
+                if self.desk.files.root_id != v.root_id || self.desk.files.dir != v.dir {
+                    self.set("files", "", w, cx);
+                    self.desk
+                        .document_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
+                }
+                if let Some(d) = v.doc.take() {
+                    self.desk.files = *v;
+                    #[cfg(feature = "markdown")]
+                    self.load_doc(d, w, cx);
+                } else if self.desk.page == Page::Editor && self.desk.next == Some(Page::Editor) {
+                    self.desk.history = std::mem::take(&mut v.history);
+                    self.desk
+                        .diff
+                        .update(cx, |field, cx| field.set_value(v.diff.clone(), w, cx));
+                    self.desk.pane = Pane::Versions;
+                } else {
+                    if self.desk.forget_on_success || self.desk.files.root_id != v.root_id {
+                        self.desk.forget_doc();
+                    }
+                    self.desk.files = *v;
+                    self.desk.selected.clear();
+                    self.desk.op = None;
+                }
+            }
+            #[cfg(feature = "knowledge")]
+            Update::Knowledge(k) => {
+                self.notice = k.notice.clone();
+                if let Some(stats) = &k.sync {
+                    self.notice = format!(
+                        "新增 {}   更新 {}   无变更 {}   跳过 {}",
+                        stats.added, stats.updated, stats.unchanged, stats.skipped
+                    );
+                }
+                if let Some(c) = &k.chat {
+                    self.desk.chat_id = Some(c.id);
+                    let name = k
+                        .conversations
+                        .iter()
+                        .find(|v| v.id == c.id)
+                        .map_or("", |v| v.title.as_str());
+                    self.set("chat-name", name, w, cx);
+                    self.set("ask", "", w, cx)
+                }
+                if k.sync.is_some() {
+                    self.desk.filter = Filter::All;
+                    self.set("query", "", w, cx)
+                }
+                if self.desk.next == Some(Page::Article) && k.selected.is_none() {
+                    self.desk.next = Some(Page::Library)
+                }
+                self.desk.lib = *k;
+                self.locate_citation(w, cx);
+            }
+            Update::Batch { nonce, summary } => {
+                self.ask_user(
+                    format!("{summary}\n\n确认收录到知识库？"),
+                    cx,
+                    move |s, yes, _, cx| {
+                        if yes {
+                            s.desk.next = Some(Page::Library);
+                            s.dispatch(Op::Commit(nonce), cx)
+                        } else {
+                            s.desk.next = None;
+                            s.dispatch(Op::Abort, cx)
+                        }
+                    },
+                );
+                return;
+            }
+            Update::Digest(turn) => {
+                self.desk.digest = Some(*turn);
+                self.notice = "已完成摘要，可继续提问".into()
+            }
+            Update::Notice(s) => self.notice = s,
+            _ => self.notice = "当前插件不支持此操作".into(),
+        }
+        if let Some(op) = self.desk.after.take() {
+            self.require(*op, cx);
+            return;
+        }
+        if let Some(page) = self.desk.next.take() {
+            self.desk.page = page;
+            #[cfg(feature = "settings")]
+            if page == Page::Settings && self.desk.section == settings::Section::Tools {
+                self.request(Op::Tools(Box::new(dj_studio::tools::Op::Refresh)), None, cx);
+                return;
+            }
+            #[cfg(feature = "tools")]
+            if page == Page::Legacy {
+                self.send(Request::Status, cx);
+                return;
+            }
+        }
+        #[cfg(feature = "markdown")]
+        if self.desk.page == Page::Editor
+            && self.desk.unsynced()
+            && self.text(cx).len() <= fs::MAX_TEXT_BYTES
+        {
+            self.draft(cx)
+        }
+        cx.notify()
+    }
+    pub(crate) fn watch_theme(w: &mut Window, cx: &mut Ctx) {
+        kit::watch(
+            dj_plugin_service::profile_root().ok(),
+            w,
+            cx,
+            super::palette::apply,
+        );
+    }
+    pub(super) fn apply_configuration(
+        &mut self,
+        config: dj_studio::Configuration,
+        w: &mut Window,
+        cx: &mut Ctx,
+    ) {
+        let d = &mut self.desk;
+        if !d.started || config.options.model_first != d.options.model_first {
+            d.external = config.options.model_first;
+        }
+        if !d.started || config.options.source_only != d.options.source_only {
+            d.mode = if config.options.source_only {
+                Mode::Source
+            } else {
+                Mode::Split
+            };
+        }
+        d.count = config.count;
+        d.options = config.options;
+        d.ai = config.ai;
+        d.prefs = config.prefs;
+        self.notice = if config.notice.is_empty() {
+            d.prefs.notice.clone()
+        } else {
+            config.notice
+        };
+        #[cfg(feature = "settings")]
+        self.received_ai(w, cx);
+        #[cfg(feature = "settings")]
+        self.received_prefs(w, cx);
+    }
+
+    #[cfg(feature = "knowledge")]
+    fn set_options(&mut self, opts: Options, cx: &mut Ctx) {
+        self.request(Op::Configure(opts), None, cx)
+    }
+    #[cfg(feature = "knowledge")]
+    fn open_ai(&mut self, tab: usize, _: &mut Window, cx: &mut Ctx) {
+        if let Err(e) = dj_plugin_service::route("settings", dj_plugin_service::Link::Ai(tab)) {
+            self.alert(e.to_string(), cx)
+        }
+    }
+    pub(crate) fn return_to_desk(&mut self, _: &mut Window, cx: &mut Ctx) {
+        if let Err(e) = dj_plugin_service::open(None) {
+            self.alert(e.to_string(), cx)
+        }
+    }
+    pub(crate) fn incoming_link(&mut self, w: &mut Window, cx: &mut Ctx) {
+        cx.spawn_in(w, async move |view, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            if view
+                .update_in(cx, |s, w, cx| {
+                    if s.busy || s.desk.next.is_some() {
+                        return false;
+                    }
+                    match dj_plugin_service::receive() {
+                        Ok(Some(link)) => {
+                            s.follow(link, w, cx);
+                            false
+                        }
+                        Ok(None) => true,
+                        Err(e) => {
+                            s.alert(e.to_string(), cx);
+                            true
+                        }
+                    }
+                })
+                .unwrap_or(true)
+            {
+                break;
+            }
+        })
+        .detach()
+    }
+    #[cfg(feature = "knowledge")]
+    pub(crate) fn refresh_shared_settings(&mut self, cx: &mut Ctx) {
+        if !self.busy && self.desk.started {
+            self.dispatch(Op::Settings, cx)
+        }
+    }
+    fn follow(&mut self, link: dj_plugin_service::Link, w: &mut Window, cx: &mut Ctx) {
+        use dj_plugin_service::Link::*;
+        match link {
+            #[cfg(feature = "album")]
+            Section(key) if matches!(key.as_str(), "timeline" | "map" | "trips") => {
+                use dj_studio::album::Tab;
+                let tab = match key.as_str() {
+                    "map" => Tab::Memories,
+                    "trips" => Tab::Trips,
+                    _ => Tab::Timeline,
+                };
+                self.go_album_tab(tab, w, cx);
+            }
+            #[cfg(feature = "settings")]
+            Section(key) if matches!(key.as_str(), "theme" | "keys") => {
+                self.setting_section(
+                    if key == "theme" {
+                        settings::Section::Theme
+                    } else {
+                        settings::Section::Keys
+                    },
+                    w,
+                    cx,
+                );
+            }
+            #[cfg(feature = "settings")]
+            Ai(tab) => self.open_ai(tab, w, cx),
+            #[cfg(feature = "knowledge")]
+            Ask => self.request(Op::Knowledge(K::Chats), Some(Page::Ask), cx),
+            #[cfg(feature = "knowledge")]
+            ClipboardPng(png) => {
+                if png.len() <= 8 * 1024 * 1024 {
+                    self.enqueue_card(dj_studio::capture::Op::Image(png), cx)
+                }
+            }
+            #[cfg(feature = "knowledge")]
+            Proposal { title, text } => {
+                self.request(Op::Propose { title, text }, Some(Page::Article), cx)
+            }
+            #[cfg(any(feature = "markdown", feature = "knowledge"))]
+            Document { root, writable, op } => {
+                let target = if matches!(*op, Op::Files(_)) {
+                    Some(Page::Editor)
+                } else {
+                    None
+                };
+                self.request(Op::Linked { root, writable, op }, target, cx)
+            }
+            _ => self.alert("此插件不支持该操作", cx),
+        }
+    }
+}
+
+impl Desktop {
+    #[cfg(feature = "clips")]
+    fn clips_dispatch(&mut self, action: dj_studio::clips::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Clips(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "lan")]
+    fn lan_dispatch(&mut self, action: dj_studio::lan::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Lan(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "picture")]
+    fn picture_dispatch(&mut self, action: dj_studio::picture::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.desk.picture_panel.prepare_edit(&action);
+            self.request(Op::Picture(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "stash")]
+    fn stash_dispatch(&mut self, action: dj_studio::stash::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Stash(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "assist")]
+    fn assist_dispatch(&mut self, action: dj_studio::assist::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Assist(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "analyzer")]
+    fn analyzer_dispatch(&mut self, action: dj_studio::analyzer::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Analyzer(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "storage")]
+    fn storage_dispatch(&mut self, action: dj_studio::storage::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Storage(Box::new(action)), None, cx);
+        }
+    }
+    #[cfg(feature = "recorder")]
+    fn recorder_dispatch(&mut self, action: dj_studio::recorder::Op, cx: &mut Ctx) {
+        if !self.busy {
+            self.request(Op::Recorder(Box::new(action)), None, cx);
+        }
+    }
+}

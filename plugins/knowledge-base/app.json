@@ -1,0 +1,37 @@
+{
+  "api": 3,
+  "id": "knowledge-base",
+  "title": "知识库",
+  "version": "2.10.0",
+  "summary": "管理资料、来源与 AI 会话。支持收录预览、审核、检索、问答和 Windows 右键收录。",
+  "order": 1,
+  "background": true,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "knowledge-base",
+  "keywords": [
+    "zhishiku",
+    "zsk",
+    "知识问答",
+    "收录",
+    "资料库",
+    "索引",
+    "搜索"
+  ],
+  "actions": [
+    {
+      "title": "知识问答",
+      "keywords": [
+        "zhishiwenda",
+        "zswd",
+        "AI",
+        "问答"
+      ],
+      "args": [
+        "--ask"
+      ]
+    }
+  ]
+}

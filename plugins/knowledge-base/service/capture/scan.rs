@@ -1,0 +1,223 @@
+use super::*;
+use dj_studio::capture::Candidate;
+use std::{
+    collections::{HashSet, VecDeque},
+    fs::{self, File},
+    io::{Read, Seek},
+    os::windows::fs::MetadataExt,
+};
+
+const SKIP: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".kb",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "__pycache__",
+    ".venv",
+    "$recycle.bin",
+    "system volume information",
+    ".ssh",
+    "appdata",
+    ".codex",
+    ".claude",
+];
+const FORMATS:&str="txt md markdown json jsonl csv tsv xml yaml yml toml ini log js jsx ts tsx mjs cjs py java go rs c cpp h hpp cs rb php sh ps1 sql html htm css scss vue svelte pdf docx xlsx xls pptx png jpg jpeg webp gif bmp ods rst";
+pub(super) fn image(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+}
+#[derive(Default)]
+pub(in crate::studio) struct Scan {
+    pub(super) token: u64,
+    pub(super) files: Vec<Entry>,
+    pub(super) skipped: usize,
+}
+pub(super) struct Entry {
+    pub path: PathBuf,
+    pub card: Candidate,
+    pub job: Option<i64>,
+    pub hash: String,
+    pub ext: String,
+    pub link_only: bool,
+}
+fn digest(f: &mut File) -> Result<String> {
+    if f.metadata()?.len() > 104_857_600 {
+        let m = f.metadata()?;
+        return Ok(format!(
+            "metadata:{}:{}:{}",
+            m.len(),
+            m.creation_time(),
+            m.last_write_time()
+        ));
+    }
+    let mut sha = Sha256::new();
+    let size = std::io::copy(&mut f.take(104_857_601), &mut sha)?;
+    ensure!(size <= 104_857_600, "单个文件超过 100 MiB");
+    f.rewind()?;
+    Ok(hex::encode(sha.finalize()))
+}
+impl Entry {
+    pub fn check(&self) -> Result<File> {
+        safe_source(&self.path)?;
+        let mut f = session::pinned_local(&self.path, true)?
+            .pop()
+            .context("文件不可用")?;
+        ensure!(self.hash == digest(&mut f)?, "预览后内容已变化，请重新选择");
+        Ok(f)
+    }
+}
+impl Scan {
+    pub(super) fn collect(&mut self, home: &Path, paths: Vec<String>) -> Result<()> {
+        let db = database(home)?;
+        let mut seen = self
+            .files
+            .iter()
+            .map(|x| x.path.to_string_lossy().to_lowercase())
+            .collect::<HashSet<_>>();
+        let mut hashes = self
+            .files
+            .iter()
+            .map(|x| x.hash.clone())
+            .collect::<HashSet<_>>();
+        let mut queue = VecDeque::from(paths.into_iter().map(PathBuf::from).collect::<Vec<_>>());
+        let mut walked = 0;
+        let mut bytes = 0;
+        while let Some(p) = queue.pop_front() {
+            walked += 1;
+            if self.files.len() >= 200 || walked > 10000 || bytes > 1_073_741_824 {
+                self.skipped += queue.len() + 1;
+                break;
+            }
+            if !seen.insert(p.to_string_lossy().to_lowercase()) {
+                continue;
+            }
+            if p.starts_with(home)
+                || p.to_str()
+                    .and_then(|s| session::local_file(s).ok())
+                    .is_none()
+                || safe_source(&p.join("check")).is_err()
+            {
+                self.skipped += 1;
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                self.skipped += 1;
+                continue;
+            };
+            if meta.file_attributes() & (0x400 | 0x2 | 0x4) != 0
+                || p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                self.skipped += 1;
+                continue;
+            }
+            if meta.is_dir() {
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                if SKIP.contains(&name.as_str())
+                    || p.join(".doujiao2-library").exists()
+                    || p.join(".kb").exists()
+                {
+                    self.skipped += 1;
+                    continue;
+                }
+                let Ok(_hold) = session::pinned_local(&p.join("probe"), false) else {
+                    self.skipped += 1;
+                    continue;
+                };
+                if let Ok(children) = fs::read_dir(&p) {
+                    let mut children = children
+                        .take(10001usize.saturating_sub(queue.len()))
+                        .flatten()
+                        .map(|e| e.path())
+                        .collect::<Vec<_>>();
+                    children.sort();
+                    queue.extend(children);
+                } else {
+                    self.skipped += 1
+                }
+                continue;
+            }
+            let ext = p
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            if matches!(
+                ext.as_str(),
+                "exe"
+                    | "dll"
+                    | "lnk"
+                    | "url"
+                    | "scr"
+                    | "com"
+                    | "msi"
+                    | "bat"
+                    | "cmd"
+                    | "pfx"
+                    | "key"
+                    | "pem"
+                    | "env"
+            ) {
+                self.skipped += 1;
+                continue;
+            }
+            let blocked = meta.len() == 0;
+            let link_only =
+                meta.len() > 104_857_600 || !FORMATS.split_ascii_whitespace().any(|k| k == ext);
+            let hash = if blocked {
+                String::new()
+            } else {
+                let Ok(mut f) =
+                    session::pinned_local(&p, true).and_then(|mut v| v.pop().context("无法读取"))
+                else {
+                    self.skipped += 1;
+                    continue;
+                };
+                if meta.len() <= 104_857_600 {
+                    bytes += meta.len();
+                }
+                let Ok(hash) = digest(&mut f) else {
+                    self.skipped += 1;
+                    continue;
+                };
+                hash
+            };
+            let duplicate=!blocked&&(!hashes.insert(hash.clone())||db.query_row("SELECT EXISTS(SELECT 1 FROM capture_log l JOIN entries e ON e.id=l.entry WHERE l.hash=? AND NOT e.trashed AND l.done=1)",[&hash],|r|r.get::<_,bool>(0))?);
+            let status = if blocked {
+                "空文件"
+            } else if link_only {
+                "超限或不支持解析 · 仅保留引用"
+            } else if duplicate {
+                "重复内容"
+            } else if image(&ext) {
+                "图片 · 本地 OCR"
+            } else {
+                "可收录"
+            };
+            let card = Candidate {
+                name: p.to_string_lossy().into(),
+                size: meta.len(),
+                status: status.into(),
+                duplicate,
+                image: !link_only && image(&ext),
+                blocked,
+            };
+            self.files.push(Entry {
+                link_only,
+                job: None,
+                path: p,
+                card,
+                ext,
+                hash,
+            })
+        }
+        self.token = rand::random();
+        Ok(())
+    }
+}

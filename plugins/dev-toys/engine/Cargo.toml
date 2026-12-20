@@ -1,0 +1,29 @@
+[package]
+name = "dj-devtools-engine"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+croner = "3"
+fancy-regex = "0.21"
+hex = "0.4"
+hmac = "0.12"
+html5gum = { version = "0.9", default-features = false }
+md-5 = "0.10"
+percent-encoding = "2"
+png = "0.18"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+serde = "1"
+serde-transcode = "1.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+similar = { version = "2.7", features = ["unicode"] }
+
+[dev-dependencies]
+quircs = "0.10"

@@ -1,0 +1,24 @@
+{
+  "api": 3,
+  "id": "markdown-editor",
+  "title": "Markdown 编辑器",
+  "version": "2.10.0",
+  "summary": "编写、预览并导出 Markdown，支持历史版本、差异比较、草稿和格式检查。",
+  "order": 3,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "markdown-editor",
+  "keywords": [
+    "markdownbianjiqi",
+    "mdbjq",
+    "bianjiqi",
+    "md",
+    "文档",
+    "编辑器",
+    "预览",
+    "写作"
+  ]
+}

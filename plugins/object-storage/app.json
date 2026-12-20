@@ -1,0 +1,12 @@
+{
+  "api": 3,
+  "id": "object-storage",
+  "title": "对象存储管理",
+  "version": "2.10.0",
+  "summary": "连接 S3 兼容存储，浏览与预览对象，批量上传下载，分享限时链接。",
+  "order": 15,
+  "background": false,
+  "runtime": { "api": 2, "min": "2.2.0" },
+  "icon": "object-storage",
+  "keywords": ["duixiangcunchuguanli", "dxccgl", "S3", "MinIO", "OSS", "COS", "R2", "存储桶", "云存储", "上传", "下载", "预签名", "CDN"]
+}

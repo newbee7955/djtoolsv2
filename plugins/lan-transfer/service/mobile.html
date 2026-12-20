@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>豆角 · 局域网快传</title>
+<style>
+*{box-sizing:border-box}body{margin:24px auto;padding:0 18px;max-width:580px;font:16px/1.55 system-ui;color:#183d32;background:#f0f6f2}
+h1{font-size:24px}h2{font-size:17px;margin:0 0 12px}section{background:white;padding:18px;border-radius:16px;margin:14px 0}
+button,label{font:inherit;background:#126b51;color:white;border:none;display:inline-block;padding:10px 14px;border-radius:10px;margin:3px;cursor:pointer}
+input,textarea{width:100%;font:inherit;padding:12px;border:1px solid #ccddd7;border-radius:10px}
+p,small{font-size:14px;color:#507266}a{display:block;color:#126b51;padding:8px 0}article,a,p{overflow-wrap:anywhere}article{border-top:1px solid #e5eee9;margin-top:12px;padding-top:12px;white-space:pre-wrap}
+article button,#leave{font-size:13px;padding:5px 10px;background:#edf5f1;color:#126b51}progress{width:100%;accent-color:#126b51}#notice{color:#ad3c20}
+</style>
+<h1>局域网快传</h1>
+<p>豆角 · 请仅在可信网络使用。配对设备可以看到共享文件和最近 50 条消息。</p>
+<p id="notice" role="status"></p>
+<section id="pair"><form><h2>连接电脑</h2><input id="pin" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="电脑显示的 6 位配对码" required><button>配对</button></form></section>
+<main hidden>
+<button id="leave">断开此设备</button>
+<section><h2>发给电脑</h2><label>拍照<input hidden type="file" accept="image/*" capture="environment"></label>
+<label>选择文件<input hidden type="file" multiple></label>
+<p>一次最多 16 项、共 512 MiB，每项最多 256 MiB。</p>
+<progress value="0" max="1"></progress><p id="progress"></p></section>
+<section><h2>电脑共享</h2><div id="files"></div></section>
+<section><h2>消息</h2><textarea rows="3" placeholder="输入消息"></textarea><button id="send">发送</button><div id="messages"></div></section>
+</main><script src="/mobile.js"></script></html>

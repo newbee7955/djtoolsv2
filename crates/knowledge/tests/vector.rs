@@ -1,0 +1,207 @@
+use anyhow::Result;
+use dj_knowledge::*;
+
+fn draft(title: &str, body: &str) -> Draft {
+    Draft {
+        title: title.into(),
+        body: body.into(),
+        ..Default::default()
+    }
+}
+
+fn publish(kb: &mut Knowledge, body: &str) -> Result<i64> {
+    let id = kb
+        .handle(Op::Capture(draft("手册", body)))?
+        .selected
+        .unwrap()
+        .id;
+    kb.handle(Op::Change {
+        id,
+        action: Action::Publish,
+    })?;
+    Ok(id)
+}
+
+#[test]
+fn rebuild_only_sends_the_current_eligible_revision_and_revocation_purges_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    kb.handle(Op::Capture(draft("不可发送", "未审核正文")))?;
+    kb.handle(Op::Capture(draft("保密", "password=fixture")))?;
+    for (n, action) in [
+        Action::Private(true),
+        Action::Pause,
+        Action::Archive,
+        Action::Trash,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = publish(&mut kb, &format!("禁用样本 {n}"))?;
+        kb.handle(Op::Change { id, action })?;
+    }
+    let id = publish(&mut kb, "道路施工请绕行")?;
+    kb.handle(Op::Edit {
+        id,
+        draft: draft("待审标题", "内测替换版本"),
+    })?;
+    assert_eq!(
+        kb.rebuild_vectors("local", |texts| {
+            assert_eq!(texts, ["手册\n道路施工请绕行"]);
+            Ok(vec![vec![3., 4.]])
+        })?,
+        1
+    );
+    drop(kb);
+    let mut kb = Knowledge::open(dir.path())?;
+    assert_eq!(kb.vector_count("local")?, 1);
+    assert_eq!(kb.vector_count("other")?, 0);
+    let query = &[0.6, 0.8];
+    let hit = kb.vector_search("local", "封路", query)?;
+    assert_eq!(hit.total, 1);
+    let card = &hit.cards[0];
+    assert_eq!((card.id, card.version), (id, 1));
+    assert!(card.body.is_empty() && card.source.is_empty() && !card.review);
+    assert_eq!(kb.vector_search("other", "封路", query)?.total, 0);
+    kb.handle(Op::Change {
+        id,
+        action: Action::Publish,
+    })?;
+    assert_eq!(kb.vector_count("local")?, 0);
+    assert_eq!(kb.vector_search("local", "封路", query)?.total, 0);
+    kb.rebuild_vectors("local", |texts| {
+        assert_eq!(texts, ["待审标题\n内测替换版本"]);
+        Ok(vec![query.to_vec()])
+    })?;
+    kb.handle(Op::Change {
+        id,
+        action: Action::Private(true),
+    })?;
+    assert_eq!(kb.vector_count("local")?, 0);
+    assert_eq!(
+        kb.rebuild_vectors("local", |_| panic!("nothing eligible"))?,
+        0
+    );
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM vectors", [], |r| r.get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn hybrid_search_fuses_rankings_deduplicates_and_cites_matching_passages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    let both = publish(
+        &mut kb,
+        &format!("{}报销发票贴在右侧。", "文字占位".repeat(260)),
+    )?;
+    let lexical = publish(&mut kb, "报销清单")?;
+    let semantic = publish(&mut kb, "差旅凭证周五前上交")?;
+    publish(&mut kb, "无关文字")?;
+    let count = kb.rebuild_vectors("local", |texts| {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                if text.contains("差旅") {
+                    vec![9., 0.]
+                } else if text.contains("发票") {
+                    vec![2., 1.]
+                } else {
+                    vec![0., 1.]
+                }
+            })
+            .collect())
+    })?;
+    assert!(count > 4);
+    let query = &[10., 0.];
+    let hits = kb.vector_search("local", "报销", query)?;
+    assert_eq!(hits.total, 3);
+    assert_eq!(hits.cards[0].id, both);
+    assert!(hits.cards.iter().any(|c| c.id == lexical));
+    assert!(hits.cards.iter().any(|c| c.id == semantic));
+    let local = kb
+        .ask_with_vectors(None, "费用申请", "local", query)?
+        .chat
+        .unwrap();
+    assert_eq!(local.turns[0].citations[0].id, semantic);
+    assert!(local.turns[0].answer.contains("发票贴在右侧"));
+    let chat = kb
+        .answer_with_vectors(Some(local.id), "费用申请", "local", query, |prompt| {
+            assert!(prompt.contains("差旅凭证周五前上交"));
+            assert!(!prompt.contains("无关文字"));
+            assert!(!prompt.contains("报销清单"));
+            Ok("周五 [1]".into())
+        })?
+        .chat
+        .unwrap();
+    assert_eq!(chat.turns[1].answer, "周五 [1]");
+    kb.handle(Op::Change {
+        id: semantic,
+        action: Action::Pause,
+    })?;
+    assert!(kb
+        .handle(Op::Chat { id: chat.id })?
+        .chat
+        .unwrap()
+        .turns
+        .is_empty());
+    kb.handle(Op::Change {
+        id: semantic,
+        action: Action::Resume,
+    })?;
+    assert_eq!(kb.vector_count("local")?, count - 1);
+    kb.handle(Op::Change {
+        id: both,
+        action: Action::Archive,
+    })?;
+    kb.answer_with_vectors(None, "费用申请", "local", query, |_| {
+        panic!("revoked context")
+    })?;
+    Ok(())
+}
+
+#[test]
+fn failed_batches_and_invalid_vectors_keep_previous_index_intact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    publish(&mut kb, &"甲".repeat(20000))?;
+    let count = kb.rebuild_vectors("e", |texts| Ok(vec![vec![1., 0.]; texts.len()]))?;
+    let mut sent = 0;
+    assert!(kb
+        .rebuild_vectors("e", |texts| {
+            if sent > 0 {
+                anyhow::bail!("offline");
+            }
+            sent += texts.len();
+            Ok(vec![vec![0., 1.]; texts.len()])
+        })
+        .is_err());
+    assert!(sent > 0 && sent < count);
+    for bad in [vec![f32::NAN, 1.], vec![0., 0.], vec![], vec![1.; 65537]] {
+        assert!(kb
+            .rebuild_vectors("e", |texts| Ok(vec![bad.clone(); texts.len()]))
+            .is_err());
+        assert!(kb.vector_search("e", "测试", &bad).is_err());
+    }
+    assert!(kb.rebuild_vectors("e", |_| Ok(vec![])).is_err());
+    assert!(kb
+        .rebuild_vectors("e", |texts| {
+            let mut rows = vec![vec![1.]; texts.len()];
+            rows[0].push(0.);
+            Ok(rows)
+        })
+        .is_err());
+    assert!(kb.vector_search("e", "测试", &[1.]).is_err());
+    assert_eq!(kb.vector_count("e")?, count);
+    assert_eq!(kb.vector_search("e", "测试", &[1., 0.])?.total, 1);
+    assert_eq!(kb.vector_search("e", "测试", &[0., 1.])?.total, 0);
+    assert!(kb
+        .answer_with_vectors(None, "password=fixture", "e", &[1., 0.], |_| panic!(
+            "sensitive question"
+        ))
+        .is_err());
+    Ok(())
+}

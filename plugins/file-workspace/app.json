@@ -1,0 +1,23 @@
+{
+  "api": 2,
+  "id": "file-workspace",
+  "title": "文件工作区",
+  "version": "2.10.0",
+  "summary": "管理文件、目录、草稿和回收站。可将选定文档交给 Markdown 编辑器或知识库。",
+  "order": 2,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "file-workspace",
+  "keywords": [
+    "wenjiangongzuoqu",
+    "wjgzq",
+    "wj",
+    "文件夹",
+    "资源管理器",
+    "工作目录",
+    "草稿"
+  ]
+}

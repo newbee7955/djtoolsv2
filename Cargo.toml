@@ -1,0 +1,40 @@
+[workspace]
+exclude=["native"]
+resolver = "2"
+members = ["crates/visual","crates/profile","runtime/gpui","runtime/protocol","runtime/ui","plugins/panel","plugins/runtime-window", "crates/contract", "crates/catalog", "crates/supervisor", "crates/plugin-sdk", "plugins/runtime-service", "tools/xtask","plugins/dev-toys","plugins/dev-toys/engine","plugins/documents","crates/studio","crates/markdown","crates/workspace","crates/workspace/model","crates/knowledge","crates/knowledge/model","crates/embeddings","crates/video-downloader","crates/smb2","crates/album-models","crates/time-album"]
+
+[workspace.dependencies]
+dj-visual = {path="crates/visual"}
+dj-profile = {path="crates/profile"}
+dj-studio = { path = "crates/studio" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+ed25519-dalek = "2"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+tempfile = "3"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_System_Threading", "Win32_System_JobObjects",
+    "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Console",
+    "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_SystemServices",
+    "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_WindowsProgramming","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Shell_Common","Win32_System_Com","Win32_System_SystemInformation",
+] }
+dj-contract = { path = "crates/contract" }
+dj-supervisor = { path = "crates/supervisor" }
+dj-catalog = { path = "crates/catalog" }
+dj-plugin-sdk = { path = "crates/plugin-sdk" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 2
+debug = 0
+strip = "debuginfo"
+codegen-units = 16

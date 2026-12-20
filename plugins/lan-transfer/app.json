@@ -1,0 +1,24 @@
+{
+  "api": 3,
+  "id": "lan-transfer",
+  "title": "局域网快传",
+  "version": "2.10.0",
+  "summary": "在同一局域网通过手机浏览器和电脑双向传文件、发消息，支持一次性配对码和扫码连接。",
+  "order": 10,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "lan-transfer",
+  "keywords": [
+    "juyuwangkuaichuan",
+    "jywkc",
+    "kuaichuan",
+    "kc",
+    "传输",
+    "手机",
+    "扫码",
+    "发送文件"
+  ]
+}

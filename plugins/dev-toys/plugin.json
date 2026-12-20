@@ -1,0 +1,466 @@
+{
+  "format": "dj.plugin/1",
+  "id": "dev-toys",
+  "name": "开发者工具",
+  "publisher": "doujiao-official",
+  "version": "2.0.0",
+  "target": "x86_64-pc-windows-msvc",
+  "entry": "bin/worker.exe",
+  "host": {
+    "major": 2,
+    "minMinor": 0
+  },
+  "wire": {
+    "major": 1,
+    "minMinor": 0
+  },
+  "dataVersion": 1,
+  "surface": {
+    "mode": "template",
+    "key": "text-workbench",
+    "version": 1
+  },
+  "commands": [
+    {
+      "id": "dev-toys.format-json",
+      "title": "JSON 格式化",
+      "group": "JSON / YAML",
+      "hint": "输入 JSON",
+      "extra": "缩进可选 2、4 或 tab，默认 2 个空格",
+      "example": "{\"name\":\"豆角工具箱\",\"version\":\"2.0.0\",\"features\":[\"开发工具\",\"二维码\"],\"offline\":true}",
+      "exampleExtra": "2"
+    },
+    {
+      "id": "dev-toys.minify-json",
+      "title": "JSON 压缩",
+      "group": "JSON / YAML",
+      "hint": "输入 JSON",
+      "extra": "",
+      "example": "{\n  \"name\": \"豆角\",\n  \"offline\": true\n}",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.json-to-yaml",
+      "title": "JSON 转 YAML",
+      "group": "JSON / YAML",
+      "hint": "输入 JSON",
+      "extra": "",
+      "example": "{\"name\":\"豆角工具箱\",\"version\":\"2.0.0\",\"features\":[\"开发工具\",\"二维码\"],\"offline\":true}",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.yaml-to-json",
+      "title": "YAML 转 JSON",
+      "group": "JSON / YAML",
+      "hint": "输入 YAML",
+      "extra": "缩进可选 2、4 或 tab，默认 2 个空格",
+      "example": "name: 豆角工具箱\nfeatures:\n  - 开发工具\n  - 二维码\noffline: true",
+      "exampleExtra": "2"
+    },
+    {
+      "id": "dev-toys.base64-encode",
+      "title": "Base64 编码",
+      "group": "编解码",
+      "hint": "输入文本或选择文件",
+      "extra": "",
+      "example": "Hello 豆角工具箱！",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.base64-decode",
+      "title": "Base64 解码",
+      "group": "编解码",
+      "hint": "输入 UTF-8 文本的 Base64 编码",
+      "extra": "",
+      "example": "SGVsbG8g6LGG6KeS5bel5YW3566x77yB",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.url-encode",
+      "title": "URL 参数编码",
+      "group": "编解码",
+      "hint": "输入要编码的文本或 URL",
+      "extra": "",
+      "example": "https://doujiao.app/search?q=工具箱&theme=dark",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.url-decode",
+      "title": "URL 参数解码",
+      "group": "编解码",
+      "hint": "输入百分号编码文本",
+      "extra": "",
+      "example": "%E8%B1%86%E8%A7%92%20App",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.html-encode",
+      "title": "HTML 实体转义",
+      "group": "编解码",
+      "hint": "输入包含特殊字符的文本",
+      "extra": "",
+      "example": "<div class=\"box\">Hello & \"World\"</div>",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.html-decode",
+      "title": "HTML 实体还原",
+      "group": "编解码",
+      "hint": "输入包含 HTML 实体的文本",
+      "extra": "",
+      "example": "&lt;p&gt;豆角 &amp; 工具箱&lt;/p&gt;",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.jwt-decode",
+      "title": "JWT 解析",
+      "group": "编解码",
+      "hint": "输入 JWT，仅解析结构和过期时间，不验证签名",
+      "extra": "",
+      "example": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRvdWppYW8gRGV2ZWxvcGVyIiwiYWRtaW4iOnRydWUsImlhdCI6MTUxNjIzOTAyMiwiZXhwIjoyNTI0NjA4MDAwfQ.POsm7qWkPq6s55V_V-wQ_Q9_hT3iK5R0FwM3j6n-P5M",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.hash-all",
+      "title": "全部哈希",
+      "group": "哈希",
+      "hint": "输入文本或选择文件",
+      "extra": "可选 upper 大写或 lower 小写，默认小写",
+      "example": "Hello 豆角工具箱",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.md5",
+      "title": "MD5",
+      "group": "哈希",
+      "hint": "输入文本或选择文件",
+      "extra": "可选 upper 大写或 lower 小写，默认小写",
+      "example": "Hello 豆角工具箱",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.sha1",
+      "title": "SHA-1",
+      "group": "哈希",
+      "hint": "输入文本或选择文件",
+      "extra": "可选 upper 大写或 lower 小写，默认小写",
+      "example": "Hello 豆角工具箱",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.sha256",
+      "title": "SHA-256",
+      "group": "哈希",
+      "hint": "输入文本或选择文件",
+      "extra": "可选 upper 大写或 lower 小写，默认小写",
+      "example": "Hello 豆角工具箱",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.sha512",
+      "title": "SHA-512",
+      "group": "哈希",
+      "hint": "输入文本或选择文件",
+      "extra": "可选 upper 大写或 lower 小写，默认小写",
+      "example": "Hello 豆角工具箱",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.hmac-sha256",
+      "title": "HMAC-SHA256",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.hmac-sha512",
+      "title": "HMAC-SHA512",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.hmac-sha1",
+      "title": "HMAC-SHA1",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.hmac-sha256-upper",
+      "title": "HMAC-SHA256 大写",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.hmac-sha512-upper",
+      "title": "HMAC-SHA512 大写",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.hmac-sha1-upper",
+      "title": "HMAC-SHA1 大写",
+      "group": "哈希",
+      "hint": "输入消息内容",
+      "extra": "输入密钥，保留首尾空白",
+      "example": "Hello HMAC",
+      "exampleExtra": "demo-key"
+    },
+    {
+      "id": "dev-toys.checksum",
+      "title": "哈希比对",
+      "group": "哈希",
+      "hint": "输入原始哈希或字符串",
+      "extra": "输入待比对值，忽略大小写和首尾空白",
+      "example": "900150983cd24fb0d6963f7d28e17f72",
+      "exampleExtra": "900150983CD24FB0D6963F7D28E17F72"
+    },
+    {
+      "id": "dev-toys.time-now",
+      "title": "当前时间",
+      "group": "时间",
+      "hint": "直接运行获取当前时间和时间戳",
+      "extra": "",
+      "example": "",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.timestamp-to-date",
+      "title": "时间戳转日期",
+      "group": "时间",
+      "hint": "输入 Unix 时间戳，留空使用当前时间",
+      "extra": "单位可选 s 秒、ms 毫秒或 auto 自动识别",
+      "example": "1718000000123",
+      "exampleExtra": "auto"
+    },
+    {
+      "id": "dev-toys.date-to-timestamp",
+      "title": "日期转时间戳",
+      "group": "时间",
+      "hint": "输入本地日期时间或 ISO 8601，留空使用当前时间",
+      "extra": "",
+      "example": "2026-01-01 09:00:00",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.cron",
+      "title": "Cron 解析",
+      "group": "时间",
+      "hint": "Cron 表达式，按 [秒] 分 时 日 月 周 排列",
+      "extra": "可选起算时间，留空从本地当前时间推算",
+      "example": "0 9 * * 1-5",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.cron-minute",
+      "title": "Cron 每分钟",
+      "group": "时间",
+      "hint": "Cron 表达式，按 [秒] 分 时 日 月 周 排列",
+      "extra": "可选起算时间，留空从本地当前时间推算",
+      "example": "* * * * *",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.cron-hour",
+      "title": "Cron 每小时",
+      "group": "时间",
+      "hint": "Cron 表达式，按 [秒] 分 时 日 月 周 排列",
+      "extra": "可选起算时间，留空从本地当前时间推算",
+      "example": "0 * * * *",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.cron-midnight",
+      "title": "Cron 每天午夜",
+      "group": "时间",
+      "hint": "Cron 表达式，按 [秒] 分 时 日 月 周 排列",
+      "extra": "可选起算时间，留空从本地当前时间推算",
+      "example": "0 0 * * *",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.cron-weekdays",
+      "title": "Cron 工作日 9 点",
+      "group": "时间",
+      "hint": "Cron 表达式，按 [秒] 分 时 日 月 周 排列",
+      "extra": "可选起算时间，留空从本地当前时间推算",
+      "example": "0 9 * * 1-5",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.regex",
+      "title": "正则测试",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "欢迎联系 support@doujiao.app 或 admin@example.com。",
+      "exampleExtra": "/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/gi"
+    },
+    {
+      "id": "dev-toys.regex-email",
+      "title": "电子邮箱",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "欢迎联系 support@doujiao.app 或 admin@example.com。",
+      "exampleExtra": "/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\\.[a-zA-Z0-9-.]+/gi"
+    },
+    {
+      "id": "dev-toys.regex-phone",
+      "title": "中国手机号",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "联系电话 13800138000",
+      "exampleExtra": "/1[3-9][0-9]{9}/gi"
+    },
+    {
+      "id": "dev-toys.regex-ipv4",
+      "title": "IPv4 地址",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "网关 192.168.1.1，回环 127.0.0.1",
+      "exampleExtra": "/(?<![0-9])(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:\\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}(?![0-9])/gi"
+    },
+    {
+      "id": "dev-toys.regex-url",
+      "title": "URL 网址",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "访问 https://doujiao.app/search?q=rust 获取更多信息",
+      "exampleExtra": "/https?:\\/\\/[\\w.-]+(?::[0-9]+)?(?:\\/[^\\s<>\"，。]*)?/gi"
+    },
+    {
+      "id": "dev-toys.regex-chinese",
+      "title": "中文字符",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "Hello 豆角工具箱！",
+      "exampleExtra": "/[\\u4e00-\\u9fa5]+/gi"
+    },
+    {
+      "id": "dev-toys.regex-date",
+      "title": "日期",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "日期 2026-01-01",
+      "exampleExtra": "/[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])/gi"
+    },
+    {
+      "id": "dev-toys.regex-id",
+      "title": "18 位身份证号",
+      "group": "正则",
+      "hint": "输入待匹配的文本",
+      "extra": "输入正则或 /正则/gims，直接输入默认 gi",
+      "example": "格式示例 99000020000101000X",
+      "exampleExtra": "/[1-9][0-9]{5}(?:18|19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]/gi"
+    },
+    {
+      "id": "dev-toys.uuid",
+      "title": "UUID / GUID",
+      "group": "生成器",
+      "hint": "输入数量 1–50，默认 5",
+      "extra": "可选 upper 大写、compact 去连字符，用空格组合",
+      "example": "5",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.password",
+      "title": "随机密码",
+      "group": "生成器",
+      "hint": "输入每组长度 6–48，默认 16，共生成 5 组",
+      "extra": "选用 A 大写、a 小写、1 数字、! 符号，附加 - 排除 1lI0O",
+      "example": "16",
+      "exampleExtra": "Aa1!-"
+    },
+    {
+      "id": "dev-toys.color",
+      "title": "颜色换算",
+      "group": "生成器",
+      "hint": "输入六位 HEX 颜色，如 #6366f1",
+      "extra": "",
+      "example": "#6366f1",
+      "exampleExtra": ""
+    },
+    {
+      "id": "dev-toys.diff-lines",
+      "title": "按行比对",
+      "group": "文本差异",
+      "hint": "输入原始文本",
+      "extra": "输入修改后的文本",
+      "example": "const name = '豆角';\nreturn name;",
+      "exampleExtra": "const name = '豆角工具箱';\nreturn name;"
+    },
+    {
+      "id": "dev-toys.diff-words",
+      "title": "按词比对",
+      "group": "文本差异",
+      "hint": "输入原始文本",
+      "extra": "输入修改后的文本",
+      "example": "Hello, old world!",
+      "exampleExtra": "Hello, new world!"
+    },
+    {
+      "id": "dev-toys.diff-chars",
+      "title": "按字符比对",
+      "group": "文本差异",
+      "hint": "输入原始文本",
+      "extra": "输入修改后的文本",
+      "example": "豆角 1.0",
+      "exampleExtra": "豆角 2.0"
+    },
+    {
+      "id": "dev-toys.qr-code",
+      "title": "生成二维码",
+      "group": "二维码",
+      "hint": "输入文字或网址",
+      "extra": "依次输入纠错等级 L/M/Q/H、尺寸 160–360、前景色、背景色",
+      "example": "https://doujiao.app",
+      "exampleExtra": "M 240 #000000 #ffffff"
+    }
+  ],
+  "services": [
+    {
+      "id": "clipboard",
+      "major": 1
+    },
+    {
+      "id": "workspace",
+      "major": 1
+    }
+  ],
+  "permissions": [
+    {
+      "op": "clipboard.write",
+      "scope": "user-action",
+      "required": false
+    },
+    {
+      "op": "workspace.read",
+      "scope": "selected-file",
+      "required": false
+    },
+    {
+      "op": "workspace.write",
+      "scope": "selected-file",
+      "required": false
+    }
+  ]
+}

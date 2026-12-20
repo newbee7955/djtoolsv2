@@ -1,0 +1,61 @@
+[package]
+name = "dj-plugin-window"
+version = "2.4.0"
+edition = "2021"
+publish = false
+autobins=false
+build=false
+
+[lib]
+name="view"
+path="src/main.rs"
+crate-type=["cdylib"]
+
+[dependencies]
+image={version="0.25",default-features=false,features=["png"],optional=true}
+tiny-skia={version="0.12",default-features=false,features=["std","simd"],optional=true}
+dj-visual.workspace=true
+dj-profile.workspace=true
+raw-window-handle = "0.6"
+dj-markdown={path="../../crates/markdown"}
+chrono = { version="0.4", default-features=false,features=["clock"] }
+dj-studio.workspace = true
+async-channel = "2"
+dj-contract.workspace = true
+base64.workspace = true
+windows-sys={workspace=true,features=["Win32_Security_Cryptography"]}
+windows={version="0.62",optional=true,features=["Win32_Graphics_Gdi","Win32_System_Ole","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Memory","Win32_System_DataExchange","Win32_UI_Shell","Win32_Foundation","Win32_System_SystemServices"]}
+windows-core={version="0.62",optional=true}
+gpui-kit={package="dj-gpui",path="../../runtime/gpui"}
+dj-native={path="../../native"}
+dj-catalog.workspace=true
+rand.workspace=true
+anyhow.workspace=true
+serde.workspace=true
+serde_json.workspace=true
+ring="0.17"
+zeroize="1"
+sha2.workspace=true
+hex.workspace=true
+tempfile.workspace=true
+
+[features]
+default=["knowledge"]
+knowledge=[]
+markdown=[]
+settings=[]
+sample=[]
+files=[]
+tools=[]
+downloader=[]
+samba=[]
+album=[]
+clips=[]
+lan=[]
+picture=["dep:image","dep:tiny-skia"]
+snip-fixture=["picture"]
+assist=["dep:image","image/jpeg"]
+recorder=[]
+storage=[]
+analyzer=[]
+stash=["dep:windows","dep:windows-core"]

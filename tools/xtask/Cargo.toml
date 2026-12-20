@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+dj-devtools-engine = { path = "../../plugins/dev-toys/engine" }
+anyhow.workspace = true
+rand.workspace = true
+hex.workspace = true
+dj-contract.workspace = true
+dj-catalog.workspace = true
+dj-supervisor.workspace = true
+ed25519-dalek.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true

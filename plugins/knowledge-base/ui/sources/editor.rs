@@ -1,0 +1,295 @@
+use super::*;
+fn split(v: &str) -> Vec<String> {
+    v.split([',', '，', '、', ';', '；', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+fn toggle(
+    cx: &Ctx,
+    id: &'static str,
+    text: &'static str,
+    on: bool,
+    flip: fn(&mut Config),
+) -> impl IntoElement {
+    small(
+        cx,
+        id,
+        format!("{}  {text}", if on { "✓" } else { "○" }),
+        on,
+        move |s, _, cx| {
+            if let Some(c) = &mut s.desk.sources_panel.edit {
+                flip(c);
+            }
+            cx.notify();
+        },
+    )
+}
+impl Desktop {
+    pub(super) fn source_edit(&mut self, c: Config, w: &mut Window, cx: &mut Ctx) {
+        let p = &mut self.desk.sources_panel;
+        p.clear_token(w, cx);
+        p.choices.clear();
+        p.scope.reset();
+        p.choice_rows.reset();
+        for (id, value) in [
+            ("name", c.name.clone()),
+            ("base", c.base.clone()),
+            ("account", c.account.clone()),
+            ("keys", c.keys.join(", ")),
+            ("pages", c.pages.join(", ")),
+            ("labels", c.labels.join(", ")),
+            ("extra", c.extra.clone()),
+            ("space", c.space.clone()),
+            ("category", c.category.clone()),
+            ("kind", c.kind.clone()),
+            ("minutes", c.minutes.to_string()),
+            ("limit", c.limit.to_string()),
+            ("delay", c.delay.to_string()),
+        ] {
+            p.set(id, &value, w, cx);
+        }
+        p.edit = Some(c);
+        self.desk.sources.notice.clear();
+        cx.notify()
+    }
+    fn submit_source(&mut self, kind: usize, cx: &mut Ctx) {
+        let p = &self.desk.sources_panel;
+        let Some(mut c) = p.edit.clone() else { return };
+        c.name = p.val("name", cx);
+        c.base = p.val("base", cx);
+        c.account = p.val("account", cx);
+        c.keys = split(&p.val("keys", cx));
+        c.pages = split(&p.val("pages", cx));
+        c.labels = split(&p.val("labels", cx));
+        c.extra = p.val("extra", cx);
+        c.space = p.val("space", cx);
+        c.kind = p.val("kind", cx);
+        c.category = p.val("category", cx);
+        c.minutes = p.val("minutes", cx).parse().unwrap_or(0);
+        c.limit = p.val("limit", cx).parse().unwrap_or(0);
+        c.delay = p.val("delay", cx).parse().unwrap_or(u32::MAX);
+        if c.base.is_empty() {
+            self.alert("请先填写站点地址", cx);
+            return;
+        }
+        let secret = p.val("token", cx);
+        let action = match kind {
+            0 => "读取当前登录用户",
+            1 => "读取项目或空间清单",
+            _ => "保存当前配置，并启用定时同步",
+        };
+        let message = format!(
+            "{action}？\n\n{}{}\n\n{}",
+            c.base,
+            http_warning(&c),
+            if kind == 2 {
+                format!("程序运行期间每 {} 分钟只读同步配置范围，每 24 小时核对一次。范围外的已关联资料会标记缺失并设为私密。定时任务不会调用 AI。",c.minutes)
+            } else {
+                "仅向此站点发送凭据，使用只读 GET 请求。".into()
+            }
+        );
+        let confirm = kind != 2 || c.enabled;
+        let draft = Draft {
+            config: c,
+            token: (!secret.is_empty()).then_some(secret),
+        };
+        let op = match kind {
+            0 => S::Test(draft),
+            1 => S::Discover(draft),
+            _ => S::Save(draft),
+        };
+        if confirm {
+            self.confirm(message, cx, move |s, _, cx| s.source_send(op, cx))
+        } else {
+            self.source_send(op, cx)
+        }
+    }
+    pub(super) fn source_editor(&self, c: &Config, cx: &mut Ctx) -> Div {
+        let p = &self.desk.sources_panel;
+        let mut targets = row().flex_wrap().child(hint("现有空间"));
+        for (i, (name, private)) in p.spaces.iter().enumerate() {
+            let name = name.clone();
+            let text = if *private {
+                format!("{name} · 私密")
+            } else {
+                name.clone()
+            };
+            targets = targets.child(small(
+                cx,
+                format!("src-space-{i}"),
+                text,
+                p.val("space", cx) == name,
+                move |s, w, cx| {
+                    let p = &mut s.desk.sources_panel;
+                    p.set("space", &name, w, cx);
+                    if p.spaces.iter().any(|(k, flag)| k == &name && *flag) {
+                        if let Some(edit) = p.edit.as_mut() {
+                            edit.private = true;
+                            edit.ai = false;
+                        }
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        let mut types = row().flex_wrap().child(hint("已有类型"));
+        for (i, (key, name)) in p.types.iter().enumerate() {
+            let key = key.clone();
+            types = types.child(small(
+                cx,
+                format!("src-type-{i}"),
+                name.clone(),
+                p.val("kind", cx) == key,
+                move |s, w, cx| {
+                    s.desk.sources_panel.set("kind", &key, w, cx);
+                    cx.notify();
+                },
+            ));
+        }
+        let jira = c.provider == Provider::Jira;
+        let cancel = |s: &mut Desktop, w: &mut Window, cx: &mut Ctx| {
+            s.desk.sources_panel.clear_token(w, cx);
+            s.source_send(S::Refresh, cx)
+        };
+        let mut scope = card()
+            .flex_none()
+            .gap_3()
+            .child(title(if jira {
+                "同步项目"
+            } else {
+                "同步空间和页面"
+            }))
+            .child(p.field(
+                "keys",
+                if jira {
+                    "项目 Key，可用逗号分隔"
+                } else {
+                    "空间 Key，可用逗号分隔"
+                },
+            ));
+        if !p.choices.is_empty() {
+            let total = p.choices.len();
+            let loaded = p.scope.loaded(24, total);
+            let epoch = p.scope.epoch;
+            let groups = loaded.div_ceil(8);
+            let list = p.choice_rows.render(groups + 1, cx, move |s, i, cx| {
+                if i >= groups {
+                    return kit::more(
+                        cx,
+                        "scopes-more",
+                        loaded,
+                        Some(total),
+                        s.busy,
+                        false,
+                        move |s, _, cx| {
+                            let p = &mut s.desk.sources_panel;
+                            if s.desk.page == Page::Connections
+                                && p.edit.is_some()
+                                && p.scope.advance(epoch, loaded, 24, total)
+                            {
+                                cx.notify()
+                            }
+                        },
+                    )
+                    .into_any_element();
+                }
+                let p = &s.desk.sources_panel;
+                let keys = split(&p.val("keys", cx));
+                let mut options = row().flex_wrap().pb_2();
+                for (key, name) in p.choices.iter().take(loaded).skip(i * 8).take(8) {
+                    let selected = keys.contains(key);
+                    let k = key.clone();
+                    options = options.child(small(
+                        cx,
+                        format!("scope-{k}"),
+                        short(&format!("{}  {name}", k), 24),
+                        selected,
+                        move |s, w, cx| {
+                            let p = &s.desk.sources_panel;
+                            let mut keys = split(&p.val("keys", cx));
+                            if keys.contains(&k) {
+                                keys.retain(|x| x != &k)
+                            } else {
+                                keys.push(k.clone())
+                            }
+                            p.set("keys", &keys.join(", "), w, cx);
+                            cx.notify()
+                        },
+                    ));
+                }
+                options.into_any_element()
+            });
+            scope = scope.child(col().flex_none().h(px(185.)).child(list));
+        }
+        if !jira {
+            scope = scope.child(p.field(
+                "pages",
+                "页面 ID，可用逗号分隔。包含指定页面及全部子页，可以与空间合并。",
+            ));
+        }
+        scope = scope.child(row().child(p.field("labels", "筛选标签")).child(p.field(
+            "extra",
+            if jira {
+                "附加 JQL 条件"
+            } else {
+                "附加 CQL 条件"
+            },
+        )));
+        col().flex_none().gap_3().child(row().child(title(format!("{} {:?} 连接器",if c.id==0{"接入"}else{"编辑"},c.provider)))
+            .child(div().flex_1()).child(btn(cx,"edit-back","取消",false,cancel)).child(btn(cx,"edit-save","保存连接器",true,|s,_,cx|s.submit_source(2,cx))))
+          .child(card().flex_none().gap_3()
+            .when(c.id==0,|r|r.child(row().child(hint("服务类型"))
+                .child(small(cx,"provider-conf","Confluence",!jira,|s,w,cx|s.switch_source_provider(Provider::Confluence,w,cx)))
+                .child(small(cx,"provider-jira","Jira",jira,|s,w,cx|s.switch_source_provider(Provider::Jira,w,cx)))))
+            .child(row().child(p.field("name","连接器名称")).child(p.field("base","服务地址，支持上下文路径")))
+            .child(row().flex_wrap()
+                .child(toggle(cx,"cloud","Atlassian Cloud",c.cloud,|c|c.cloud = !c.cloud))
+                .child(toggle(cx,"basic","账号密码 / API Token",c.basic,|c|c.basic = !c.basic))
+                .child(toggle(cx,"direct","绕过全局代理",c.direct,|c|c.direct = !c.direct))
+                .child(toggle(cx,"http","允许可信内网 HTTP",c.allow_http,|c|c.allow_http = !c.allow_http)))
+            .child(hint("默认使用自建服务、PAT 和全局代理。使用 HTTP 时，账号和凭据将以明文传输。"))
+            .child(row().when(c.basic,|r|r.child(p.field("account","用户名或邮箱")))
+                .child(p.field("token",if c.has_secret{"凭据已保存，留空保留"}else if c.basic{"密码或 API Token"}else{"Personal Access Token"})))
+            .child(row().flex_wrap().child(btn(cx,"src-test","测试连接",false,|s,_,cx|s.submit_source(0,cx)))
+                .child(btn(cx,"src-discover",if jira{"拉取项目列表"}else{"拉取空间列表"},false,|s,_,cx|s.submit_source(1,cx)))))
+          .child(scope)
+          .child(card().flex_none().gap_3().child(title("归档位置"))
+            .child(targets).child(types)
+            .child(row().child(p.field("space","知识库空间")).child(p.field("category","分类前缀")).child(p.field("kind","条目类型")))
+            .child(row().flex_wrap()
+                .child(toggle(cx,"private","默认私密",c.private,|c|{c.private = !c.private;if c.private{c.ai=false}}))
+                .when(jira,|r|r.child(toggle(cx,"comments","包含评论",c.comments,|c|c.comments = !c.comments)))
+                .when(!jira,|r|r.child(toggle(cx,"mirror","按页面树镜像分类",c.mirror,|c|c.mirror = !c.mirror)))
+                .when(!c.private&&!self.desk.options.private_first,|r|r.child(toggle(cx,"rerun","更新后请求 AI 摘要",c.ai,|c|c.ai = !c.ai))))
+            .child(hint(if self.desk.options.private_first{"全局私密开关已启用，所有新资料均按私密收录。"}else{"普通资料仍须审核。AI 摘要仅在手动确认时使用全局归类总结模型，跳过私密或敏感内容。"})))
+          .child(card().flex_none().gap_3().child(row().child(title("同步策略")).child(toggle(cx,"timer","启用定时同步",c.enabled,|c|c.enabled = !c.enabled)))
+            .child(row().child(p.field("minutes","轮询间隔（分钟）")).child(p.field("limit","条数上限")).child(p.field("delay","请求间隔（毫秒）")))
+            .child(hint("每 5–1440 分钟同步一次，最多 50000 条。每个请求间隔 0–5000 毫秒。截断的结果不标记缺失或推进游标。")))
+          .child(row().child(div().flex_1()).child(btn(cx,"edit-cancel","取消",false,cancel))
+                 .child(btn(cx,"edit-submit","保存连接器",true,|s,_,cx|s.submit_source(2,cx))))
+    }
+    fn switch_source_provider(&mut self, provider: Provider, w: &mut Window, cx: &mut Ctx) {
+        let p = &mut self.desk.sources_panel;
+        if let Some(current) = &p.edit {
+            if current.provider == provider || current.id != 0 {
+                return;
+            }
+            if p.val("name", cx) == format!("{:?}", current.provider) {
+                p.set("name", &format!("{provider:?}"), w, cx);
+            }
+        }
+        for id in ["keys", "pages", "extra", "labels"] {
+            p.set(id, "", w, cx);
+        }
+        p.clear_token(w, cx);
+        p.choices.clear();
+        p.scope.reset();
+        p.choice_rows.reset();
+        if let Some(current) = &mut p.edit {
+            current.provider = provider;
+        }
+        cx.notify();
+    }
+}

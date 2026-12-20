@@ -1,0 +1,373 @@
+[
+  {
+    "id": "ai-assistant",
+    "folder": "ai-assistant",
+    "version": "1.0.4",
+    "permissions": [
+      {
+        "capability": "ai.assistant"
+      }
+    ]
+  },
+  {
+    "id": "clipboard-history",
+    "folder": "clipboard-history",
+    "version": "1.2.1",
+    "permissions": [
+      {
+        "capability": "clipboard.history"
+      },
+      {
+        "capability": "knowledge.base.ingest"
+      }
+    ]
+  },
+  {
+    "id": "dev-toys",
+    "folder": "dev-toys",
+    "version": "1.0.0",
+    "permissions": [
+      {
+        "capability": "clipboard.history"
+      },
+      {
+        "capability": "workspace"
+      }
+    ]
+  },
+  {
+    "id": "disk-cleaner",
+    "folder": "disk-cleaner",
+    "version": "1.0.0",
+    "permissions": [
+      {
+        "capability": "disk.clean"
+      }
+    ]
+  },
+  {
+    "id": "drop-shelf",
+    "folder": "drop-shelf",
+    "version": "1.0.1",
+    "permissions": [
+      {
+        "capability": "drop.shelf"
+      },
+      {
+        "capability": "clipboard.history"
+      }
+    ]
+  },
+  {
+    "id": "image-editor",
+    "folder": "image-editor",
+    "version": "1.1.0",
+    "permissions": [
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "clipboard.history"
+      },
+      {
+        "capability": "screen.capture"
+      }
+    ]
+  },
+  {
+    "id": "knowledge-base",
+    "folder": "knowledge-base",
+    "version": "1.7.3",
+    "permissions": [
+      {
+        "capability": "knowledge.base"
+      }
+    ]
+  },
+  {
+    "id": "lan-transfer",
+    "folder": "lan-transfer",
+    "version": "1.1.0",
+    "permissions": [
+      {
+        "capability": "lan.transfer"
+      }
+    ]
+  },
+  {
+    "id": "markdown-editor",
+    "folder": "markdown-editor",
+    "version": "1.5.4",
+    "permissions": [
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "knowledge.base.ingest"
+      }
+    ]
+  },
+  {
+    "id": "media-converter",
+    "folder": "media-converter",
+    "version": "1.0.0",
+    "permissions": [
+      {
+        "capability": "media.convert"
+      },
+      {
+        "capability": "workspace"
+      }
+    ]
+  },
+  {
+    "id": "notepad",
+    "folder": "notepad",
+    "version": "1.4.4",
+    "permissions": [
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "knowledge.base.ingest"
+      }
+    ]
+  },
+  {
+    "id": "object-storage",
+    "folder": "object-storage",
+    "version": "1.0.5",
+    "permissions": [
+      {
+        "capability": "download.enqueue",
+        "formats": [
+          "*"
+        ]
+      },
+      {
+        "capability": "object.storage"
+      }
+    ]
+  },
+  {
+    "id": "ocr-recognizer",
+    "folder": "ocr-recognizer",
+    "version": "1.0.0",
+    "permissions": [
+      {
+        "capability": "screen.capture"
+      },
+      {
+        "capability": "clipboard.history"
+      },
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "network.request",
+        "hosts": [
+          "*"
+        ],
+        "methods": [
+          "GET",
+          "POST"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "remote-assist",
+    "folder": "remote-assist",
+    "version": "1.2.1",
+    "permissions": [
+      {
+        "capability": "remote.desktop.view"
+      },
+      {
+        "capability": "remote.desktop.control"
+      },
+      {
+        "capability": "remote.file.transfer"
+      },
+      {
+        "capability": "remote.clipboard.sync"
+      }
+    ]
+  },
+  {
+    "id": "samba-manager",
+    "folder": "samba-manager",
+    "version": "1.0.3",
+    "permissions": [
+      {
+        "capability": "samba.client"
+      },
+      {
+        "capability": "media.merge"
+      }
+    ]
+  },
+  {
+    "id": "screen-pin",
+    "folder": "screen-pin",
+    "version": "1.1.0",
+    "permissions": [
+      {
+        "capability": "screen.pin"
+      },
+      {
+        "capability": "clipboard.history"
+      },
+      {
+        "capability": "screen.capture"
+      },
+      {
+        "capability": "knowledge.base.ingest"
+      }
+    ]
+  },
+  {
+    "id": "screen-recorder",
+    "folder": "screen-recorder",
+    "version": "1.0.0",
+    "permissions": [
+      {
+        "capability": "screen.record"
+      },
+      {
+        "capability": "workspace"
+      }
+    ]
+  },
+  {
+    "id": "time-album",
+    "folder": "time-album",
+    "version": "1.8.2",
+    "permissions": [
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "object.storage"
+      },
+      {
+        "capability": "network.request",
+        "hosts": [
+          "tile.openstreetmap.org"
+        ],
+        "methods": [
+          "GET"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "video-analyzer",
+    "folder": "video-analyzer",
+    "version": "1.4.10",
+    "permissions": [
+      {
+        "capability": "media.convert"
+      },
+      {
+        "capability": "media.merge"
+      },
+      {
+        "capability": "media.frames"
+      },
+      {
+        "capability": "media.subtitle"
+      },
+      {
+        "capability": "media.transcribe"
+      },
+      {
+        "capability": "ai.proxy"
+      },
+      {
+        "capability": "vision.models"
+      },
+      {
+        "capability": "knowledge.base.ingest"
+      },
+      {
+        "capability": "download.enqueue",
+        "formats": [
+          "mp4",
+          "m4s",
+          "flv"
+        ]
+      },
+      {
+        "capability": "browser.login",
+        "domain": "douyin.com"
+      },
+      {
+        "capability": "workspace"
+      },
+      {
+        "capability": "network.request",
+        "hosts": [
+          "www.douyin.com",
+          "v.douyin.com",
+          "m.douyin.com",
+          "*.douyinvod.com",
+          "*.amemv.com",
+          "api.bilibili.com",
+          "www.bilibili.com",
+          "space.bilibili.com",
+          "b23.tv",
+          "*.bilivideo.com",
+          "*.bilivideo.cn",
+          "*.edge.mountaintoys.cn",
+          "*.hdslb.com"
+        ],
+        "methods": [
+          "GET",
+          "POST"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "video-downloader",
+    "folder": "downloader",
+    "version": "1.0.1",
+    "permissions": [
+      {
+        "capability": "network.request",
+        "hosts": [
+          "www.douyin.com",
+          "v.douyin.com",
+          "m.douyin.com",
+          "*.douyinvod.com",
+          "*.amemv.com",
+          "api.bilibili.com",
+          "www.bilibili.com",
+          "b23.tv",
+          "*.bilivideo.com",
+          "*.hdslb.com"
+        ],
+        "methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      {
+        "capability": "download.enqueue",
+        "formats": [
+          "mp4",
+          "m4s",
+          "flv"
+        ]
+      },
+      {
+        "capability": "media.merge"
+      },
+      {
+        "capability": "browser.login",
+        "domain": "douyin.com"
+      }
+    ]
+  }
+]

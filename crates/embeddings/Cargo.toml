@@ -1,0 +1,16 @@
+[package]
+name = "dj-embeddings"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }

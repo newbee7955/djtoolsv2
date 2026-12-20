@@ -1,0 +1,92 @@
+[package]
+name = "dj-plugin-service"
+version = "2.0.0"
+edition = "2021"
+publish = false
+[[bin]]
+name = "dj-services"
+path = "src/bin/services.rs"
+required-features = ["settings"]
+
+[dependencies]
+ort={version="=2.0.0-rc.15",default-features=false,features=["load-dynamic","api-17"],optional=true}
+dj-visual={workspace=true,optional=true}
+roxmltree={version="0.21.3",optional=true}
+webrtc={version="0.14.0",optional=true}
+tokio={version="1",features=["rt-multi-thread","net","sync","time","macros"],optional=true}
+rustls={version="0.23",default-features=false,features=["aws_lc_rs","std"],optional=true}
+tokio-tungstenite={version="0.28",features=["rustls-tls-webpki-roots"],optional=true}
+futures-util={version="0.3",features=["sink"],optional=true}
+flate2="1"
+qrcode={version="0.14.1",default-features=false,optional=true}
+tiny-skia={version="0.12",optional=true}
+dj-profile.workspace=true
+unicode-normalization={optional=true,version="0.1"}
+rusqlite={version="0.37",features=["bundled"]}
+chrono={optional=true,version="0.4",default-features=false,features=["clock"]}
+regex="1"
+notify={optional=true,version="9"}
+ruzstd={optional=true,version="0.8"}
+image={optional=true,version="0.25",default-features=false,features=["png","jpeg","webp","bmp","gif"]}
+dj-devtools-engine={optional=true,path="../../plugins/dev-toys/engine"}
+httparse="1"
+subtle="2"
+windows={version="0.62",features=["Foundation","ApplicationModel_DataTransfer","Media_Ocr","Graphics_Imaging","Storage_Streams","Globalization"]}
+dj-embeddings={path="../../crates/embeddings"}
+dj-album-models={path="../../crates/album-models"}
+html5gum={optional=true,version="0.9"}
+dj-workspace={path="../../crates/workspace"}
+dj-knowledge={optional=true,path="../../crates/knowledge"}
+dj-video-downloader={optional=true,path="../../crates/video-downloader"}
+dj-smb2={optional=true,path="../../crates/smb2"}
+dj-time-album={optional=true,path="../../crates/time-album"}
+encoding_rs={optional=true,version="0.8"}
+dj-studio.workspace = true
+ureq = {version="3",features=["json","win-system-proxy","socks-proxy"]}
+winreg = "0.56"
+zip = {version="4.6.1",default-features=false,features=["deflate"]}
+semver = "1"
+ring = "0.17"
+zeroize = "1"
+url = "2"
+png = "0.18"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dj-contract.workspace = true
+dj-catalog.workspace = true
+dj-supervisor.workspace = true
+windows-sys = {workspace=true,features=["Win32_Security_Cryptography","Win32_System_IO"]}
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ed25519-dalek.workspace = true
+dj-native={path="../../native"}
+
+[features]
+default=["knowledge"]
+knowledge=["dep:chrono","dep:html5gum","dep:dj-knowledge","dep:image","dep:notify","dep:ruzstd","dep:unicode-normalization"]
+files=[]
+markdown=[]
+tools=["dep:dj-devtools-engine"]
+settings=["dep:image"]
+downloader=["dep:dj-video-downloader"]
+samba=["dep:dj-smb2","dj-smb2/test-server","dep:image","dep:encoding_rs"]
+album=["dep:dj-time-album","dep:image"]
+lan=["dep:qrcode","dep:chrono","windows-sys/Win32_NetworkManagement_IpHelper","windows-sys/Win32_NetworkManagement_Ndis","windows-sys/Win32_Networking_WinSock"]
+picture=["dep:tiny-skia","dep:image"]
+clips=["dep:image","dep:chrono"]
+stash=["dep:image","dep:chrono"]
+sample=[]
+assist=["windows/Win32_System_Ole","windows/Win32_Media_MediaFoundation","windows/Win32_System_Com","windows/Win32_System_Variant","windows/Win32_System_Com_StructuredStorage","dep:rustls","dep:image","dep:chrono","dep:webrtc","dep:tokio","dep:tokio-tungstenite","dep:futures-util","windows-sys/Win32_UI_HiDpi"]
+analyzer=["dep:ort","dep:image","dep:chrono","dep:dj-video-downloader"]
+storage=["dep:image","dep:chrono","dep:roxmltree"]
+recorder=["dep:image","dep:chrono","dep:dj-visual","windows/Win32_Media_Audio","windows/Win32_System_Com","windows/Win32_System_Com_StructuredStorage","windows/Win32_System_Variant","windows/Win32_UI_Shell_PropertiesSystem","windows/Win32_Devices_FunctionDiscovery","windows-sys/Win32_UI_HiDpi","windows-sys/Win32_Graphics_Dwm"]
+
+[dev-dependencies]
+dj-devtools-engine={path="../../plugins/dev-toys/engine"}
+
+[build-dependencies]
+embed-resource="3.0.12"

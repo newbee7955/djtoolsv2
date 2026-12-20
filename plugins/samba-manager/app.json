@@ -1,0 +1,22 @@
+{
+  "api": 3,
+  "id": "samba-manager",
+  "title": "Samba 文件管理",
+  "version": "2.10.0",
+  "summary": "连接 SMB2/SMB3 共享目录，支持连接档案与测试、目录浏览与搜索、缩略图预览、流式下载上传及视频串流播放。",
+  "order": 7,
+  "background": false,
+  "runtime": {
+    "api": 2,
+    "min": "2.2.0"
+  },
+  "icon": "samba-manager",
+  "keywords": [
+    "sambawenjianguanli",
+    "smbwjgl",
+    "smb",
+    "共享",
+    "网络磁盘",
+    "局域网"
+  ]
+}

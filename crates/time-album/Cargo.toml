@@ -1,0 +1,26 @@
+[package]
+name = "dj-time-album"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dj-album-models = { path = "../album-models" }
+dj-embeddings = { path = "../embeddings" }
+dj-studio.workspace = true
+hex.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }
+ring = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq = { version = "3", features = ["json", "win-system-proxy", "socks-proxy"] }
+url = "2"
+
+[dev-dependencies]
+tempfile.workspace = true
