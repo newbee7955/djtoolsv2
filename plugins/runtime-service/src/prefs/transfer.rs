@@ -38,8 +38,7 @@ pub(super) fn feed(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn get(proxy: Option<&str>, url: &str, seconds: u64) -> Result<(impl Read, Option<u64>)> {
-    let agent = crate::net::agent(proxy, seconds).map_err(|_| anyhow::anyhow!("代理设置无效"))?;
+fn get_with(agent: ureq::Agent, url: &str) -> Result<(impl Read, Option<u64>)> {
     let response = agent
         .get(url)
         .header("Accept-Encoding", "identity")
@@ -56,6 +55,17 @@ fn get(proxy: Option<&str>, url: &str, seconds: u64) -> Result<(impl Read, Optio
         .and_then(|v| v.parse().ok());
     ensure!(len.is_none_or(|n| n <= MAX), "下载超过 512 MiB");
     Ok((response.into_body().into_reader(), len))
+}
+
+fn get(proxy: Option<&str>, url: &str, seconds: u64) -> Result<(impl Read, Option<u64>)> {
+    let agent = crate::net::agent(proxy, seconds).map_err(|_| anyhow::anyhow!("代理设置无效"))?;
+    get_with(agent, url)
+}
+
+fn get_download(proxy: Option<&str>, url: &str, seconds: u64) -> Result<(impl Read, Option<u64>)> {
+    let agent =
+        crate::net::download_agent(proxy, seconds).map_err(|_| anyhow::anyhow!("代理设置无效"))?;
+    get_with(agent, url)
 }
 
 pub(super) fn manifest(source: impl Read) -> Result<Package> {
@@ -151,17 +161,23 @@ fn save_stream(
         ensure!(size <= MAX, "下载超过 512 MiB，已取消");
         digest.update(&bytes[..n]);
         temp.write_all(&bytes[..n])?;
-        if last_report.elapsed().as_millis() >= 250 || total == Some(size) {
+        if last_report.elapsed().as_millis() >= 200 || total == Some(size) {
             last_report = std::time::Instant::now();
-            crate::progress::report(&format!(
+            let msg = format!(
                 "下载便携包 v{} · {}",
                 candidate.version,
                 progress_text(size, total, start.elapsed().as_secs_f64())
-            ));
+            );
+            if let Some(n) = total.filter(|n| *n > 0) {
+                let pct = ((size * 100) / n).min(98) as u8;
+                crate::progress::report_progress(msg, pct);
+            } else {
+                crate::progress::report(&msg);
+            }
         }
     }
     ensure!(total.is_none_or(|n| n == size), "下载不完整，请重新下载");
-    crate::progress::report("下载完成，正在核验摘要与包内文件");
+    crate::progress::report_progress("下载完成，正在核验摘要与包内文件", 99);
     ensure!(
         hex::encode(digest.finalize()).eq_ignore_ascii_case(&candidate.sha256),
         "便携包 SHA-256 与在线清单不一致，未保存文件"
@@ -183,7 +199,7 @@ pub(super) fn download(
     proxy: Option<&str>,
 ) -> Result<String> {
     destination(root, target)?;
-    let (source, total) = get(proxy, &candidate.url, 180)?;
+    let (source, total) = get_download(proxy, &candidate.url, 180)?;
     save_stream(root, target, candidate, source, total)
 }
 
@@ -195,7 +211,7 @@ pub(super) fn component(
 ) -> Result<(String, String)> {
     url(address, ".exe")?;
     ensure!(hash_ok(hash), "请填写 64 位十六进制 SHA-256");
-    media::store(root, get(proxy, address, 180)?.0, Some(hash))
+    media::store(root, get_download(proxy, address, 180)?.0, Some(hash))
 }
 
 fn progress_text(size: u64, total: Option<u64>, seconds: f64) -> String {
@@ -264,8 +280,8 @@ fn asset_cdn(link: &str) -> Result<()> {
 }
 
 pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(String, String)> {
-    crate::progress::report("正在读取 ffmpeg-static 正式版清单");
-    let agent = crate::net::agent(proxy, 180)?;
+    crate::progress::report_progress("正在读取 ffmpeg-static 正式版清单", 0);
+    let agent = crate::net::download_agent(proxy, 180)?;
     let meta = agent
         .get(RELEASE)
         .header("User-Agent", "Doujiao-Desktop-2")
@@ -306,6 +322,7 @@ pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(St
     let mut size = 0;
     let mut digest = Sha256::new();
     let start = std::time::Instant::now();
+    let mut last_report = start - std::time::Duration::from_secs(1);
     loop {
         crate::progress::check()?;
         let n = reader.read(&mut buf)?;
@@ -316,11 +333,20 @@ pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(St
         ensure!(size <= total, "压缩包超过清单标注的长度");
         compressed.write_all(&buf[..n])?;
         digest.update(&buf[..n]);
-        if size % (1 << 20) < n as u64 || size == total {
-            crate::progress::report(&format!(
-                "FFmpeg · {}",
-                progress_text(size, Some(total), start.elapsed().as_secs_f64())
-            ));
+        if last_report.elapsed().as_millis() >= 200 || size == total {
+            last_report = std::time::Instant::now();
+            let pct = if total > 0 {
+                ((size * 100) / total).min(98) as u8
+            } else {
+                0
+            };
+            crate::progress::report_progress(
+                format!(
+                    "FFmpeg · {}",
+                    progress_text(size, Some(total), start.elapsed().as_secs_f64())
+                ),
+                pct,
+            );
         }
     }
     ensure!(
@@ -328,7 +354,7 @@ pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(St
         "组件下载不完整或摘要不符"
     );
     compressed.rewind()?;
-    crate::progress::report("正在解压并核对 Windows x64 组件");
+    crate::progress::report_progress("正在解压并核对 Windows x64 组件", 99);
     media::store(root, flate2::read::GzDecoder::new(compressed), None)
 }
 

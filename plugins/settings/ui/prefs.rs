@@ -11,6 +11,7 @@ pub(crate) struct Panel {
     media_url: Entity<InputState>,
     media_hash: Entity<InputState>,
     douyin_cookie: Entity<InputState>,
+    pub(crate) active_album_model: Option<String>,
 }
 
 impl Panel {
@@ -30,6 +31,7 @@ impl Panel {
             media_url: entry("Windows x64 独立版 HTTPS 直链（.exe）", false),
             media_hash: entry("从可信来源取得的 64 位 SHA-256", false),
             douyin_cookie: entry("粘贴抖音网页 Cookie（仅保存在本地加密配置中）", true),
+            active_album_model: None,
         }
     }
 }
@@ -372,7 +374,15 @@ impl Desktop {
             let name = m.name.clone();
             let mb = m.total_bytes as f64 / (1024.0 * 1024.0);
             let done_mb = m.downloaded_bytes as f64 / (1024.0 * 1024.0);
-            let status_text = if m.ready {
+            let is_active = self.busy
+                && self.desk.prefs_panel.active_album_model.as_deref() == Some(m.id.as_str());
+            let active_pct = self.desk.busy_percent;
+            let status_text = if is_active {
+                match active_pct {
+                    Some(pct) => format!("进行中 {pct}%"),
+                    None => "进行中…".to_owned(),
+                }
+            } else if m.ready {
                 "已就绪".to_owned()
             } else if m.partial {
                 format!("部分完成 ({done_mb:.1} / {mb:.1} MiB)")
@@ -391,6 +401,34 @@ impl Desktop {
                         .child(hint(format!("ID: {}", m.id))),
                 )
                 .child(label(m.description.clone()));
+            if is_active {
+                card_box = card_box.child(
+                    col()
+                        .flex_none()
+                        .gap_1()
+                        .p_2()
+                        .rounded(kit::radius())
+                        .bg(rgb(kit::tokens().selected))
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(label(self.notice.clone()).flex_1().line_clamp(2))
+                                .child(
+                                    kit::control(
+                                        format!("am-cancel-{i}"),
+                                        "停止",
+                                        kit::Kind::Button,
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        let _ = s.tx.send(Client::Cancel);
+                                        s.notice = "正在取消…".into();
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .child(kit::progress_bar(active_pct)),
+                );
+            }
             if !m.error.is_empty() {
                 card_box = card_box.child(hint(format!("状态提示：{}", m.error)));
             }

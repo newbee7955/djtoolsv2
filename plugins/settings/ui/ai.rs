@@ -21,6 +21,7 @@ pub(crate) struct Panel {
     model_limit: usize,
     generation: u64,
     filter: String,
+    pub(crate) downloading_model: Option<String>,
 }
 fn parameter<T: std::str::FromStr>(s: &str, name: &str) -> Result<Option<T>, String> {
     if s.trim().is_empty() {
@@ -78,6 +79,7 @@ impl Panel {
             model_limit: 12,
             generation: 0,
             filter: String::new(),
+            downloading_model: None,
         }
     }
     fn text(&self, id: &str, cx: &App) -> String {

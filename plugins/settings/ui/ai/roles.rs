@@ -208,59 +208,104 @@ impl Desktop {
                     .enumerate()
                 {
                     let selected = panel.draft.local_model == id;
-                    page = page.child(
-                        row()
-                            .flex_wrap()
-                            .child(small(
-                                cx,
-                                format!("local-pick-{i}"),
-                                format!("{} {id}", if selected { "●" } else { "○" }),
-                                selected,
-                                move |s, _, cx| {
-                                    s.desk.ai_panel.draft.local_model = id.into();
-                                    cx.notify()
-                                },
-                            ))
-                            .child(hint(detail))
-                            .child(div().flex_1())
-                            .child(if ai.local_ready[i] {
-                                badge("已就绪")
-                            } else {
-                                hint("待导入")
-                            })
-                            .when(!ai.local_ready[i],|v|v.child(small(cx,format!("download-{i}"),"下载",false,move |s,_,cx|{
-                                s.confirm(format!("从镜像或 Hugging Face 下载 {id} 到当前 2.0 配置？\n\n{detail}\n\n下载后会校验文件完整性。下载期间请保持窗口打开。"),cx,move|s,_,cx|s.request(dj_studio::Op::DownloadModel(id.into()),None,cx))
-                            })))
-                            .when(ai.local_ready[i], |v| {
-                                v.child(small(cx, format!("local-delete-{i}"), "删除", false, move |s, _, cx| {
-                                    s.confirm(
-                                        format!("删除本机向量模型 {id}？删除后若需使用可重新下载或导入。"),
-                                        cx,
-                                        move |s, _, cx| s.send_ai(Action::DeleteLocalModel(id.into()), cx),
-                                    )
-                                }))
-                            })
-                            .child(small(cx,format!("zip-import-{i}"),"导入 ZIP",false,move|s,_,cx|{
-                                s.pick(Pick::Open,cx,move|s,directory,_,cx|s.send_ai(Action::ImportLocal{model:id.into(),directory},cx))
-                            }))
-                            .child(small(
-                                cx,
-                                format!("local-import-{i}"),
-                                "导入目录",
-                                false,
-                                move |s, _, cx| {
-                                    s.pick(Pick::Directory, cx, move |s, directory, _, cx| {
-                                        s.send_ai(
-                                            Action::ImportLocal {
-                                                model: id.into(),
-                                                directory,
-                                            },
-                                            cx,
-                                        )
+                    let is_downloading =
+                        self.busy && panel.downloading_model.as_deref() == Some(id);
+                    let dl_pct = self.desk.busy_percent;
+                    let dl_notice = self.notice.clone();
+                    let mut entry = col()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(small(
+                                    cx,
+                                    format!("local-pick-{i}"),
+                                    format!("{} {id}", if selected { "●" } else { "○" }),
+                                    selected,
+                                    move |s, _, cx| {
+                                        s.desk.ai_panel.draft.local_model = id.into();
+                                        cx.notify()
+                                    },
+                                ))
+                                .child(hint(detail))
+                                .child(div().flex_1())
+                                .child(if is_downloading {
+                                    badge(match dl_pct {
+                                        Some(pct) => format!("下载中 {pct}%"),
+                                        None => "下载中…".into(),
                                     })
-                                },
-                            )),
-                    );
+                                } else if ai.local_ready[i] {
+                                    badge("已就绪")
+                                } else {
+                                    hint("待导入")
+                                })
+                                .when(!ai.local_ready[i] && !is_downloading, |v| {
+                                    v.child(small(cx, format!("download-{i}"), "下载", false, move |s, _, cx| {
+                                        s.confirm(format!("从镜像或 Hugging Face 下载 {id} 到当前 2.0 配置？\n\n{detail}\n\n下载后会校验文件完整性。下载期间请保持窗口打开。"), cx, move |s, _, cx| s.request(dj_studio::Op::DownloadModel(id.into()), None, cx))
+                                    }))
+                                })
+                                .when(ai.local_ready[i] && !is_downloading, |v| {
+                                    v.child(small(cx, format!("local-delete-{i}"), "删除", false, move |s, _, cx| {
+                                        s.confirm(
+                                            format!("删除本机向量模型 {id}？删除后若需使用可重新下载或导入。"),
+                                            cx,
+                                            move |s, _, cx| s.send_ai(Action::DeleteLocalModel(id.into()), cx),
+                                        )
+                                    }))
+                                })
+                                .when(!is_downloading, |v| {
+                                    v.child(small(cx, format!("zip-import-{i}"), "导入 ZIP", false, move |s, _, cx| {
+                                        s.pick(Pick::Open, cx, move |s, directory, _, cx| s.send_ai(Action::ImportLocal { model: id.into(), directory }, cx))
+                                    }))
+                                    .child(small(
+                                        cx,
+                                        format!("local-import-{i}"),
+                                        "导入目录",
+                                        false,
+                                        move |s, _, cx| {
+                                            s.pick(Pick::Directory, cx, move |s, directory, _, cx| {
+                                                s.send_ai(
+                                                    Action::ImportLocal {
+                                                        model: id.into(),
+                                                        directory,
+                                                    },
+                                                    cx,
+                                                )
+                                            })
+                                        },
+                                    ))
+                                }),
+                        );
+                    if is_downloading {
+                        entry = entry.child(
+                            col()
+                                .flex_none()
+                                .gap_1()
+                                .p_2()
+                                .rounded(kit::radius())
+                                .bg(rgb(kit::tokens().selected))
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(label(dl_notice).flex_1().line_clamp(2))
+                                        .child(
+                                            kit::control(
+                                                format!("cancel-local-dl-{i}"),
+                                                "停止",
+                                                kit::Kind::Button,
+                                            )
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                let _ = s.tx.send(Client::Cancel);
+                                                s.notice = "正在取消下载…".into();
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                                .child(kit::progress_bar(dl_pct)),
+                        );
+                    }
+                    page = page.child(entry);
                 }
                 page=page.child(hint("选择含 config.json、tokenizer.json、tokenizer_config.json 和 onnx/model_quantized.onnx 的目录。导入时校验文件，并保存至 2.0 配置目录下的 models。"));
             }

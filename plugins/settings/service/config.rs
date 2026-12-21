@@ -445,18 +445,37 @@ impl Studio {
         let mut done_all: u64 = 0;
         let tmp = tempfile::tempdir_in(&self.root)?;
         let proxy = self.prefs.proxy()?;
-        let agent = crate::net::agent(proxy.as_deref(), 1800)?;
-        crate::progress::report(&format!("开始下载本地向量模型 {id}…"));
+        let agent = crate::net::download_agent(proxy.as_deref(), 1800)?;
+        let started = std::time::Instant::now();
+        let mut last_report = started - std::time::Duration::from_secs(1);
+        crate::progress::report_progress(format!("开始下载本地向量模型 {id}…"), 0);
         for (relative, _, len) in entries {
             let file = tmp.path().join(&relative);
             std::fs::create_dir_all(file.parent().context("缺少模型目录")?)?;
             let mirrors = dj_embeddings::mirror_urls(id, &relative)?;
             let mut installed = false;
-            for candidate in mirrors {
+            for (mirror_idx, candidate) in mirrors.iter().enumerate() {
                 if file.exists() {
                     let _ = std::fs::remove_file(&file);
                 }
-                let mut url = url::Url::parse(&candidate)?;
+                let mut url = url::Url::parse(candidate)?;
+                let host = url.host_str().unwrap_or("镜像源").to_owned();
+                let pct_now = if total_all > 0 {
+                    ((done_all * 100) / total_all).min(98) as u8
+                } else {
+                    0
+                };
+                if mirror_idx == 0 {
+                    crate::progress::report_progress(
+                        format!("正在连接 {host} 下载 {id}（{relative}）…"),
+                        pct_now,
+                    );
+                } else {
+                    crate::progress::report_progress(
+                        format!("正在切换镜像 {host} 重试 {relative}…"),
+                        pct_now,
+                    );
+                }
                 let mut redirected = true;
                 for step in 0..=6 {
                     crate::progress::check()?;
@@ -506,7 +525,6 @@ impl Studio {
                     let mut input = rsp.body_mut().as_reader().take(len + 1);
                     let mut bytes = 0;
                     let mut chunk = [0u8; 65536];
-                    let mut last_report = 0u64;
                     loop {
                         crate::progress::check()?;
                         let n = input.read(&mut chunk)?;
@@ -515,16 +533,24 @@ impl Studio {
                         }
                         output.write_all(&chunk[..n])?;
                         bytes += n as u64;
-                        if (done_all + bytes) - last_report >= 4 * 1024 * 1024 {
-                            last_report = done_all + bytes;
+                        let cur = done_all + bytes;
+                        if last_report.elapsed().as_millis() >= 200 || bytes == len {
+                            last_report = std::time::Instant::now();
                             let pct = if total_all > 0 {
-                                ((last_report * 100) / total_all).min(99)
+                                ((cur * 100) / total_all).min(98) as u8
                             } else {
                                 0
                             };
-                            crate::progress::report(&format!(
-                                "正在下载 {id}（{relative} · {pct}%）"
-                            ));
+                            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                            let speed = (cur as f64 / (1024.0 * 1024.0)) / elapsed;
+                            crate::progress::report_progress(
+                                format!(
+                                    "正在下载 {id}（{relative}）· {pct}%（{:.1} / {:.1} MiB · {speed:.2} MiB/s）",
+                                    cur as f64 / (1024.0 * 1024.0),
+                                    total_all as f64 / (1024.0 * 1024.0),
+                                ),
+                                pct,
+                            );
                         }
                     }
                     if bytes == len {
@@ -545,6 +571,7 @@ impl Studio {
             );
         }
         crate::progress::check()?;
+        crate::progress::report_progress(format!("正在校验并导入本地向量模型 {id}…"), 99);
         dj_embeddings::import_model(&self.root, id, tmp.path())?;
         Ok(Update::Configuration(self.configuration(
             "已校验并导入本地模型，可重建向量索引".into(),

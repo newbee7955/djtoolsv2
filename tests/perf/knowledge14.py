@@ -80,7 +80,7 @@ def marker(im):
 
 
 def count_strip(im):
-    return im.crop((228, im.height - 72, 436, im.height - 44)).tobytes()
+    return im.crop((380, 62, 540, 98)).tobytes()
 
 
 def scenario(start, job, root, profile, win, core, screens):
@@ -123,14 +123,14 @@ def scenario(start, job, root, profile, win, core, screens):
             assert image.getcolors(50) is None
             return image.copy()
 
-    point(h, 195, 24)
+    point(h, 222, 22)
     initial = snapshot("records-first")
-    point(h, 73, 122)
+    point(h, 80, 102)
     filtered = snapshot("records-filter")
     first, target = marker(initial), marker(filtered)
     print("first/filter ink", first, target, flush=True)
     assert target > first + 65, "pending filter did not isolate the 97th title"
-    point(h, 70, 80)
+    point(h, 80, 70)
     reset = snapshot("records-reset")
     threshold = (first + target) / 2
     assert marker(reset) < threshold
@@ -158,13 +158,13 @@ def scenario(start, job, root, profile, win, core, screens):
     wheel(h, -8)
     again = snapshot("records-end-repeat")
     assert count_strip(end) == count_strip(again) and marker(again) > threshold
-    point(h, 73, 122)
+    point(h, 80, 102)
     after = snapshot("records-filter-after-append")
     assert marker(after) > threshold and count_strip(filtered) == count_strip(after)
-    point(h, 113, 24)
+    point(h, 138, 22)
     away = snapshot("records-away")
     assert marker(away) < threshold
-    point(h, 195, 24)
+    point(h, 222, 22)
     back = snapshot("records-return")
     assert marker(back) < threshold and count_strip(back) == count_strip(initial)
     expect(resize(main, 0, 0, 0, 920, 650, 0x14))

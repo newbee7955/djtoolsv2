@@ -178,7 +178,7 @@ pub fn under(path: &str, prefix: &str) -> bool {
             .strip_prefix(prefix)
             .is_some_and(|s| s.starts_with('/'))
 }
-pub fn external(path: &Path, profile: &Path) -> Result<()> {
+pub fn external_lexical(path: &Path, profile: &Path) -> Result<()> {
     ensure!(
         path.is_absolute() && path.to_str().is_some(),
         "仅支持本地绝对路径"
@@ -233,6 +233,10 @@ pub fn external(path: &Path, profile: &Path) -> Result<()> {
         count > 0 && !a.starts_with(&b) && !b.starts_with(&a),
         "拒绝卷根目录或配置目录"
     );
+    Ok(())
+}
+pub fn external(path: &Path, profile: &Path) -> Result<()> {
+    external_lexical(path, profile)?;
     ensure!(
         !path
             .ancestors()
@@ -261,4 +265,21 @@ pub fn validate_profile(profile: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_lexical_validates_without_touching_disk() {
+        let profile = Path::new(r"C:\Users\demo\Doujiao2\profile");
+        // Non-existent path on a normal drive letter passes lexical check without I/O.
+        assert!(external_lexical(Path::new(r"Z:\nonexistent-smb-share\photos"), profile).is_ok());
+        // Profile overlap rejected.
+        assert!(external_lexical(profile, profile).is_err());
+        assert!(external_lexical(&profile.join("sub"), profile).is_err());
+        // UNC / non-disk path rejected.
+        assert!(external_lexical(Path::new(r"\\server\share\photos"), profile).is_err());
+    }
 }

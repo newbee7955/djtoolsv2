@@ -48,6 +48,8 @@ struct Desktop {
     result: Entity<TextareaState>,
     image: Option<Arc<Image>>,
     busy: bool,
+    busy_seq: u64,
+    busy_visible: bool,
     running: bool,
     dirty: bool,
     choice: Option<String>,
@@ -87,6 +89,8 @@ impl Desktop {
             result: cx.new(|cx| TextareaState::new(w, cx)),
             image: None,
             busy: false,
+            busy_seq: 0,
+            busy_visible: false,
             running: false,
             dirty: false,
             choice: None,
@@ -148,6 +152,8 @@ impl Desktop {
     fn receive(&mut self, seq: u64, mut screen: Box<Screen>, w: &mut Window, cx: &mut Ctx) {
         let changed = self.submitted != self.revision;
         self.busy = false;
+        self.busy_seq = self.busy_seq.wrapping_add(1);
+        self.busy_visible = false;
         self.running = false;
         self.seq = seq;
         self.error.clear();
@@ -360,6 +366,23 @@ impl Desktop {
             }
         }
         self.busy = self.tx.send(e).is_ok();
+        if self.busy {
+            self.busy_seq = self.busy_seq.wrapping_add(1);
+            let seq = self.busy_seq;
+            self.busy_visible = false;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.busy && s.busy_seq == seq && !s.busy_visible {
+                        s.busy_visible = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if self.running {
             cx.notify()
         }
@@ -833,6 +856,26 @@ impl Render for Desktop {
             self.busy,
             self.desk.warning || !self.error.is_empty(),
         );
+        let framed = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(content)
+            .when(self.busy && self.busy_visible, |v| {
+                v.child(
+                    div()
+                        .absolute()
+                        .top(kit::space(1.5))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .px_4()
+                        .child(kit::busy_banner("正在处理…", None)),
+                )
+            });
         let body = kit::root()
             .flex()
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
@@ -847,7 +890,7 @@ impl Render for Desktop {
                 }
             }))
             .child(self.rail(cx))
-            .child(col().h_full().flex_1().child(content).child(bottom));
+            .child(col().h_full().flex_1().child(framed).child(bottom));
         self.dialog_frame(body, _window, cx)
     }
 }

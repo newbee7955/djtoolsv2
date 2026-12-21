@@ -104,79 +104,145 @@ impl Desktop {
                 },
             ));
         }
-        let mut rows=col().flex_none().gap_2()
-            .child(row().flex_wrap().child(title(format!("{mode} · {}",short(name,24))))
-                .child(div().flex_1()).child(btn(cx,"dismiss-plan","关闭",false,|s,_,cx|s.source_send(S::Refresh,cx)))
-                .child(btn(cx,"apply-plan",format!("确认同步（{}）",p.count(plan)),true,|s,_,cx|s.confirm_source_plan(cx))))
-            .child(hint(if plan.mode==PlanMode::Reconcile{"仅列出本地已有但远端范围不再包含的资料。请先核对权限和范围，再决定是否停用。"}
-                else{"仅拉取了标题和版本。执行时读取正文。缺失项可能因范围或权限变化而不可见，勾选后本地副本设为私密。"}))
-            .when(plan.truncated,|r|r.child(label("已达上限或分页不完整。请缩小范围，当前预览不标记缺失或推进游标。")))
-            .child(card().flex_none().gap_2().child(groups)
-                .child(row().flex_wrap()
-                    .child(small(cx,"all-check","全选",false,|s,_,cx|{let p=&mut s.desk.sources_panel;p.groups=[true;4];p.exceptions.clear();cx.notify()}))
-                    .child(small(cx,"none-check","全不选",false,|s,_,cx|{let p=&mut s.desk.sources_panel;p.groups=[false;4];p.exceptions.clear();cx.notify()}))
-                    .child(small(cx,"new-check","仅选未收录",false,|s,_,cx|{let p=&mut s.desk.sources_panel;p.groups=[true,false,false,false];p.exceptions.clear();cx.notify()}))
-                    .child(div().flex_1()).child(hint(format!("共 {} 项",plan.total)))
-                ));
+        let mut rows = col()
+            .flex_none()
+            .w_full()
+            .gap_3()
+            .child(page_header(
+                title(format!("{mode} · {}", short(name, 24))),
+                kb_btn_bar()
+                    .child(btn(cx, "dismiss-plan", "关闭", false, |s, _, cx| {
+                        s.source_send(S::Refresh, cx)
+                    }))
+                    .child(btn(
+                        cx,
+                        "apply-plan",
+                        format!("确认同步（{}）", p.count(plan)),
+                        true,
+                        |s, _, cx| s.confirm_source_plan(cx),
+                    )),
+            ))
+            .child(hint(if plan.mode == PlanMode::Reconcile {
+                "仅列出本地已有但远端范围不再包含的资料。请先核对权限和范围，再决定是否停用。"
+            } else {
+                "仅拉取了标题和版本。执行时读取正文。缺失项可能因范围或权限变化而不可见，勾选后本地副本设为私密。"
+            }))
+            .when(plan.truncated, |r| {
+                r.child(banner(
+                    BadgeTone::Warning,
+                    "已达上限或分页不完整。请缩小范围，当前预览不标记缺失或推进游标。",
+                ))
+            })
+            .child(
+                card()
+                    .flex_none()
+                    .w_full()
+                    .gap_2()
+                    .child(groups)
+                    .child(card_divider())
+                    .child(page_header(
+                        kb_btn_bar()
+                            .child(small(cx, "all-check", "全选", false, |s, _, cx| {
+                                let p = &mut s.desk.sources_panel;
+                                p.groups = [true; 4];
+                                p.exceptions.clear();
+                                cx.notify()
+                            }))
+                            .child(small(cx, "none-check", "全不选", false, |s, _, cx| {
+                                let p = &mut s.desk.sources_panel;
+                                p.groups = [false; 4];
+                                p.exceptions.clear();
+                                cx.notify()
+                            }))
+                            .child(small(cx, "new-check", "仅选未收录", false, |s, _, cx| {
+                                let p = &mut s.desk.sources_panel;
+                                p.groups = [true, false, false, false];
+                                p.exceptions.clear();
+                                cx.notify()
+                            })),
+                        div().child(hint(format!("共 {} 项", plan.total))),
+                    )),
+            );
         if plan.items.is_empty() {
-            rows = rows.child(label("范围内没有需要处理的条目。"))
+            rows = rows.child(kit::empty("范围内没有需要处理的条目", false))
         }
         rows
     }
     pub(super) fn plan_cell(&self, i: usize, cx: &mut Ctx) -> AnyElement {
         let p = &self.desk.sources_panel;
         let Some(plan) = self.desk.sources.preview.as_ref() else {
-            return div().into_any_element();
+            return div().w_full().into_any_element();
         };
         if i == 0 {
-            return self.source_preview(plan, cx).mb_3().into_any_element();
+            return full_cell(self.source_preview(plan, cx)).into_any_element();
         }
         let Some(item) = plan.items.get(i - 1) else {
-            return self.kb_more(Feed::Plan, cx);
+            return full_cell(self.kb_more(Feed::Plan, cx)).into_any_element();
         };
         let a = item.action;
         let id = item.id.clone();
         let selected = p.groups[a as usize] ^ p.exceptions.contains_key(&id);
-        row()
-            .flex_wrap()
-            .mb_2()
-            .flex_none()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(kit::tokens().border))
-            .child(small(
-                cx,
-                format!("choose-{id}"),
-                if selected { "✓ 已选" } else { "○ 选择" },
-                selected,
-                move |s, _, cx| {
-                    let ex = &mut s.desk.sources_panel.exceptions;
-                    if ex.remove(&id).is_none() {
-                        ex.insert(id.clone(), a);
-                    }
-                    cx.notify()
-                },
-            ))
-            .child(badge(a.label()))
-            .when(item.entry.is_some() && plan.mode == PlanMode::Range, |r| {
-                r.child(hint("已收录"))
-            })
-            .child(
-                col()
-                    .flex_1()
-                    .child(label(short(&item.title, 65)))
-                    .child(hint(format!(
-                        "{}   {}   {}",
-                        item.id,
-                        short(&item.updated, 32),
-                        if item.version != item.updated {
-                            item.version.as_str()
-                        } else {
-                            ""
+        let a_tone = match a {
+            Delta::Create => BadgeTone::Success,
+            Delta::Update => BadgeTone::Warning,
+            Delta::Missing => BadgeTone::Danger,
+            Delta::Unchanged => BadgeTone::Neutral,
+        };
+        full_cell(
+            row()
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(kit::radius())
+                .bg(rgb(if selected {
+                    kit::tokens().selected
+                } else {
+                    kit::tokens().panel
+                }))
+                .border_1()
+                .border_color(rgb(kit::tokens().border_subtle()))
+                .child(checkbox(
+                    cx,
+                    format!("choose-{id}"),
+                    "",
+                    selected,
+                    false,
+                    move |s, _, _, cx| {
+                        let ex = &mut s.desk.sources_panel.exceptions;
+                        if ex.remove(&id).is_none() {
+                            ex.insert(id.clone(), a);
                         }
-                    ))),
-            )
-            .into_any_element()
+                        cx.notify()
+                    },
+                ))
+                .child(badge_tone(a.label(), a_tone))
+                .when(item.entry.is_some() && plan.mode == PlanMode::Range, |r| {
+                    r.child(badge_tone("已收录", BadgeTone::Neutral))
+                })
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_clamp(1)
+                                .child(short(&item.title, 70)),
+                        )
+                        .child(hint(meta_join([
+                            item.id.clone(),
+                            short(&item.updated, 32),
+                            if item.version != item.updated {
+                                item.version.clone()
+                            } else {
+                                String::new()
+                            },
+                        ]))),
+                ),
+        )
+        .into_any_element()
     }
     fn local_confirm(&mut self, ids: Vec<i64>, forget: bool, cx: &mut Ctx) {
         if ids.is_empty() {
@@ -223,67 +289,104 @@ impl Desktop {
         let p = &self.desk.sources_panel;
         let n = v.remap;
         let filter = v.filter;
-        let mut page=col().flex_none().gap_3().child(row().flex_wrap()
-            .child(title(if n.is_some(){"修复来源路径"}else{"原始资料"}))
-            .child(div().flex_1())
-            .child(btn(cx,"origins-back","返回来源列表",false,|s,_,cx|s.source_send(S::Refresh,cx)))
-            .child(btn(cx,"origins-folder","导入文件夹",false,|s,_,cx|s.pick(Pick::Directory,cx,|s,path,_,cx|s.start_scan(vec![path],cx))))
-            .when(n.is_none(),|r|r.child(btn(cx,"origins-refresh","检查全部来源",false,|s,_,cx|s.source_send(S::Scan(0),cx))))
-            .child(btn(cx,"origins-map","查找丢失文件",false,|s,_,cx|{
-                s.pick(Pick::Directory,cx,|s,dir,_,cx|{
-                    s.confirm(format!("只读扫描该目录，按文件大小和 SHA-256 匹配缺失的文件？\n\n{dir}\n最多检查 50000 项，不跟随链接。"),cx,move|s,_,cx|s.source_send(S::Remap(dir),cx))
-                })
-            })));
-        if n.is_none() && !v.inspected {
-            let mut bar = row().flex_wrap();
-            for (i, name) in ["全部", "已更新", "缺失或不可读", "未变化", "远程"]
-                .into_iter()
-                .enumerate()
-            {
-                bar = bar.child(small(
+        let mut page = col().flex_none().w_full().gap_3().child(page_header(
+            title(if n.is_some() {
+                "修复来源路径"
+            } else {
+                "原始资料"
+            }),
+            kb_btn_bar()
+                .child(btn(cx, "origins-back", "返回来源列表", false, |s, _, cx| {
+                    s.source_send(S::Refresh, cx)
+                }))
+                .child(btn(
                     cx,
-                    format!("source-state-{i}"),
-                    format!("{name} {}", v.counts[i]),
-                    filter == i,
-                    move |s, _, cx| {
-                        let query = s.desk.sources_panel.val("find", cx);
-                        s.source_send(S::Find(0, query, i), cx)
+                    "origins-folder",
+                    "导入文件夹",
+                    false,
+                    |s, _, cx| {
+                        s.pick(Pick::Directory, cx, |s, path, _, cx| {
+                            s.start_scan(vec![path], cx)
+                        })
                     },
-                ));
-            }
+                ))
+                .when(n.is_none(), |r| {
+                    r.child(btn(
+                        cx,
+                        "origins-refresh",
+                        "检查全部来源",
+                        false,
+                        |s, _, cx| s.source_send(S::Scan(0), cx),
+                    ))
+                })
+                .child(btn(
+                    cx,
+                    "origins-map",
+                    "查找丢失文件",
+                    false,
+                    |s, _, cx| {
+                        s.pick(Pick::Directory, cx, |s, dir, _, cx| {
+                            s.confirm(
+                                format!("只读扫描该目录，按文件大小和 SHA-256 匹配缺失的文件？\n\n{dir}\n最多检查 50000 项，不跟随链接。"),
+                                cx,
+                                move |s, _, cx| s.source_send(S::Remap(dir), cx),
+                            )
+                        })
+                    },
+                )),
+        ));
+        if n.is_none() && !v.inspected {
+            let labels: Vec<String> = ["全部", "已更新", "缺失或不可读", "未变化", "远程"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("{name} ({})", v.counts[i]))
+                .collect();
+            let current = labels.get(filter).cloned().unwrap_or_else(|| "全部".into());
             page = page.child(
-                card()
-                    .flex_none()
-                    .gap_2()
-                    .p_3()
-                    .child(
-                        row()
-                            .child(div().flex_1().child(kit::search(&p.fields["find"])))
-                            .child(btn(cx, "find-source", "搜索", false, move |s, _, cx| {
+                filter_panel().child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(select(
+                            cx,
+                            "source-state-select",
+                            current,
+                            labels,
+                            Some(filter),
+                            |s, i, _, cx| {
                                 let query = s.desk.sources_panel.val("find", cx);
-                                s.source_send(S::Find(0, query, filter), cx)
-                            })),
-                    )
-                    .child(bar),
+                                s.source_send(S::Find(0, query, i), cx)
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .child(kit::search(&p.fields["find"])),
+                        )
+                        .child(btn(cx, "find-source", "搜索", false, move |s, _, cx| {
+                            let query = s.desk.sources_panel.val("find", cx);
+                            s.source_send(S::Find(0, query, filter), cx)
+                        })),
+                ),
             );
         }
         if n.is_none() && v.local.iter().any(|item| item.connector == 0) {
             page = page.child(
                 row()
                     .flex_wrap()
+                    .w_full()
+                    .gap_3()
                     .when(!self.desk.options.private_first, |r| {
-                        r.child(small(
+                        r.child(checkbox(
                             cx,
                             "rerun-local-ai",
-                            if p.refresh_ai {
-                                "✓ 同步时重跑 AI 摘要"
-                            } else {
-                                "○ 同步时重跑 AI 摘要"
-                            },
+                            "同步时重跑 AI 摘要",
                             p.refresh_ai,
-                            |s, _, cx| {
-                                let p = &mut s.desk.sources_panel;
-                                p.refresh_ai = !p.refresh_ai;
+                            false,
+                            |s, next, _, cx| {
+                                s.desk.sources_panel.refresh_ai = next;
                                 cx.notify()
                             },
                         ))
@@ -412,111 +515,146 @@ impl Desktop {
         let p = &self.desk.sources_panel;
         let n = v.remap;
         if i == 0 {
-            return self.local_review(cx).mb_3().into_any_element();
+            return full_cell(self.local_review(cx)).into_any_element();
         }
         let Some(item) = v.local.get(i - 1) else {
-            return self.kb_more(Feed::Local, cx);
+            return full_cell(self.kb_more(Feed::Local, cx)).into_any_element();
         };
         let id = item.id;
         let cid = item.connector;
         let reference = item.reference.clone();
         let selected = p.selected.contains(&id);
-        let mut line = row()
-            .flex_wrap()
-            .when(
-                cid == 0 && (n.is_none() || !item.replacement.is_empty()),
-                |r| {
-                    r.child(small(
-                        cx,
-                        format!("orig-{id}"),
-                        if selected { "✓ 已选" } else { "○ 选择" },
-                        selected,
-                        move |s, _, cx| {
-                            let selected = &mut s.desk.sources_panel.selected;
-                            if !selected.remove(&id) {
-                                selected.insert(id);
-                            }
-                            cx.notify()
-                        },
-                    ))
+        let st_tone = if item.status.contains("缺失") || item.status.contains("不可读") {
+            BadgeTone::Danger
+        } else if item.status.contains("更新") {
+            BadgeTone::Warning
+        } else {
+            BadgeTone::Neutral
+        };
+        let mut head = row().w_full().flex_wrap().gap_2();
+        if cid == 0 && (n.is_none() || !item.replacement.is_empty()) {
+            head = head.child(checkbox(
+                cx,
+                format!("orig-{id}"),
+                "",
+                selected,
+                false,
+                move |s, next, _, cx| {
+                    let selected = &mut s.desk.sources_panel.selected;
+                    if next {
+                        selected.insert(id);
+                    } else {
+                        selected.remove(&id);
+                    }
+                    cx.notify()
                 },
+            ));
+        }
+        head = head
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .line_clamp(1)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(short(&item.title, 48)),
             )
-            .child(label(short(&item.title, 40)))
-            .child(badge(item.status.clone()))
-            .when(item.private, |r| r.child(badge("私密")))
+            .child(badge_tone(item.status.clone(), st_tone))
+            .when(item.private, |r| {
+                r.child(badge_tone("私密", BadgeTone::Accent))
+            })
             .when(cid == 0, |r| {
                 r.child(hint(if item.archived {
                     "归档副本"
                 } else {
                     "引用原文件"
                 }))
-            })
-            .child(div().flex_1());
+            });
         if n.is_none() {
-            line = line.child(small(
+            head = head.child(small(
                 cx,
                 format!("source-note-{id}"),
                 "查看资料",
                 false,
                 move |s, _, cx| s.request(Op::Knowledge(K::Open { id }), Some(Page::Article), cx),
             ));
-            let path = item.path.clone();
-            line = line.child(small(
-                cx,
-                format!("original-{id}"),
-                if cid == 0 {
-                    "打开原文件"
-                } else {
-                    "访问来源"
-                },
-                false,
-                move |s, _, cx| {
-                    s.confirm(
-                        format!("使用系统默认程序打开此来源？\n\n{path}"),
-                        cx,
-                        move |s, _, cx| s.source_send(S::Open(id, false), cx),
-                    )
-                },
-            ));
-            if cid == 0 {
-                line = line
-                    .child(small(
-                        cx,
-                        format!("reveal-{id}"),
-                        "定位",
-                        false,
-                        move |s, _, cx| s.source_send(S::Open(id, true), cx),
-                    ))
-                    .child(small(
-                        cx,
-                        format!("resync-{id}"),
-                        "同步",
-                        false,
-                        move |s, _, cx| s.local_confirm(vec![id], false, cx),
-                    ));
-            } else {
-                line = line.child(small(
-                    cx,
-                    format!("resync-{id}"),
-                    "同步",
-                    false,
-                    move |s, _, cx| s.source_start(cid, PlanMode::Quick(reference.clone()), cx),
-                ));
-            }
         }
-        card()
-            .mb_3()
-            .flex_none()
-            .gap_1()
-            .p_3()
-            .child(line)
-            .child(hint(item.path.clone()))
+        let body = kb_card_body()
+            .child(head)
+            .child(hint(item.path.clone()).line_clamp(1))
             .when(!item.replacement.is_empty(), |r| {
-                r.child(label(format!("新位置  {}", item.replacement)))
+                r.child(badge_tone(
+                    format!("新位置：{}", item.replacement),
+                    BadgeTone::Success,
+                ))
             })
             .when(n.is_some() && item.replacement.is_empty(), |r| {
                 r.child(hint("未找到匹配文件"))
-            })
+            });
+        let card_el = surface_card(format!("orig-card-{id}"), selected).child(body);
+        if n.is_none() {
+            let owner = cx.weak_entity();
+            let path = item.path.clone();
+            let ref_clone = reference.clone();
+            full_cell(kit::row_actions(
+                card_el,
+                format!("orig-more-{id}"),
+                "来源操作",
+                move |mut menu, _, _| {
+                    let open_owner = owner.clone();
+                    let p = path.clone();
+                    menu = menu.item(kit::menu_item(
+                        if cid == 0 {
+                            "打开原文件"
+                        } else {
+                            "访问来源"
+                        },
+                        move |_, _, cx| {
+                            let _ = open_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.confirm(
+                                        format!("使用系统默认程序打开此来源？\n\n{p}"),
+                                        cx,
+                                        move |s, _, cx| s.source_send(S::Open(id, false), cx),
+                                    )
+                                }
+                            });
+                        },
+                    ));
+                    if cid == 0 {
+                        let rev_owner = owner.clone();
+                        menu = menu.item(kit::menu_item("定位到文件夹", move |_, _, cx| {
+                            let _ = rev_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.source_send(S::Open(id, true), cx)
+                                }
+                            });
+                        }));
+                        let sync_owner = owner.clone();
+                        menu = menu.item(kit::menu_item("重新同步", move |_, _, cx| {
+                            let _ = sync_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.local_confirm(vec![id], false, cx)
+                                }
+                            });
+                        }));
+                    } else {
+                        let sync_owner = owner.clone();
+                        let rc = ref_clone.clone();
+                        menu = menu.item(kit::menu_item("同步此项", move |_, _, cx| {
+                            let _ = sync_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.source_start(cid, PlanMode::Quick(rc.clone()), cx)
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                },
+            ))
             .into_any_element()
+        } else {
+            full_cell(card_el).into_any_element()
+        }
     }
 }

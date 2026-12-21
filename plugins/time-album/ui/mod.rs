@@ -63,6 +63,7 @@ pub(crate) struct Panel {
     scene_model: String,
     scene_current: Option<i64>,
     awaiting_image: Option<i64>,
+    pub(super) original_failed: bool,
     visible_ids: Vec<i64>,
     parked_preview: Option<(i64, Arc<Image>)>,
     viewer_focus: FocusHandle,
@@ -293,6 +294,7 @@ impl Panel {
             group_pick_ids: HashSet::new(),
             standby: standby::Standby::new(),
             visible_ids: Vec::new(),
+            original_failed: false,
             thumbs: kit::ImageLru::new(16 * 1024 * 1024),
             observed: Default::default(),
             missing: Default::default(),
@@ -379,6 +381,7 @@ impl Desktop {
                 None
             };
             p.parked_preview = None;
+            p.original_failed = false;
             p.focus_on_open = p.awaiting_image.is_some();
             kit::release_image(&mut p.original_img, cx);
             p.pan = (0., 0.);
@@ -709,10 +712,15 @@ impl Desktop {
                     return;
                 }
                 if self.desk.album_panel.awaiting_image == Some(photo_id) {
-                    if let Ok(bytes) = STANDARD.decode(&b64) {
+                    if b64.is_empty() {
+                        kit::release_image(&mut self.desk.album_panel.original_img, cx);
+                        self.desk.album_panel.original_failed = true;
+                        cx.notify();
+                    } else if let Ok(bytes) = STANDARD.decode(&b64) {
                         kit::release_image(&mut self.desk.album_panel.original_img, cx);
                         self.desk.album_panel.original_img =
                             Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)));
+                        self.desk.album_panel.original_failed = false;
                     }
                 }
             }
@@ -883,31 +891,42 @@ impl Desktop {
                 },
             ))
             .when(a.active_source_id.is_some(), |r| {
-                r.child(btn(
-                    cx,
-                    "album-rescan",
-                    "刷新扫描",
-                    true,
-                    move |s, _, cx| {
-                        s.album_dispatch(
-                            AlbumOp::RescanActive {
-                                source_gen: cur_gen,
-                            },
-                            cx,
-                        );
-                    },
-                ))
+                let scanning = a
+                    .job
+                    .as_ref()
+                    .is_some_and(|j| j.running && j.kind == "scan");
+                if scanning {
+                    r.child(kit::control(
+                        "album-rescan",
+                        "扫描中…",
+                        kit::Kind::Disabled,
+                    ))
+                } else {
+                    r.child(btn(
+                        cx,
+                        "album-rescan",
+                        "刷新扫描",
+                        true,
+                        move |s, _, cx| {
+                            s.album_dispatch(
+                                AlbumOp::RescanActive {
+                                    source_gen: cur_gen,
+                                },
+                                cx,
+                            );
+                        },
+                    ))
+                }
             });
 
         let mut root = col().flex_1().min_h_0().child(header);
 
         if let Some(ref jp) = a.job {
             if jp.running || !jp.message.is_empty() {
-                let mut bar = row()
-                    .flex_none()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(kit::tokens().selected))
+                let pct = (jp.running && jp.total > 0)
+                    .then(|| ((jp.processed.saturating_mul(100)) / jp.total).min(100) as u8);
+                let mut top = row()
+                    .flex_wrap()
                     .gap_2()
                     .child(badge(if jp.paused {
                         "已暂停"
@@ -916,9 +935,10 @@ impl Desktop {
                     } else {
                         "任务结果"
                     }))
+                    .when_some(pct, |r, p| r.child(badge(format!("{p}%"))))
                     .child(label(jp.message.clone()).flex_1());
                 if jp.running {
-                    bar = bar
+                    top = top
                         .child(small(
                             cx,
                             "album-job-pause",
@@ -933,6 +953,21 @@ impl Desktop {
                             false,
                             |s, _, cx| s.album_dispatch(AlbumOp::CancelJob, cx),
                         ));
+                } else {
+                    top = top.child(small(cx, "album-job-dismiss", "关闭", false, |s, _, cx| {
+                        s.desk.album.job = None;
+                        cx.notify();
+                    }));
+                }
+                let mut bar = col()
+                    .flex_none()
+                    .px_4()
+                    .py_2()
+                    .bg(rgb(kit::tokens().selected))
+                    .gap_1()
+                    .child(top);
+                if jp.running {
+                    bar = bar.child(kit::progress_bar(pct));
                 }
                 root = root.child(bar);
             }

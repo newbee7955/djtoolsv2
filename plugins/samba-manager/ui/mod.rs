@@ -322,7 +322,18 @@ impl Desktop {
             .any(|t| t.status == TransferStatus::Transferring)
     }
 
+    pub(crate) fn samba_failed(&mut self) {
+        if matches!(self.desk.smb.conn_status, ConnStatus::Connecting) {
+            self.desk.smb.conn_status = ConnStatus::Error("连接失败".into());
+        }
+    }
+
     pub(super) fn smb_dispatch(&mut self, op: SmbOp, cx: &mut Ctx) {
+        if let SmbOp::Connect { id } = &op {
+            self.desk.smb.active_profile_id = Some(id.clone());
+            self.desk.smb.conn_status = ConnStatus::Connecting;
+            cx.notify();
+        }
         self.request(Op::Samba(Box::new(op)), Some(Page::Samba), cx);
     }
 

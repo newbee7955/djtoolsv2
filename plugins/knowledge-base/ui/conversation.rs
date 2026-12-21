@@ -80,63 +80,77 @@ impl Desktop {
     }
     fn conversation_cell(&self, index: usize, cx: &mut Ctx) -> AnyElement {
         let Some(thread) = &self.desk.lib.chat else {
-            return div().into_any_element();
+            return div().w_full().into_any_element();
         };
         let transient = thread.id == 0;
-        let mut transcript = col().gap_3().pb_4();
+        let mut inner = col().w_full().max_w(px(880.)).mx_auto().gap_3().pb_4();
         if index == 0 {
             if transient {
-                transcript = transcript.child(hint("含私密资料 · 此次查证不保存，不用于后续提问"));
+                inner = inner.child(banner(
+                    BadgeTone::Warning,
+                    "含私密资料 · 此次查证不保存，不用于后续提问",
+                ));
             } else if thread.turns.is_empty() {
-                transcript = transcript.child(label("暂无可用问答。引用的资料可能已经失效。"));
+                inner = inner.child(label("暂无可用问答，引用的资料可能已经失效。"));
             } else {
-                transcript = transcript.child(self.kb_more(Feed::History, cx));
+                inner = inner.child(self.kb_more(Feed::History, cx));
                 if !thread.summary.is_empty() {
-                    transcript = transcript.child(
+                    inner = inner.child(
                         card()
-                            .child(label("更早的对话摘要"))
+                            .w_full()
+                            .gap_1()
+                            .child(rail_section("更早的对话摘要").px_0().pt_0())
                             .child(label(thread.summary.clone()).line_clamp(3)),
                     );
                 }
             }
-            return transcript.into_any_element();
+            return div().w_full().child(inner).into_any_element();
         }
         let i = index - 1;
         let Some(turn) = thread.turns.get(i) else {
-            return div().into_any_element();
+            return div().w_full().into_any_element();
         };
-        let answer = col()
+        let question_box = row()
+            .w_full()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(kit::radius())
+            .bg(rgb(kit::tokens().surface_subtle()))
+            .border_1()
+            .border_color(rgb(kit::tokens().border_subtle()))
+            .child(badge_tone("提问", BadgeTone::Accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(turn.question.clone()),
+            );
+        let mut answer_card = card()
+            .w_full()
             .flex_none()
             .gap_3()
-            .child(
-                row().child(badge("问题")).child(
-                    div()
-                        .flex_1()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(turn.question.clone()),
-                ),
-            )
-            .child(
-                col()
-                    .flex_none()
-                    .border_l_2()
-                    .border_color(rgb(kit::tokens().focus))
-                    .pl_4()
-                    .child(md(&turn.visible_answer())),
-            );
+            .child(md(&turn.visible_answer()));
         if turn.retired {
-            let mut history = answer.child(hint("引用或上文已失效 · 仅供本地回顾，不会用于追问"));
+            answer_card = answer_card
+                .child(card_divider())
+                .child(hint("引用或上文已失效 · 仅供本地回顾，不会用于追问"));
             for (j, c) in turn.citations.iter().enumerate() {
-                history = history.child(label(format!(
+                answer_card = answer_card.child(label(format!(
                     "[{}] {} · 第 {} 版",
                     j + 1,
                     c.title,
                     c.version
                 )));
             }
-            return transcript.child(history).into_any_element();
+            return div()
+                .w_full()
+                .child(inner.child(question_box).child(answer_card))
+                .into_any_element();
         }
-        let mut cites = row().flex_wrap();
+        let mut cites = row().flex_wrap().gap_1().w_full();
         for (j, c) in turn.citations.iter().enumerate() {
             let (id, version) = (c.id, c.version);
             cites = cites.child(small(
@@ -162,7 +176,7 @@ impl Desktop {
                 cites = cites.child(small(
                     cx,
                     format!("locate-{i}-{j}"),
-                    format!("定位并编辑 [{}]", j + 1),
+                    format!("定位 [{}]", j + 1),
                     false,
                     move |s, _, cx| {
                         s.desk.filters_panel.focal = Some((id, version, excerpt.clone()));
@@ -174,28 +188,42 @@ impl Desktop {
         }
         let text = turn.visible_answer();
         let question = turn.question.clone();
-        cites = cites
-            .child(small(
-                cx,
-                format!("copy-{i}"),
-                "复制回答",
-                false,
-                move |s, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    s.notice = "已复制".into();
-                    cx.notify()
-                },
-            ))
-            .when(!transient, |r| {
-                r.child(small(
-                    cx,
-                    format!("again-{i}"),
-                    "再次提问",
-                    false,
-                    move |s, w, cx| s.set("ask", &question, w, cx),
-                ))
-            });
-        transcript = transcript.child(answer.child(cites));
+        let tools = row()
+            .flex_wrap()
+            .gap_1()
+            .w_full()
+            .justify_between()
+            .child(div().flex_1().min_w_0().child(cites))
+            .child(
+                row()
+                    .flex_none()
+                    .gap_1()
+                    .child(ghost_tool(
+                        cx,
+                        format!("copy-{i}"),
+                        "copy",
+                        "复制",
+                        "复制回答内容",
+                        move |s, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                            s.notice = "已复制".into();
+                            cx.notify()
+                        },
+                    ))
+                    .when(!transient, |r| {
+                        r.child(ghost_tool(
+                            cx,
+                            format!("again-{i}"),
+                            "refresh",
+                            "再次提问",
+                            "将此问题填入输入框",
+                            move |s, w, cx| s.set("ask", &question, w, cx),
+                        ))
+                    }),
+            );
+        inner = inner
+            .child(question_box)
+            .child(answer_card.child(card_divider()).child(tools));
         if !transient {
             for (a, b, reason) in turn.conflicts() {
                 use dj_studio::records::{Edit, Mode, Op as R, Query, Relation};
@@ -203,114 +231,186 @@ impl Desktop {
                 let new = &turn.citations[b];
                 let older = (old.id, old.version);
                 let newer = (new.id, new.version);
-                let heading = format!("可能冲突 · 旧《{}》与新《{}》", old.title, new.title);
+                let heading = format!(
+                    "可能冲突 · 旧《{}》与新《{}》 · {}",
+                    old.title, new.title, reason
+                );
                 let prompt = format!(
                     "确认《{}》取代《{}》？旧资料将暂停使用，相关问答引用失效。",
                     new.title, old.title
                 );
-                transcript = transcript.child(
-                    card()
-                        .flex_none()
-                        .child(label(heading))
-                        .child(hint(reason))
-                        .child(
-                            row()
-                                .child(small(
+                inner = inner.child(
+                    banner(BadgeTone::Warning, heading)
+                        .child(small(
+                            cx,
+                            format!("evolution-{i}-{a}-{b}"),
+                            "查看演变",
+                            false,
+                            move |s, _, cx| {
+                                s.request(
+                                    Op::Records(Box::new(R::Browse(Query {
+                                        mode: Mode::Topic(older.0),
+                                        ..Default::default()
+                                    }))),
+                                    Some(Page::Records),
                                     cx,
-                                    format!("evolution-{i}-{a}-{b}"),
-                                    "查看演变",
-                                    false,
-                                    move |s, _, cx| {
-                                        s.request(
-                                            Op::Records(Box::new(R::Browse(Query {
+                                )
+                            },
+                        ))
+                        .child(small(
+                            cx,
+                            format!("retire-{i}-{a}-{b}"),
+                            "标记过时",
+                            false,
+                            move |s, _, cx| {
+                                s.confirm(prompt.clone(), cx, move |s, _, cx| {
+                                    s.request(
+                                        Op::Records(Box::new(R::Apply {
+                                            query: Query {
                                                 mode: Mode::Topic(older.0),
                                                 ..Default::default()
-                                            }))),
-                                            Some(Page::Records),
-                                            cx,
-                                        )
-                                    },
-                                ))
-                                .child(small(
-                                    cx,
-                                    format!("retire-{i}-{a}-{b}"),
-                                    "标记旧资料过时",
-                                    false,
-                                    move |s, _, cx| {
-                                        s.confirm(prompt.clone(), cx, move |s, _, cx| {
-                                            s.request(
-                                                Op::Records(Box::new(R::Apply {
-                                                    query: Query {
-                                                        mode: Mode::Topic(older.0),
-                                                        ..Default::default()
-                                                    },
-                                                    selected: vec![newer, older],
-                                                    edit: Edit::Link(Relation::Replaces),
-                                                })),
-                                                Some(Page::Records),
-                                                cx,
-                                            )
-                                        })
-                                    },
-                                )),
-                        ),
+                                            },
+                                            selected: vec![newer, older],
+                                            edit: Edit::Link(Relation::Replaces),
+                                        })),
+                                        Some(Page::Records),
+                                        cx,
+                                    )
+                                })
+                            },
+                        )),
                 );
             }
         }
-
-        transcript.into_any_element()
+        div().w_full().child(inner).into_any_element()
     }
     pub(super) fn chat(&self, cx: &mut Ctx) -> impl IntoElement {
         let d = &self.desk;
-        let mut list = col().id("threads").flex_1().overflow_y_scrollbar().gap_1();
+        let t = kit::tokens();
+        let mut list = col()
+            .id("threads")
+            .flex_1()
+            .overflow_y_scrollbar()
+            .gap(px(2.));
         for c in &d.lib.conversations {
             let id = c.id;
-            list = list.child(side(
+            let active = d.lib.chat.as_ref().is_some_and(|ch| ch.id == id);
+            let title_text = c.title.clone();
+            let owner = cx.weak_entity();
+            let item = rail_item(
                 cx,
                 format!("thread-{id}"),
-                short(&c.title, 9),
-                d.lib.chat.as_ref().is_some_and(|t| t.id == id),
-                move |s, _, cx| s.request(Op::ChatPage(id, 0), Some(Page::Ask), cx),
-            ))
+                short(&c.title, 14),
+                None,
+                active,
+                0.,
+                move |s, _, cx| {
+                    s.desk.filters_panel.renaming_chat = None;
+                    s.request(Op::ChatPage(id, 0), Some(Page::Ask), cx)
+                },
+            );
+            let item_row = row()
+                .id(format!("thread-row-{id}"))
+                .w_full()
+                .flex_none()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(item));
+            list = list.child(kit::row_actions(
+                item_row,
+                format!("thread-more-{id}"),
+                "对话操作",
+                move |menu, _, _| {
+                    let ren_owner = owner.clone();
+                    let title_for_rename = title_text.clone();
+                    let del_owner = owner.clone();
+                    menu.item(kit::menu_item("重命名对话", move |_, w, cx| {
+                        let _ = ren_owner.update(cx, |s, cx| {
+                            if !s.busy {
+                                s.desk.filters_panel.renaming_chat = Some(id);
+                                s.set("chat-name", &title_for_rename, w, cx);
+                                cx.notify();
+                            }
+                        });
+                    }))
+                    .item(kit::menu_item("删除对话", move |_, _, cx| {
+                        let _ = del_owner.update(cx, |s, cx| {
+                            if !s.busy {
+                                s.confirm(
+                                    "删除本次对话及其摘要？删除后无法恢复。",
+                                    cx,
+                                    move |s, _, cx| {
+                                        s.desk.filters_panel.renaming_chat = None;
+                                        s.request(
+                                            Op::Knowledge(K::DeleteChat { id }),
+                                            Some(Page::Ask),
+                                            cx,
+                                        )
+                                    },
+                                )
+                            }
+                        });
+                    }))
+                },
+            ));
         }
-        let mut menu = rail()
-            .child(btn(cx, "new-chat", "＋  新对话", true, |s, _, cx| {
-                s.desk.lib.chat = None;
-                s.desk.chat_id = None;
-                cx.notify()
-            }))
-            .child(hint("最近对话").mt_2())
+        let mut menu = col()
+            .w(px(232.))
+            .min_w(px(232.))
+            .flex_none()
+            .px_2()
+            .py_3()
+            .gap_2()
+            .bg(rgb(t.sidebar))
+            .border_r_1()
+            .border_color(rgb(t.border_subtle()))
+            .child(div().flex_none().px_1().child(btn(
+                cx,
+                "new-chat",
+                "＋  新对话",
+                true,
+                |s, _, cx| {
+                    s.desk.lib.chat = None;
+                    s.desk.chat_id = None;
+                    s.desk.filters_panel.renaming_chat = None;
+                    cx.notify()
+                },
+            )))
+            .child(rail_section("最近对话"))
             .child(list);
-        if let Some(c) = d.lib.chat.as_ref().filter(|t| t.id > 0) {
-            let id = c.id;
-            menu = menu.child(self.field("chat-name")).child(small(
-                cx,
-                "rename-chat",
-                "重命名",
-                false,
-                move |s, _, cx| {
-                    s.request(
-                        Op::RenameChat(id, s.val("chat-name", cx)),
-                        Some(Page::Ask),
-                        cx,
-                    )
-                },
-            ));
-            menu = menu.child(btn(
-                cx,
-                "remove-chat",
-                "删除本次对话",
-                false,
-                move |s, _, cx| {
-                    s.confirm(
-                        "删除本次对话及其摘要？删除后无法恢复。",
-                        cx,
-                        move |s, _, cx| {
-                            s.request(Op::Knowledge(K::DeleteChat { id }), Some(Page::Ask), cx)
-                        },
-                    )
-                },
-            ));
+        if let Some(id) = d.filters_panel.renaming_chat {
+            menu = menu.child(
+                col()
+                    .flex_none()
+                    .p_2()
+                    .gap_1()
+                    .rounded(kit::radius())
+                    .bg(rgb(t.panel))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle()))
+                    .child(self.field("chat-name"))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(small(cx, "rename-chat", "保存", true, move |s, _, cx| {
+                                s.desk.filters_panel.renaming_chat = None;
+                                s.request(
+                                    Op::RenameChat(id, s.val("chat-name", cx)),
+                                    Some(Page::Ask),
+                                    cx,
+                                )
+                            }))
+                            .child(small(
+                                cx,
+                                "rename-chat-cancel",
+                                "取消",
+                                false,
+                                |s, _, cx| {
+                                    s.desk.filters_panel.renaming_chat = None;
+                                    cx.notify()
+                                },
+                            )),
+                    ),
+            );
         }
         let transcript = if let Some(thread) = &d.lib.chat {
             self.kb_rows(Feed::History)
@@ -321,9 +421,9 @@ impl Desktop {
                 .justify_center()
                 .flex_1()
                 .gap_3()
-                .child(title("从你的资料中查找答案"))
-                .child(label(
+                .child(kb_empty(
                     "仅引用已发布且可用的资料。先收录、审核并发布，再输入问题。",
+                    self.busy,
                 ))
                 .child(btn(
                     cx,
@@ -336,98 +436,120 @@ impl Desktop {
                     },
                 ))
         };
-        div().flex().flex_1().min_h_0().child(menu).child(
+        let header = page_header(
+            row().gap_2().child(title("AI 问答")).when(
+                d.lib.chat.as_ref().is_some_and(|c| c.turns.len() > 3),
+                |el| {
+                    el.child(small(cx, "latest", "回到最新", false, |s, _, cx| {
+                        s.desk.filters_panel.lists.latest();
+                        cx.notify()
+                    }))
+                },
+            ),
+            kit::toolbar()
+                .child(segmented(
+                    cx,
+                    "ask-mode",
+                    ["本地摘录", "全局模型"],
+                    usize::from(d.external),
+                    |s, i, _, cx| {
+                        s.desk.external = i == 1;
+                        cx.notify()
+                    },
+                ))
+                .child(btn(
+                    cx,
+                    "ai-settings",
+                    "配置 AI 服务",
+                    false,
+                    |s, w, cx| s.open_ai(0, w, cx),
+                )),
+        );
+        div().flex().flex_1().min_h_0().w_full().child(menu).child(
             stack()
                 .p_5()
-                .child(
-                    row()
-                        .flex_wrap()
-                        .flex_none()
-                        .child(title("AI 问答"))
-                        .when(
-                            d.lib.chat.as_ref().is_some_and(|c| c.turns.len() > 3),
-                            |el| {
-                                el.child(small(cx, "latest", "回到最新", false, |s, _, cx| {
-                                    s.desk.filters_panel.lists.latest();
-                                    cx.notify()
-                                }))
-                            },
-                        )
-                        .child(div().flex_1())
-                        .child(small(
-                            cx,
-                            "extract",
-                            "本地摘录",
-                            !d.external,
-                            |s, _, cx| {
-                                s.desk.external = false;
-                                cx.notify()
-                            },
-                        ))
-                        .child(small(
-                            cx,
-                            "model",
-                            "全局模型",
-                            d.external,
-                            |s, _, cx| {
-                                s.desk.external = true;
-                                cx.notify()
-                            },
-                        ))
-                        .child(btn(
-                            cx,
-                            "ai-settings",
-                            "配置 AI 服务",
-                            false,
-                            |s, w, cx| s.open_ai(0, w, cx),
-                        )),
-                )
+                .gap(kit::space(1.5))
+                .child(header)
                 .child(self.filters_view(cx))
                 .child(transcript)
                 .when(!d.partial.is_empty(), |v| {
                     v.child(
                         card()
-                            .max_h(px(172.))
-                            .id("answer-progress")
-                            .overflow_y_scrollbar()
-                            .child(label(d.partial.clone())),
+                            .flex_none()
+                            .w_full()
+                            .max_w(px(880.))
+                            .mx_auto()
+                            .child(label(d.partial.clone()).line_clamp(6)),
                     )
                 })
                 .child(
-                    row()
-                        .flex_wrap()
+                    col()
                         .flex_none()
-                        .child(div().flex_1().min_w(px(145.)).child(self.field("ask")))
-                        .child(small(
-                            cx,
-                            "ask-private",
-                            if d.external {
-                                "本机模型含私密"
-                            } else {
-                                "摘录含私密"
-                            },
-                            false,
-                            |s, _, cx| s.ask_mode(true, false, cx),
-                        ))
-                        .when(
-                            d.external && d.lib.chat.as_ref().is_some_and(|t| t.id > 0),
-                            |r| {
-                                r.child(small(cx, "rewrite", "改写追问", false, |s, _, cx| {
-                                    s.ask_mode(false, true, cx)
-                                }))
-                            },
+                        .w_full()
+                        .max_w(px(880.))
+                        .mx_auto()
+                        .gap_1()
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .flex_none()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().min_w(px(160.)).child(self.field("ask")))
+                                .child(btn(cx, "ask", "提问 ↵", true, |s, _, cx| s.ask(cx))),
                         )
-                        .child(btn(cx, "ask", "提问  ↵", true, |s, _, cx| s.ask(cx))),
-                )
-                .child(hint(if d.external {
-                    d.ai.chat("ask")
-                        .map(|p| format!("{}  ·  {}    发送前会确认目标地址。", p.name, p.model))
-                        .unwrap_or_else(|| "尚未分配问答模型，请先配置 AI 服务。".to_string())
-                } else if d.options.semantic {
-                    format!("原文摘录  ·  混合检索使用 {}", self.vector_label())
-                } else {
-                    "在本机检索并摘录原文。点击引用可核对来源。".to_string()
-                })),
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .w_full()
+                                .justify_between()
+                                .gap_2()
+                                .child(hint(if d.external {
+                                    d.ai.chat("ask")
+                                        .map(|p| {
+                                            format!(
+                                                "{} · {}（发送前会确认目标地址）",
+                                                p.name, p.model
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            "尚未分配问答模型，请先配置 AI 服务。".to_string()
+                                        })
+                                } else if d.options.semantic {
+                                    format!("原文摘录 · 混合检索使用 {}", self.vector_label())
+                                } else {
+                                    "在本机检索并摘录原文，点击引用可核对来源。".to_string()
+                                }))
+                                .child(
+                                    row()
+                                        .gap_1()
+                                        .child(small(
+                                            cx,
+                                            "ask-private",
+                                            if d.external {
+                                                "本机模型含私密"
+                                            } else {
+                                                "摘录含私密"
+                                            },
+                                            false,
+                                            |s, _, cx| s.ask_mode(true, false, cx),
+                                        ))
+                                        .when(
+                                            d.external
+                                                && d.lib.chat.as_ref().is_some_and(|t| t.id > 0),
+                                            |r| {
+                                                r.child(small(
+                                                    cx,
+                                                    "rewrite",
+                                                    "改写追问",
+                                                    false,
+                                                    |s, _, cx| s.ask_mode(false, true, cx),
+                                                ))
+                                            },
+                                        ),
+                                ),
+                        ),
+                ),
         )
     }
 }

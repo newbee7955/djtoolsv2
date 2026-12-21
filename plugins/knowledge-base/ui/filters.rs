@@ -9,6 +9,7 @@ pub(crate) struct Panel {
     pub(super) folded: bool,
     pub(super) focal: Option<(i64, i64, String)>,
     pub(super) sequence: u64,
+    pub(super) renaming_chat: Option<i64>,
     expanded: bool,
     directory: bool,
     source: &'static str,
@@ -44,6 +45,7 @@ impl Panel {
             folded: false,
             focal: None,
             sequence: 0,
+            renaming_chat: None,
             expanded: false,
             directory: false,
             source: "",
@@ -64,10 +66,9 @@ impl Panel {
     fn set(&self, id: &str, text: String, w: &mut Window, cx: &mut Ctx) {
         self.fields[id].update(cx, |f, cx| f.set_value(text, w, cx))
     }
-    fn pick(&mut self, group: &str, key: &'static str, w: &mut Window, cx: &mut Ctx) {
+    fn set_group(&mut self, group: &str, key: &'static str, w: &mut Window, cx: &mut Ctx) {
         if group == "type" || group == "space" {
-            let value = if self.val(group, cx) == key { "" } else { key };
-            self.fields[group].update(cx, |f, cx| f.set_value(value.to_owned(), w, cx));
+            self.fields[group].update(cx, |f, cx| f.set_value(key.to_owned(), w, cx));
         } else {
             let field = match group {
                 "source" => &mut self.source,
@@ -75,7 +76,7 @@ impl Panel {
                 "claim" => &mut self.claim,
                 _ => &mut self.implementation,
             };
-            *field = if *field == key { "" } else { key };
+            *field = key;
             if self.source != "agent" {
                 self.agent = "";
                 self.claim = "";
@@ -84,36 +85,6 @@ impl Panel {
             }
         }
         cx.notify()
-    }
-    fn options(
-        &self,
-        group: &'static str,
-        heading: &str,
-        choices: &[(&'static str, &'static str)],
-        cx: &mut Ctx,
-    ) -> Div {
-        let value = match group {
-            "source" => self.source.to_string(),
-            "agent" => self.agent.into(),
-            "claim" => self.claim.into(),
-            "status" => self.implementation.into(),
-            _ => self.val(group, cx),
-        };
-        let mut items = row()
-            .flex_wrap()
-            .gap_1()
-            .flex_none()
-            .child(hint(heading.to_string()));
-        for &(key, text) in choices {
-            items = items.child(small(
-                cx,
-                format!("scope-{group}-{key}"),
-                text,
-                key == value,
-                move |s, w, cx| s.desk.filters_panel.pick(group, key, w, cx),
-            ));
-        }
-        items
     }
 }
 
@@ -363,18 +334,23 @@ impl Desktop {
         let q = self.facets(cx);
         let active = !q.empty();
         let mut head = row()
-            .gap_1()
+            .gap_2()
             .flex_wrap()
             .flex_none()
-            .child(small(
+            .w_full()
+            .child(kit::tool(
                 cx,
                 "scope-expand",
-                match (p.expanded, active) {
-                    (true, _) => "▾ 收起筛选",
-                    (false, true) => "▸ 已设置范围",
-                    _ => "▸ 筛选范围",
+                if p.expanded { "chevron-down" } else { "filter" },
+                if p.expanded {
+                    "收起筛选"
+                } else if active {
+                    "筛选范围（已设）"
+                } else {
+                    "筛选范围"
                 },
-                active || p.expanded,
+                "展开或收起检索范围筛选",
+                kit::ActionStyle::toggle(active || p.expanded),
                 |s, _, cx| {
                     s.desk.filters_panel.expanded = !s.desk.filters_panel.expanded;
                     cx.notify()
@@ -386,17 +362,19 @@ impl Desktop {
                 "仅使用可用发布版，检索或提问时生效"
             }));
         if active {
-            head = head.child(small(
+            head = head.child(ghost_tool(
                 cx,
                 "scope-reset",
+                "refresh",
                 "清空条件",
-                false,
+                "重置所有范围筛选",
                 |s, w, cx| {
                     // Clearing a draft filter must not change the committed query
                     // used by continuation requests until the user submits it.
                     let mut fresh = Panel::new(w, cx);
                     let previous = &mut s.desk.filters_panel;
                     fresh.expanded = previous.expanded;
+                    fresh.renaming_chat = previous.renaming_chat;
                     fresh.sequence = previous.sequence.wrapping_add(1);
                     fresh.lists = std::mem::take(&mut previous.lists);
                     for batch in &mut fresh.lists.facets {
@@ -407,144 +385,214 @@ impl Desktop {
                 },
             ))
         }
-        let mut out = col().flex_none().gap_1().child(head);
+        let mut out = col().flex_none().w_full().gap(kit::space(0.75)).child(head);
         if !p.expanded {
             return out;
         }
-        let mut area = col()
-            .id("scope-fields")
-            .max_h(px(232.))
-            .overflow_y_scrollbar()
-            .gap_2()
-            .p_2()
-            .rounded(kit::radius())
-            .bg(rgb(kit::tokens().sidebar))
+        let types: Vec<(String, String)> = vec![
+            ("".into(), "全部类型".into()),
+            ("problem".into(), "问题解决".into()),
+            ("knowledge".into(), "知识笔记".into()),
+            ("reference".into(), "参考资料".into()),
+            ("journal".into(), "日志总结".into()),
+            ("idea".into(), "想法待办".into()),
+        ]
+        .into_iter()
+        .chain(
+            self.desk
+                .records
+                .config
+                .templates
+                .iter()
+                .filter(|t| !t.builtin())
+                .map(|t| (t.id.clone(), t.label.clone())),
+        )
+        .collect();
+        let current_type = p.val("type", cx);
+        let type_idx = types.iter().position(|(k, _)| *k == current_type);
+        let type_label = type_idx
+            .map(|i| types[i].1.clone())
+            .unwrap_or_else(|| format!("类型：{current_type}"));
+        let type_keys: Vec<String> = types.iter().map(|(k, _)| k.clone()).collect();
+        let type_names: Vec<String> = types.into_iter().map(|(_, v)| v).collect();
+
+        const SOURCES: &[(&str, &str)] = &[
+            ("", "全部来源"),
+            ("manual", "手动"),
+            ("clipboard", "剪贴板"),
+            ("screenshot", "截图"),
+            ("file", "文件"),
+            ("workspace", "工作区"),
+            ("mcp", "MCP"),
+            ("jira", "Jira"),
+            ("confluence", "Confluence"),
+            ("agent", "AI 会话"),
+        ];
+        let src_idx = SOURCES.iter().position(|(k, _)| *k == p.source);
+        let src_label = src_idx.map(|i| SOURCES[i].1).unwrap_or("全部来源");
+
+        let mut area = filter_panel()
             .child(
                 row()
                     .flex_none()
                     .flex_wrap()
+                    .w_full()
+                    .gap_2()
                     .child(p.input("space"))
                     .child(p.input("category"))
-                    .child(p.input("type")),
+                    .child(select(
+                        cx,
+                        "scope-type-select",
+                        type_label,
+                        type_names,
+                        type_idx,
+                        move |s, i, w, cx| {
+                            if let Some(key) = type_keys.get(i) {
+                                s.desk.filters_panel.set("type", key.clone(), w, cx);
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .child(select(
+                        cx,
+                        "scope-source-select",
+                        src_label,
+                        SOURCES.iter().map(|(_, v)| *v),
+                        src_idx,
+                        |s, i, w, cx| {
+                            if let Some(&(key, _)) = SOURCES.get(i) {
+                                s.desk.filters_panel.set_group("source", key, w, cx);
+                            }
+                        },
+                    )),
             )
-            .child(self.scope_directory(&q, cx))
-            .child(p.options(
-                "type",
-                "类型",
-                &[
-                    ("problem", "问题解决"),
-                    ("knowledge", "知识笔记"),
-                    ("reference", "参考资料"),
-                    ("journal", "日志总结"),
-                    ("idea", "想法待办"),
-                ],
-                cx,
-            ))
-            .child(p.options(
-                "source",
-                "来源",
-                &[
-                    ("", "全部"),
-                    ("manual", "手动"),
-                    ("clipboard", "剪贴板"),
-                    ("screenshot", "截图"),
-                    ("file", "文件"),
-                    ("workspace", "工作区"),
-                    ("mcp", "MCP"),
-                    ("jira", "Jira"),
-                    ("confluence", "Confluence"),
-                    ("agent", "AI 会话"),
-                ],
-                cx,
-            ));
-        if p.source == "agent" {
-            area = area
-                .child(p.options(
-                    "agent",
-                    "会话",
-                    &[
-                        ("codex", "Codex"),
-                        ("chatgpt", "ChatGPT"),
-                        ("claude-code", "Claude Code"),
-                        ("zcode", "ZCode"),
-                        ("antigravity", "Antigravity"),
-                    ],
-                    cx,
-                ))
-                .child(
-                    row()
-                        .flex_none()
-                        .flex_wrap()
-                        .child(p.input("project"))
-                        .child(p.options(
-                            "claim",
-                            "结论",
-                            &[
-                                ("decision", "用户决策"),
-                                ("fact", "观察事实"),
-                                ("proposal", "设计方案"),
-                                ("experience", "实践经验"),
-                            ],
-                            cx,
-                        )),
-                )
-                .child(p.options(
-                    "status",
-                    "实施",
-                    &[
-                        ("planned", "计划实施"),
-                        ("implemented", "已实施"),
-                        ("unknown", "实施待核实"),
-                    ],
-                    cx,
-                ));
-        }
-        area = area
             .child(
                 row()
                     .flex_none()
                     .flex_wrap()
+                    .w_full()
+                    .gap_2()
                     .child(p.input("tags"))
                     .child(p.input("from"))
                     .child(p.input("to")),
-            )
-            .child(hint(
-                "会话按证据发生日期筛选，其他资料按更新日期。日期包含首尾两天。",
-            ))
-            .child(
+            );
+        if p.source == "agent" {
+            const AGENTS: &[(&str, &str)] = &[
+                ("", "全部会话来源"),
+                ("codex", "Codex"),
+                ("chatgpt", "ChatGPT"),
+                ("claude-code", "Claude Code"),
+                ("zcode", "ZCode"),
+                ("antigravity", "Antigravity"),
+            ];
+            const CLAIMS: &[(&str, &str)] = &[
+                ("", "全部结论类型"),
+                ("decision", "用户决策"),
+                ("fact", "观察事实"),
+                ("proposal", "设计方案"),
+                ("experience", "实践经验"),
+            ];
+            const STATUSES: &[(&str, &str)] = &[
+                ("", "全部实施状态"),
+                ("planned", "计划实施"),
+                ("implemented", "已实施"),
+                ("unknown", "实施待核实"),
+            ];
+            let a_idx = AGENTS.iter().position(|(k, _)| *k == p.agent);
+            let c_idx = CLAIMS.iter().position(|(k, _)| *k == p.claim);
+            let s_idx = STATUSES.iter().position(|(k, _)| *k == p.implementation);
+            area = area.child(
                 row()
-                    .gap_1()
                     .flex_none()
                     .flex_wrap()
-                    .child(hint("仅在本地复核"))
-                    .child(small(
+                    .w_full()
+                    .gap_2()
+                    .child(select(
                         cx,
-                        "scope-private",
-                        "私密资料",
-                        false,
-                        |s, _, cx| s.scope_owner(Review::All, cx),
+                        "scope-agent-select",
+                        a_idx.map(|i| AGENTS[i].1).unwrap_or("全部会话来源"),
+                        AGENTS.iter().map(|(_, v)| *v),
+                        a_idx,
+                        |s, i, w, cx| {
+                            if let Some(&(key, _)) = AGENTS.get(i) {
+                                s.desk.filters_panel.set_group("agent", key, w, cx);
+                            }
+                        },
                     ))
-                    .child(small(
+                    .child(p.input("project"))
+                    .child(select(
                         cx,
-                        "scope-history",
-                        "历史版本",
-                        false,
-                        |s, _, cx| s.scope_owner(Review::History, cx),
+                        "scope-claim-select",
+                        c_idx.map(|i| CLAIMS[i].1).unwrap_or("全部结论类型"),
+                        CLAIMS.iter().map(|(_, v)| *v),
+                        c_idx,
+                        |s, i, w, cx| {
+                            if let Some(&(key, _)) = CLAIMS.get(i) {
+                                s.desk.filters_panel.set_group("claim", key, w, cx);
+                            }
+                        },
                     ))
-                    .child(small(
+                    .child(select(
                         cx,
-                        "scope-missing",
-                        "远程缺失",
-                        false,
-                        |s, _, cx| s.scope_owner(Review::Missing, cx),
-                    ))
-                    .child(small(
-                        cx,
-                        "scope-invalid",
-                        "元数据异常",
-                        false,
-                        |s, _, cx| s.scope_owner(Review::Invalid, cx),
+                        "scope-status-select",
+                        s_idx.map(|i| STATUSES[i].1).unwrap_or("全部实施状态"),
+                        STATUSES.iter().map(|(_, v)| *v),
+                        s_idx,
+                        |s, i, w, cx| {
+                            if let Some(&(key, _)) = STATUSES.get(i) {
+                                s.desk.filters_panel.set_group("status", key, w, cx);
+                            }
+                        },
                     )),
+            );
+        }
+        area = area
+            .child(self.scope_directory(&q, cx))
+            .child(card_divider())
+            .child(
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .flex_wrap()
+                    .w_full()
+                    .justify_between()
+                    .child(hint(
+                        "会话按证据发生日期筛选，其他资料按更新日期，包含首尾两天。",
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(hint("本地复核："))
+                            .child(small(
+                                cx,
+                                "scope-private",
+                                "私密资料",
+                                false,
+                                |s, _, cx| s.scope_owner(Review::All, cx),
+                            ))
+                            .child(small(
+                                cx,
+                                "scope-history",
+                                "历史版本",
+                                false,
+                                |s, _, cx| s.scope_owner(Review::History, cx),
+                            ))
+                            .child(small(
+                                cx,
+                                "scope-missing",
+                                "远程缺失",
+                                false,
+                                |s, _, cx| s.scope_owner(Review::Missing, cx),
+                            ))
+                            .child(small(
+                                cx,
+                                "scope-invalid",
+                                "元数据异常",
+                                false,
+                                |s, _, cx| s.scope_owner(Review::Invalid, cx),
+                            )),
+                    ),
             );
         out = out.child(area);
         out

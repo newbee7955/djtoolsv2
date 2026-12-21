@@ -240,6 +240,7 @@ impl Desktop {
                     row()
                         .gap_2()
                         .child(title(format!("检索结果 ({visible})")))
+                        .when(a.searching, |d| d.child(badge("检索中…")))
                         .when(strong < a.search_results.len(), |d| {
                             d.child(small(
                                 cx,
@@ -258,6 +259,7 @@ impl Desktop {
                             ))
                         }),
                 )
+                .when(a.searching, |d| d.child(kit::progress_bar(None)))
                 .when(visible == 0 && !a.search_results.is_empty(), |d| {
                     d.child(hint("暂时没有高相关照片，可扩大范围查看最接近的候选。"))
                 })

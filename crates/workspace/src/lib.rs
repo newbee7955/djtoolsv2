@@ -6,7 +6,7 @@ mod disk;
 mod git;
 mod paths;
 mod repository;
-pub use paths::external;
+pub use paths::{external, external_lexical};
 
 use anyhow::{ensure, Context, Result};
 use disk::{Locked, Pin};

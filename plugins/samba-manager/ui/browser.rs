@@ -94,6 +94,8 @@ impl Desktop {
                             )),
                     )
                 })
+        } else if p.pending.contains(&ent.path) {
+            tile.child(badge("加载中…"))
         } else {
             tile.child(badge(kind))
         }

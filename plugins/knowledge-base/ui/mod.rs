@@ -1,4 +1,6 @@
 use super::{layout::*, *};
+mod chrome;
+use chrome::*;
 mod continuation;
 use continuation::{Feed, Rows};
 fn highlighted(text: &str, query: &str) -> StyledText {
@@ -44,20 +46,24 @@ fn status(c: &kb::Card) -> &'static str {
     }
 }
 fn detail(c: &kb::Card) -> String {
-    let mut tags = c.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>();
+    let mut parts = Vec::new();
     if !c.category.is_empty() {
-        tags.insert(0, c.category.clone())
+        parts.push(c.category.clone());
     }
     if c.source.starts_with("工作区-") {
-        tags.push(short(&c.reference, 60))
+        parts.push(short(&c.reference, 60));
     } else if !c.source.is_empty() {
         let site = c.source.split_once('-').map(|v| v.0).unwrap_or(&c.source);
         if site != c.category {
-            tags.push(site.to_owned())
+            parts.push(site.to_owned());
         }
     }
-    tags.push(format!("v{}   {}", c.version, date(c.updated_at)));
-    tags.join("   ·   ")
+    for t in &c.tags {
+        parts.push(format!("#{t}"));
+    }
+    parts.push(format!("v{}", c.version));
+    parts.push(date(c.updated_at));
+    meta_join(parts)
 }
 impl Desktop {
     pub(crate) fn query_changed(&mut self, cx: &mut Ctx) {
@@ -281,96 +287,122 @@ impl Desktop {
         self.request(Op::Knowledge(cmd), Some(Page::Article), cx)
     }
     fn compose_view(&self, cx: &mut Ctx) -> impl IntoElement {
-        stack()
-            .p_6()
-            .child(
-                row()
-                    .child(title(if self.desk.editing.is_some() {
-                        "编辑资料"
-                    } else {
-                        "新建资料"
-                    }))
-                    .child(div().flex_1())
-                    .child(btn(cx, "cancel-note", "取消", false, |s, _, cx| {
-                        s.confirm("放弃未提交的表单？", cx, |s, w, cx| {
-                            s.back_notes(w, cx)
-                        })
-                    }))
-                    .child(btn(
-                        cx,
-                        "commit-note",
-                        "保存并送审",
-                        true,
-                        |s, _, cx| s.commit_note(cx),
-                    )),
-            )
-            .child(self.field("title"))
-            .child(
-                row()
-                    .child(div().flex_1().child(self.field("category")))
-                    .child(div().flex_1().child(self.field("tags")))
-                    .child(btn(
-                        cx,
-                        "private-note",
-                        if self.desk.private {
-                            "已标记私密"
-                        } else {
-                            "标记私密"
-                        },
-                        self.desk.private,
-                        |s, _, cx| {
-                            s.desk.private = !s.desk.private;
-                            cx.notify()
-                        },
-                    )),
-            )
-            .child(stack().child(kit::textarea(&self.desk.body).h(relative(1.))))
-            .child(hint(
-                "待审内容和私密资料不进入问答。修改已发布资料后，审核通过前仍使用上一个合格版本。",
-            ))
+        let header = page_header(
+            row().gap_2().child(title(if self.desk.editing.is_some() {
+                "编辑资料"
+            } else {
+                "新建资料"
+            })),
+            kb_btn_bar()
+                .child(btn(cx, "cancel-note", "取消", false, |s, _, cx| {
+                    s.confirm("放弃未提交的表单？", cx, |s, w, cx| {
+                        s.back_notes(w, cx)
+                    })
+                }))
+                .child(btn(
+                    cx,
+                    "commit-note",
+                    "保存并送审",
+                    true,
+                    |s, _, cx| s.commit_note(cx),
+                )),
+        );
+        col().flex_1().min_h_0().p_5().child(
+            page_container(960.)
+                .flex_1()
+                .min_h_0()
+                .child(header)
+                .child(
+                    card()
+                        .flex_1()
+                        .min_h_0()
+                        .gap(kit::space(1.5))
+                        .child(div().flex_none().child(self.field("title")))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .flex_none()
+                                .gap(kit::space(1.5))
+                                .child(div().flex_1().min_w(px(160.)).child(self.field("category")))
+                                .child(div().flex_1().min_w(px(160.)).child(self.field("tags")))
+                                .child(checkbox(
+                                    cx,
+                                    "private-note",
+                                    "标记为私密资料",
+                                    self.desk.private,
+                                    false,
+                                    |s, next, _, cx| {
+                                        s.desk.private = next;
+                                        cx.notify()
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(220.))
+                                .w_full()
+                                .child(kit::textarea(&self.desk.body).h(relative(1.))),
+                        )
+                        .child(hint(
+                            "待审内容和私密资料不进入问答。修改已发布资料后，审核通过前仍使用上一个合格版本。",
+                        )),
+                ),
+        )
     }
     fn article_view(&self, cx: &mut Ctx) -> impl IntoElement {
         let Some(c) = &self.desk.lib.selected else {
-            return stack().child(label("资料已失效"));
+            return col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(kit::empty("资料已失效", self.busy));
         };
         let id = c.id;
         let version = c.version;
-        let mut actions = row()
+        let left = row()
             .flex_wrap()
-            .child(btn(cx, "note-back", "←  返回", false, |s, w, cx| {
-                s.back_notes(w, cx)
-            }))
-            .child(badge(status(c)))
-            .child(div().flex_1());
+            .gap_2()
+            .child(ghost_tool(
+                cx,
+                "note-back",
+                "arrow-left",
+                "返回",
+                "返回上一页",
+                |s, w, cx| s.back_notes(w, cx),
+            ))
+            .child(status_badge(c))
+            .when(c.favorite, |r| {
+                r.child(badge_tone("已收藏", BadgeTone::Neutral))
+            });
+
+        let mut right = kb_btn_bar();
+        let can_export =
+            !c.private && !c.trashed && !c.archived && !c.paused && c.published == Some(version);
+        let has_origin = self.desk.return_to != Page::Ask && !self.desk.lib.versions.is_empty();
+        let mut overflow_actions: Vec<(&'static str, A)> = Vec::new();
+
         if self.desk.lib.historical {
-            actions = actions.child(btn(
-                cx,
-                "restore-snapshot",
-                "恢复此版本",
-                true,
-                move |s, _, cx| s.restore_record_version(id, version, cx),
-            ))
-        } else if self.desk.return_to != Page::Ask && !self.desk.lib.versions.is_empty() {
-            actions = actions.child(btn(
-                cx,
-                "origin-details",
-                "查看来源",
-                false,
-                move |s, _, cx| {
-                    s.request(
-                        Op::Sources(Box::new(dj_studio::sources::Op::Inspect(id))),
-                        Some(Page::Connections),
-                        cx,
-                    )
-                },
-            ))
-        }
-        let mut changes = vec![];
-        if self.desk.return_to == Page::Ask
-            || self.desk.lib.versions.is_empty()
-            || self.desk.lib.historical
-        {
-            actions = actions.child(btn(
+            right = right
+                .child(btn(
+                    cx,
+                    "open-owner",
+                    "打开当前资料",
+                    false,
+                    move |s, _, cx| {
+                        s.desk.return_to = Page::Library;
+                        s.request(Op::Knowledge(K::Open { id }), Some(Page::Article), cx)
+                    },
+                ))
+                .child(btn(
+                    cx,
+                    "restore-snapshot",
+                    "恢复此版本",
+                    true,
+                    move |s, _, cx| s.restore_record_version(id, version, cx),
+                ));
+        } else if self.desk.return_to == Page::Ask || self.desk.lib.versions.is_empty() {
+            right = right.child(btn(
                 cx,
                 "open-owner",
                 "打开当前资料",
@@ -381,85 +413,156 @@ impl Desktop {
                 },
             ));
         } else if c.trashed || c.archived {
-            changes.push(("恢复", A::Restore));
+            right = right.child(btn(
+                cx,
+                "change-restore",
+                "恢复",
+                true,
+                move |s, _, cx| s.change(id, A::Restore, cx),
+            ));
         } else {
-            if c.review {
-                changes.push(("发布", A::Publish));
-                changes.push(("撤回", A::Withdraw));
-                if c.published.is_some() {
-                    changes.push(("驳回更新", A::Reject))
-                }
+            let primary_action = if c.review {
+                Some(("发布", A::Publish))
             } else if c.published != Some(c.version) {
-                changes.push(("提交审核", A::Submit))
+                Some(("提交审核", A::Submit))
+            } else {
+                None
+            };
+            if let Some((label, act)) = primary_action {
+                right = right
+                    .child(btn(cx, "edit-note", "编辑", false, |s, w, cx| {
+                        s.compose(true, w, cx)
+                    }))
+                    .child(btn(cx, "change-primary", label, true, move |s, _, cx| {
+                        s.change(id, act, cx)
+                    }));
+            } else {
+                right = right.child(btn(cx, "edit-note", "编辑", true, |s, w, cx| {
+                    s.compose(true, w, cx)
+                }));
+            }
+            if c.review {
+                overflow_actions.push(("撤回", A::Withdraw));
+                if c.published.is_some() {
+                    overflow_actions.push(("驳回更新", A::Reject));
+                }
             }
             if c.published.is_some() {
-                changes.push(if c.paused {
+                overflow_actions.push(if c.paused {
                     ("恢复使用", A::Resume)
                 } else {
                     ("暂停", A::Pause)
                 });
             }
-            changes.push((
-                if c.private { "解除私密" } else { "私密" },
+            overflow_actions.push((
+                if c.private {
+                    "解除私密"
+                } else {
+                    "设为私密"
+                },
                 A::Private(!c.private),
             ));
-            changes.push((
+            overflow_actions.push((
                 if c.favorite { "取消收藏" } else { "收藏" },
                 A::Favorite(!c.favorite),
             ));
-            changes.push(("归档", A::Archive));
-            changes.push(("移除", A::Trash));
-            actions = actions.child(btn(cx, "edit-note", "编辑", false, |s, w, cx| {
-                s.compose(true, w, cx)
-            }));
+            overflow_actions.push(("归档", A::Archive));
+            overflow_actions.push(("移入回收站", A::Trash));
         }
-        for (i, (t, a)) in changes.into_iter().enumerate() {
-            actions = actions.child(btn(
-                cx,
-                format!("change{i}"),
-                t,
-                matches!(a, A::Publish | A::Submit | A::Restore),
-                move |s, _, cx| s.change(id, a, cx),
-            ))
+
+        if has_origin || can_export || !overflow_actions.is_empty() {
+            let owner = cx.weak_entity();
+            let show_origin = has_origin && !self.desk.lib.historical;
+            right = right.child(kit::dropdown(
+                "article-more",
+                "更多操作",
+                move |mut menu, _, _| {
+                    if show_origin {
+                        let owner = owner.clone();
+                        menu = menu.item(kit::menu_item("查看来源", move |_, _, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.request(
+                                        Op::Sources(Box::new(dj_studio::sources::Op::Inspect(id))),
+                                        Some(Page::Connections),
+                                        cx,
+                                    )
+                                }
+                            });
+                        }));
+                    }
+                    if can_export {
+                        let owner = owner.clone();
+                        menu = menu.item(kit::menu_item("导出 Markdown", move |_, _, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.pick(Pick::Save("md".into()), cx, move |s, target, _, cx| {
+                                        s.dispatch(
+                                            Op::ExportNote {
+                                                id,
+                                                version,
+                                                target,
+                                            },
+                                            cx,
+                                        )
+                                    })
+                                }
+                            });
+                        }));
+                    }
+                    for (text, action) in overflow_actions.iter().copied() {
+                        let owner = owner.clone();
+                        menu = menu.item(kit::menu_item(text, move |_, _, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.change(id, action, cx)
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                },
+            ));
         }
-        if !c.private && !c.trashed && !c.archived && !c.paused && c.published == Some(version) {
-            actions = actions.child(btn(cx, "out-note", "导出", false, move |s, _, cx| {
-                s.pick(Pick::Save("md".into()), cx, move |s, target, _, cx| {
-                    s.dispatch(
-                        Op::ExportNote {
-                            id,
-                            version,
-                            target,
-                        },
-                        cx,
-                    )
-                })
-            }))
-        }
+
         let mut history = col()
             .id("timeline")
             .overflow_y_scrollbar()
-            .w(px(212.))
-            .gap_2()
+            .w(px(228.))
+            .flex_none()
+            .p_3()
+            .gap_1()
+            .bg(rgb(kit::tokens().sidebar))
             .border_l_1()
-            .border_color(rgb(kit::tokens().border))
-            .pl_4();
+            .border_color(rgb(kit::tokens().border_subtle()));
         if let Some(n) = c.published {
-            history = history.child(badge(format!("已发布版本   v{n}")))
+            history = history.child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .child(badge_tone(format!("已发布版本 v{n}"), BadgeTone::Success)),
+            );
         }
         if !c.reference.is_empty() && c.source != "本地文件" {
-            history = history.child(hint(format!("来源   {}", short(&c.reference, 46))))
+            history = history.child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .child(hint(format!("来源 · {}", short(&c.reference, 46)))),
+            );
         }
         if !self.desk.lib.versions.is_empty() {
-            history = history.child(label("版本记录"));
+            history = history.child(rail_section("版本记录"));
         }
         for v in &self.desk.lib.versions {
             let n = v.version;
-            history = history.child(side(
+            history = history.child(rail_item(
                 cx,
                 format!("ver{n}"),
-                format!("v{n}   {}", date(v.created_at)),
+                format!("v{n} · {}", date(v.created_at)),
+                None,
                 n == version,
+                0.,
                 move |s, _, cx| {
                     s.request(
                         Op::Knowledge(K::Version { id, version: n }),
@@ -470,39 +573,67 @@ impl Desktop {
             ));
         }
         if !self.desk.lib.timeline.is_empty() {
-            history = history.child(label("时间线").pt_3());
+            history = history.child(rail_section("时间线").mt_2());
         }
         for e in &self.desk.lib.timeline {
             history = history.child(
-                hint(format!(
-                    "{}\n{}  ·  v{}",
-                    e.label,
-                    date(e.created_at),
-                    e.version
-                ))
-                .pb_2(),
+                col()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(kit::font(-1.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(e.label.clone()),
+                    )
+                    .child(hint(format!("{} · v{}", date(e.created_at), e.version))),
             );
         }
-        stack()
-            .p_5()
-            .child(actions)
-            .child(title(short(&c.title, 75)))
-            .child(hint(detail(c)))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_4()
-                    .child(
-                        col()
-                            .id("article")
-                            .flex_1()
-                            .overflow_y_scrollbar()
-                            .child(md(&c.body)),
-                    )
-                    .child(history),
-            )
+
+        let bar = row()
+            .flex_none()
+            .w_full()
+            .px_5()
+            .py(kit::space(1.25))
+            .bg(rgb(kit::tokens().panel))
+            .border_b_1()
+            .border_color(rgb(kit::tokens().border_subtle()))
+            .child(page_header(left, right));
+
+        col().flex_1().min_h_0().w_full().child(bar).child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    col()
+                        .id("article")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_6()
+                        .child(
+                            col()
+                                .w_full()
+                                .max_w(px(820.))
+                                .mx_auto()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(kit::font(8.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(short(&c.title, 96)),
+                                )
+                                .child(hint(detail(c)))
+                                .child(card_divider())
+                                .child(md(&c.body)),
+                        ),
+                )
+                .child(history),
+        )
     }
     fn summarize_results(&mut self, cx: &mut Ctx) {
         self.desk.filters_panel.folded = false;
@@ -533,91 +664,56 @@ impl Desktop {
     fn note_row(&self, i: usize, cx: &mut Ctx) -> AnyElement {
         let d = &self.desk;
         let Some(c) = d.lib.cards.get(i) else {
-            return self.kb_more(Feed::Notes, cx);
+            return full_cell(self.kb_more(Feed::Notes, cx)).into_any_element();
         };
         let id = c.id;
         let version = c.version;
-        col()
-            .flex_none()
-            .id(format!("note-{id}"))
-            .p_4()
-            .gap_2()
-            .rounded(kit::radius())
+        let is_search = d.filter == Filter::Search;
+        let origin_status = is_search
+            .then(|| d.sources.local.iter().find(|o| o.id == id))
+            .flatten()
+            .map(|o| o.status.clone());
+        let has_update = origin_status.as_deref() == Some("有更新");
+
+        let body = kb_card_body()
+            .id(format!("note-open-{id}"))
             .cursor_pointer()
             .tab_index(0)
-            .focus_visible(|d| d.border_2().border_color(gpui::rgb(kit::tokens().focus)))
-            .border_b_1()
-            .border_color(rgb(kit::tokens().border))
-            .hover(|d| d.bg(rgb(kit::tokens().hover)))
+            .focus_visible(|el| el.border_1().border_color(rgb(kit::tokens().focus)))
             .child(
                 row()
+                    .w_full()
+                    .gap_2()
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
+                            .min_w_0()
                             .line_clamp(1)
                             .child(highlighted(&c.title, &d.query)),
                     )
-                    .when(c.favorite, |d| d.child(hint("已收藏")))
-                    .child(badge(status(c))),
+                    .when(c.favorite, |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .text_size(kit::font(-1.))
+                                .text_color(rgb(kit::tokens().warning))
+                                .child("★"),
+                        )
+                    })
+                    .when(has_update, |r| {
+                        r.child(badge_tone("原文有更新", BadgeTone::Warning))
+                    })
+                    .child(status_badge(c)),
             )
             .child(
                 div()
                     .text_size(kit::font(-1.))
-                    .child(highlighted(&c.summary, &d.query))
-                    .line_clamp(2),
+                    .text_color(rgb(kit::tokens().text))
+                    .line_clamp(2)
+                    .child(highlighted(&c.summary, &d.query)),
             )
-            .child(
-                row()
-                    .child(div().flex_1().child(hint(detail(c)).line_clamp(1)))
-                    .when(d.filter == Filter::Search, |r| {
-                        let origin = d.sources.local.iter().find(|o| o.id == id);
-                        r.child(small(
-                            cx,
-                            format!("source-{id}"),
-                            origin.map_or("检查来源".to_string(), |o| o.status.clone()),
-                            false,
-                            move |s, _, cx| {
-                                cx.stop_propagation();
-                                s.request(
-                                    Op::Sources(Box::new(dj_studio::sources::Op::Inspect(id))),
-                                    None,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .when(
-                            origin.is_some_and(|o| o.status == "有更新"),
-                            |r| {
-                                r.child(small(
-                                    cx,
-                                    format!("sync-{id}"),
-                                    "同步原文",
-                                    true,
-                                    move |s, _, cx| {
-                                        cx.stop_propagation();
-                                        s.confirm(
-                                            "读取已变化的原文件并生成待审核版本？",
-                                            cx,
-                                            move |s, _, cx| {
-                                                s.request(
-                                                    Op::Sources(Box::new(
-                                                        dj_studio::sources::Op::Resync(
-                                                            vec![id],
-                                                            None,
-                                                        ),
-                                                    )),
-                                                    None,
-                                                    cx,
-                                                )
-                                            },
-                                        )
-                                    },
-                                ))
-                            },
-                        )
-                    }),
-            )
+            .child(hint(detail(c)).line_clamp(1))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if !s.busy {
                     s.desk.return_to = Page::Library;
@@ -628,16 +724,92 @@ impl Desktop {
                     };
                     s.request(Op::Knowledge(op), Some(Page::Article), cx)
                 }
-            }))
-            .into_any_element()
+            }));
+
+        let card_el = surface_card(format!("note-{id}"), false).child(body);
+        if is_search {
+            let owner = cx.weak_entity();
+            let check_label = origin_status
+                .as_deref()
+                .map(|s| format!("检查来源（{s}）"))
+                .unwrap_or_else(|| "检查来源".into());
+            let wrapped = kit::row_actions(
+                card_el,
+                format!("note-more-{id}"),
+                "更多操作",
+                move |mut menu, _, _| {
+                    let open_owner = owner.clone();
+                    menu = menu.item(kit::menu_item("打开资料", move |_, _, cx| {
+                        let _ = open_owner.update(cx, |s, cx| {
+                            if !s.busy {
+                                s.desk.return_to = Page::Library;
+                                s.request(
+                                    Op::Knowledge(K::Citation { id, version }),
+                                    Some(Page::Article),
+                                    cx,
+                                )
+                            }
+                        });
+                    }));
+                    let check_owner = owner.clone();
+                    menu = menu.item(kit::menu_item(check_label.clone(), move |_, _, cx| {
+                        let _ = check_owner.update(cx, |s, cx| {
+                            if !s.busy {
+                                s.request(
+                                    Op::Sources(Box::new(dj_studio::sources::Op::Inspect(id))),
+                                    None,
+                                    cx,
+                                );
+                            }
+                        });
+                    }));
+                    if has_update {
+                        let sync_owner = owner.clone();
+                        menu = menu.item(kit::menu_item("同步原文", move |_, _, cx| {
+                            let _ = sync_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.confirm(
+                                        "读取已变化的原文件并生成待审核版本？",
+                                        cx,
+                                        move |s, _, cx| {
+                                            s.request(
+                                                Op::Sources(Box::new(
+                                                    dj_studio::sources::Op::Resync(vec![id], None),
+                                                )),
+                                                None,
+                                                cx,
+                                            )
+                                        },
+                                    )
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                },
+            );
+            full_cell(wrapped).into_any_element()
+        } else {
+            full_cell(card_el).into_any_element()
+        }
     }
     fn collection(&self, cx: &mut Ctx) -> impl IntoElement {
         let d = &self.desk;
         let v = &d.lib;
-        let mut menu = rail()
+        let is_search = d.filter == Filter::Search;
+        let mut menu = col()
             .id("note-menu")
+            .w(px(232.))
+            .min_w(px(232.))
+            .flex_none()
+            .px_2()
+            .py_3()
+            .gap(px(2.))
+            .bg(rgb(kit::tokens().sidebar))
+            .border_r_1()
+            .border_color(rgb(kit::tokens().border_subtle()))
             .overflow_y_scrollbar()
-            .child(hint("资料管理"));
+            .child(rail_section("资料筛选"));
         for (i, (f, t)) in [
             (Filter::All, "全部资料"),
             (Filter::Published, "已发布"),
@@ -651,11 +823,13 @@ impl Desktop {
         .into_iter()
         .enumerate()
         {
-            menu = menu.child(side(
+            menu = menu.child(rail_item(
                 cx,
                 format!("notes{i}"),
                 t,
+                None,
                 d.filter == f,
+                0.,
                 move |s, w, cx| {
                     if f != Filter::Search {
                         s.set("query", "", w, cx)
@@ -666,118 +840,132 @@ impl Desktop {
         }
         let list = if v.cards.is_empty() {
             col()
+                .flex_1()
                 .items_center()
                 .justify_center()
-                .flex_1()
                 .gap_3()
-                .child(title(match d.filter {
-                    Filter::Search => "没有匹配的已发布资料",
-                    Filter::Review => "暂无待审核资料",
-                    _ => "暂无资料",
-                }))
-                .child(label(if d.filter == Filter::Search {
-                    "试试其他关键词，或收录并发布更多资料。"
-                } else {
-                    "新建资料、导入本地文件，或在文件工作区收录目录。"
-                }))
+                .child(kb_empty(
+                    match d.filter {
+                        Filter::Search => "没有匹配的已发布资料，试试其他关键词",
+                        Filter::Review => "暂无待审核资料",
+                        _ => "暂无资料，可新建或导入本地文件",
+                    },
+                    self.busy,
+                ))
+                .child(
+                    kb_btn_bar()
+                        .child(btn(
+                            cx,
+                            "empty-import",
+                            "导入文件",
+                            false,
+                            |s, _, cx| {
+                                s.pick(Pick::Open, cx, |s, path, _, cx| {
+                                    s.start_scan(vec![path], cx)
+                                })
+                            },
+                        ))
+                        .child(btn(cx, "empty-create", "新建资料", true, |s, w, cx| {
+                            s.compose(false, w, cx)
+                        })),
+                )
         } else {
             self.kb_rows(Feed::Notes)
                 .render(v.cards.len() + 1, cx, Self::note_row)
         };
+        let heading_text = match d.filter {
+            Filter::Search => {
+                if d.options.semantic {
+                    "混合检索"
+                } else {
+                    "知识检索"
+                }
+            }
+            Filter::Review => "待审核资料",
+            _ => "资料管理",
+        };
+        let header = page_header(
+            row()
+                .gap_2()
+                .child(title(heading_text))
+                .child(badge_tone(format!("共 {} 篇", v.total), BadgeTone::Neutral)),
+            kb_btn_bar()
+                .when(is_search && !v.cards.is_empty(), |r| {
+                    r.child(btn(cx, "digest", "生成摘要", false, |s, _, cx| {
+                        s.summarize_results(cx)
+                    }))
+                    .child(btn(
+                        cx,
+                        "ask-hits",
+                        "在此范围提问",
+                        false,
+                        |s, w, cx| {
+                            let q = s.desk.query.clone();
+                            s.set("ask", &q, w, cx);
+                            s.navigate(Page::Ask, w, cx)
+                        },
+                    ))
+                })
+                .child(btn(cx, "import-note", "导入文件", false, |s, _, cx| {
+                    s.pick(Pick::Open, cx, |s, path, _, cx| {
+                        s.start_scan(vec![path], cx)
+                    })
+                }))
+                .child(btn(
+                    cx,
+                    "create-note",
+                    "新建资料",
+                    !is_search,
+                    |s, w, cx| s.compose(false, w, cx),
+                )),
+        );
         div()
             .flex()
             .flex_1()
             .min_h_0()
+            .w_full()
             .when(!matches!(d.filter, Filter::Search | Filter::Review), |v| {
                 v.child(menu)
             })
             .child(
                 stack()
                     .p_5()
+                    .gap(kit::space(1.5))
+                    .child(header)
                     .child(
                         row()
-                            .flex_wrap()
                             .flex_none()
-                            .child(title(match d.filter {
-                                Filter::Search => {
-                                    if d.options.semantic {
-                                        "混合检索"
-                                    } else {
-                                        "检索已发布资料"
-                                    }
-                                }
-                                Filter::Review => "待审核资料",
-                                _ => "资料管理",
-                            }))
-                            .child(div().flex_1())
-                            .when(d.filter == Filter::Search && !v.cards.is_empty(), |r| {
-                                r.child(btn(cx, "digest", "摘要", false, |s, _, cx| {
-                                    s.summarize_results(cx)
-                                }))
-                                .child(btn(
-                                    cx,
-                                    "ask-hits",
-                                    "在此范围提问",
-                                    false,
-                                    |s, w, cx| {
-                                        let q = s.desk.query.clone();
-                                        s.set("ask", &q, w, cx);
-                                        s.navigate(Page::Ask, w, cx)
-                                    },
-                                ))
-                            })
-                            .child(btn(cx, "import-note", "导入文件", false, |s, _, cx| {
-                                s.pick(Pick::Open, cx, |s, path, _, cx| {
-                                    s.start_scan(vec![path], cx)
-                                })
-                            }))
-                            .child(btn(
-                                cx,
-                                "create-note",
-                                "＋  新建资料",
-                                true,
-                                |s, w, cx| s.compose(false, w, cx),
-                            )),
-                    )
-                    .child(
-                        row()
+                            .w_full()
+                            .gap_2()
                             .child(div().flex_1().child(self.field("query").cleanable(true)))
                             .child(btn(
                                 cx,
                                 "filter-notes",
-                                if d.filter == Filter::Search {
-                                    "检索"
-                                } else {
-                                    "筛选当前列表"
-                                },
-                                true,
+                                if is_search { "检索" } else { "筛选" },
+                                is_search,
                                 |s, _, cx| s.list_notes(s.desk.filter, 0, cx),
                             )),
                     )
-                    .when(d.filter == Filter::Search, |v| {
-                        v.child(self.filters_view(cx))
-                    })
+                    .when(is_search, |v| v.child(self.filters_view(cx)))
                     .when(!d.partial.is_empty(), |v| {
-                        v.child(label(d.partial.clone()).line_clamp(4))
+                        v.child(banner(BadgeTone::Accent, short(&d.partial, 240)))
                     })
                     .when_some(d.digest.as_ref(), |v, t| {
                         v.child(
                             card()
                                 .flex_none()
-                                .id("kb-summary")
-                                .max_h(px(210.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    row()
-                                        .child(title("检索摘要"))
-                                        .child(div().flex_1())
+                                .w_full()
+                                .gap_2()
+                                .child(page_header(
+                                    section_title("检索摘要"),
+                                    kb_btn_bar()
                                         .child(small(
                                             cx,
                                             "digest-fold",
                                             if d.filters_panel.folded {
                                                 "展开"
                                             } else {
-                                                "折叠"
+                                                "收起"
                                             },
                                             false,
                                             |s, _, cx| {
@@ -805,21 +993,20 @@ impl Desktop {
                                                 s.request(Op::ContinueDigest, Some(Page::Ask), cx)
                                             },
                                         )),
-                                )
+                                ))
                                 .when(!d.filters_panel.folded, |card| {
-                                    card.child(md(&t.answer)).child(hint(
+                                    card.child(card_divider()).child(md(&t.answer)).child(hint(
                                         t.citations
                                             .iter()
                                             .enumerate()
                                             .map(|(i, c)| format!("[{}] {}", i + 1, c.title))
                                             .collect::<Vec<_>>()
-                                            .join("   "),
+                                            .join("  ·  "),
                                     ))
                                 }),
                         )
                     })
-                    .child(list)
-                    .child(hint(format!("共 {} 篇", v.total))),
+                    .child(list),
             )
     }
     fn knowledge_tab(&mut self, n: usize, w: &mut Window, cx: &mut Ctx) {
@@ -839,62 +1026,98 @@ impl Desktop {
                 self.set("query", "", w, cx);
                 self.list_notes(Filter::Search, 0, cx)
             }
-            2 => self.navigate(Page::Records, w, cx),
-            3 => self.navigate(Page::Capture, w, cx),
-            6 => self.navigate(Page::Timeline, w, cx),
-            7 => self.navigate(Page::Agents, w, cx),
             1 => self.navigate(Page::Ask, w, cx),
-            4 => self.navigate(Page::Connections, w, cx),
+            2 => self.navigate(Page::Records, w, cx),
+            3 => self.navigate(Page::Timeline, w, cx),
+            4 => self.navigate(Page::Capture, w, cx),
+            5 => self.navigate(Page::Agents, w, cx),
+            6 => self.navigate(Page::Connections, w, cx),
             _ => self.navigate(Page::KnowledgeSettings, w, cx),
         }
     }
     pub(super) fn library_view(&self, cx: &mut Ctx) -> AnyElement {
         let d = &self.desk;
         let current = match d.page {
-            Page::Records => 2,
-            Page::Capture => 3,
-            Page::Timeline => 6,
-            Page::Agents => 7,
             Page::Ask => 1,
-            Page::Connections => 4,
-            Page::KnowledgeSettings => 5,
-            Page::Article if d.return_to == Page::Ask => 1,
-            Page::Compose => 3,
+            Page::Records => 2,
+            Page::Timeline => 3,
+            Page::Capture | Page::Compose => 4,
+            Page::Agents => 5,
+            Page::Connections => 6,
+            Page::KnowledgeSettings => 7,
+            Page::Article => match d.return_to {
+                Page::Ask => 1,
+                Page::Timeline => 3,
+                Page::Capture | Page::Compose => 4,
+                Page::Agents => 5,
+                Page::Connections => 6,
+                Page::Records => 2,
+                _ => match d.filter {
+                    Filter::Search => 0,
+                    Filter::Review => 4,
+                    _ => 2,
+                },
+            },
             _ => match d.filter {
                 Filter::Search => 0,
-                Filter::Review => 3,
+                Filter::Review => 4,
                 _ => 2,
             },
         };
+        let capture_label = if d.capture.reviews > 0 {
+            format!("收录与审核 ({})", d.capture.reviews)
+        } else {
+            "收录与审核".into()
+        };
         let mut tabs = row()
             .flex_wrap()
-            .min_h(px(48.))
-            .py_1()
-            .px_5()
             .flex_none()
+            .w_full()
+            .min_h(px(44.))
+            .py(kit::space(0.75))
+            .px_3()
+            .gap(px(2.))
+            .bg(rgb(kit::tokens().panel))
             .border_b_1()
-            .border_color(rgb(kit::tokens().border));
-        for (i, t) in [
-            "知识检索",
-            "AI 问答",
-            "资料管理",
-            "收录与审核",
-            "数据来源",
-            "知识库设置",
-            "时间线",
-            "AI 会话",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tabs = tabs.child(small(
+            .border_color(rgb(kit::tokens().border_subtle()));
+        for (i, icon, t) in [
+            (0usize, "search", "知识检索".to_string()),
+            (1, "message", "AI 问答".to_string()),
+            (2, "book", "资料管理".to_string()),
+            (3, "clock", "时间线".to_string()),
+        ] {
+            tabs = tabs.child(nav_tab(
                 cx,
                 format!("kb-tab-{i}"),
+                icon,
                 t,
                 i == current,
                 move |s, w, cx| s.knowledge_tab(i, w, cx),
-            ))
+            ));
         }
+        tabs = tabs.child(compact_divider());
+        for (i, icon, t) in [
+            (4usize, "upload", capture_label),
+            (5, "tray", "AI 会话".to_string()),
+            (6, "server", "数据来源".to_string()),
+        ] {
+            tabs = tabs.child(nav_tab(
+                cx,
+                format!("kb-tab-{i}"),
+                icon,
+                t,
+                i == current,
+                move |s, w, cx| s.knowledge_tab(i, w, cx),
+            ));
+        }
+        tabs = tabs.child(div().flex_1().min_w(px(8.))).child(nav_tab(
+            cx,
+            "kb-tab-7",
+            "settings",
+            "知识库设置",
+            current == 7,
+            |s, w, cx| s.knowledge_tab(7, w, cx),
+        ));
         let content = match d.page {
             Page::Compose => self.compose_view(cx).into_any_element(),
             Page::Article => self.article_view(cx).into_any_element(),

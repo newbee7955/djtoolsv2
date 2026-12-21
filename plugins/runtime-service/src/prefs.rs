@@ -720,23 +720,49 @@ impl Service {
             }
             Op::AlbumModelDownload(id) => {
                 let proxy = self.proxy()?;
+                crate::progress::report_progress(format!("开始下载相册模型「{id}」…"), 0);
+                let started = std::time::Instant::now();
+                let mut last_report = started - std::time::Duration::from_secs(1);
+                let mut initial_done: Option<u64> = None;
                 let st = dj_album_models::download(
                     &self.root,
                     &id,
                     proxy.as_deref(),
                     crate::progress::check,
                     |done, total| {
-                        let pct = if total > 0 { done * 100 / total } else { 0 };
-                        crate::progress::report(&format!(
-                            "正在下载相册模型「{id}」 {pct}%（{:.1} / {:.1} MiB）",
-                            done as f64 / (1024.0 * 1024.0),
-                            total as f64 / (1024.0 * 1024.0)
-                        ));
+                        let base = *initial_done.get_or_insert(done);
+                        if last_report.elapsed().as_millis() < 200 && (total == 0 || done < total) {
+                            return;
+                        }
+                        last_report = std::time::Instant::now();
+                        if total > 0 && done >= total {
+                            crate::progress::report_progress(
+                                format!("正在校验相册模型「{id}」完整性…"),
+                                99,
+                            );
+                            return;
+                        }
+                        let pct = if total > 0 {
+                            ((done * 100) / total).min(98) as u8
+                        } else {
+                            0
+                        };
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let speed = (done.saturating_sub(base) as f64 / (1024.0 * 1024.0)) / elapsed;
+                        crate::progress::report_progress(
+                            format!(
+                                "正在下载相册模型「{id}」 {pct}%（{:.1} / {:.1} MiB · {speed:.2} MiB/s）",
+                                done as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0),
+                            ),
+                            pct,
+                        );
                     },
                 )?;
                 self.status.notice = format!("相册模型「{}」下载并校验完成", st.name);
             }
             Op::AlbumModelVerify(id) => {
+                crate::progress::report(&format!("正在校验相册模型「{id}」SHA-256…"));
                 let st = dj_album_models::verify(&self.root, &id)?;
                 self.status.notice = if st.ready {
                     format!("相册模型「{}」SHA-256 校验通过", st.name)
@@ -749,12 +775,14 @@ impl Service {
                 self.status.notice = "已删除所选相册模型文件（照片、人物与检索索引已保留）".into();
             }
             Op::AlbumModelImportZip(path) => {
+                crate::progress::report("正在从压缩包导入并校验相册模型…");
                 let file = Path::new(&path);
                 let _pins = crate::session::pinned_local(file, true)?;
                 let imported = dj_album_models::import_zip(&self.root, file)?;
                 self.status.notice = format!("已从压缩包导入并校验 {} 个模型文件", imported.len());
             }
             Op::AlbumModelImportDir(dir_path) => {
+                crate::progress::report("正在从目录导入并校验相册模型…");
                 let dir = Path::new(&dir_path);
                 let _pins = platform::pin_dir(dir)?;
                 let imported = dj_album_models::import_dir(&self.root, dir)?;

@@ -16,4 +16,4 @@ pub mod semantic;
 #[cfg(test)]
 mod tests;
 
-pub use db::AlbumDb;
+pub use db::{AlbumDb, PhotoMetaRow};

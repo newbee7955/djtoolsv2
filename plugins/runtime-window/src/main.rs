@@ -123,6 +123,9 @@ impl Desktop {
                         Server::Tools(r) => s.apply(*r, w, cx),
                         Server::Studio(result) => s.received(*result, w, cx),
                         Server::Progress(part) => s.receive_part(part, cx),
+                        Server::Status { message, percent } => {
+                            s.receive_status(message, percent, cx)
+                        }
                         #[cfg(feature = "clips")]
                         Server::Capture(253) => s.refresh_clips(cx),
                         #[cfg(feature = "picture")]

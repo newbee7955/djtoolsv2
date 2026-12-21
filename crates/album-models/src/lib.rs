@@ -292,6 +292,8 @@ where
     fs::create_dir_all(&dir)?;
     let mut cfg = ureq::Agent::config_builder()
         .max_redirects(3)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .timeout_global(Some(Duration::from_secs(900)));
     if let Some(addr) = proxy {
         if !addr.is_empty() {

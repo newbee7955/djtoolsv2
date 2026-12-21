@@ -84,8 +84,17 @@ impl Scan {
         let mut queue = VecDeque::from(paths.into_iter().map(PathBuf::from).collect::<Vec<_>>());
         let mut walked = 0;
         let mut bytes = 0;
+        let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
         while let Some(p) = queue.pop_front() {
+            crate::progress::check()?;
             walked += 1;
+            if last_report.elapsed().as_millis() >= 200 {
+                last_report = std::time::Instant::now();
+                crate::progress::report(&format!(
+                    "正在扫描本地文件（已发现 {} 个，已遍历 {walked} 项）…",
+                    self.files.len()
+                ));
+            }
             if self.files.len() >= 200 || walked > 10000 || bytes > 1_073_741_824 {
                 self.skipped += queue.len() + 1;
                 break;

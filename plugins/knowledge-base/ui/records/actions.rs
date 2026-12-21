@@ -82,7 +82,7 @@ impl Desktop {
         let p = &self.desk.records_panel;
         let v = &self.desk.records;
         let n = p.chosen.len();
-        let mut line = row().flex_none().flex_wrap().gap_1();
+        let mut line = row().flex_none().flex_wrap().w_full().gap_2();
         if v.total > 0 {
             let selected = p.chosen.iter().map(|c| c.0 .0).collect::<HashSet<_>>();
             let all = v
@@ -90,7 +90,7 @@ impl Desktop {
                 .iter()
                 .take(kb::MAX_ITEMS)
                 .all(|r| selected.contains(&r.card.id));
-            line = line.child(small(
+            line = line.child(checkbox(
                 cx,
                 "r-page-toggle",
                 if all {
@@ -101,7 +101,8 @@ impl Desktop {
                     "选择已加载项".into()
                 },
                 all,
-                move |s, _, cx| {
+                false,
+                move |s, _, _, cx| {
                     let ids = &s.desk.records.rows;
                     let p = &mut s.desk.records_panel;
                     let loaded = ids
@@ -130,23 +131,25 @@ impl Desktop {
                 Scope::Recent => "普通收录 24 小时内可撤销，会话与连接器请在来源页处理。",
                 Scope::Duplicates => "同名或相同正文仅供排查，请核对原文后处理。",
                 Scope::Topic(_) => "按时间正序排列。点击关系可以跳转到另一篇。",
-                _ => "选择资料后可批量处理。依次选两篇可判断关系或合并。",
+                _ => "选择资料后可批量处理，依次选两篇可判断关系或合并。",
             };
-            return line.child(hint(tip).line_clamp(2));
+            return line.child(hint(tip).line_clamp(1));
         }
-        line = line.child(badge(format!("选中 {n}"))).child(small(
-            cx,
-            "r-clear",
-            "清空",
-            false,
-            |s, _, cx| {
+        line = line
+            .px_3()
+            .py_1()
+            .rounded(kit::radius())
+            .bg(rgb(kit::tokens().surface_subtle()))
+            .border_1()
+            .border_color(rgb(kit::tokens().border_subtle()))
+            .child(badge_tone(format!("已选 {n} 项"), BadgeTone::Accent))
+            .child(small(cx, "r-clear", "清空", false, |s, _, cx| {
                 s.desk.records_panel.chosen.clear();
                 s.desk.records_panel.section = Section::List;
                 s.desk.records.suggestion = None;
                 s.desk.records.assessment = None;
                 cx.notify()
-            },
-        ));
+            }));
         for (i, (section, name)) in [
             (Section::Manage, "审核与状态"),
             (Section::Organize, "整理"),
@@ -198,12 +201,7 @@ impl Desktop {
     pub(super) fn record_tools(&self, cx: &mut Ctx) -> Div {
         let p = &self.desk.records_panel;
         let n = p.chosen.len();
-        let mut panel = col()
-            .flex_none()
-            .bg(rgb(kit::tokens().sidebar))
-            .rounded(kit::radius())
-            .p_3()
-            .gap_2();
+        let mut panel = filter_panel();
         let names = p
             .chosen
             .iter()

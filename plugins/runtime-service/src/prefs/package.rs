@@ -106,9 +106,21 @@ fn inspect(
     };
     let mut version = None;
     let mut buffer = [0; 65536];
-    for line in checksums.trim_start_matches('\u{feff}').lines() {
+    let lines: Vec<&str> = checksums.trim_start_matches('\u{feff}').lines().collect();
+    let total_files = lines.len().max(1);
+    let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    for (idx, line) in lines.into_iter().enumerate() {
+        crate::progress::check()?;
         let (hash, name) = line.split_once("  ").context("校验清单格式无效")?;
         let name = name.replace('\\', "/");
+        if last_report.elapsed().as_millis() >= 200 || idx + 1 == total_files {
+            last_report = std::time::Instant::now();
+            let pct = (((idx + 1) * 100) / total_files).min(99) as u8;
+            crate::progress::report_progress(
+                format!("正在校验便携包文件（{}/{total_files}）…", idx + 1),
+                pct,
+            );
+        }
         let index = entries
             .remove(&name)
             .context("校验清单含重复或缺失的文件")?;

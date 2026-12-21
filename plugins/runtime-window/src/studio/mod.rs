@@ -197,6 +197,9 @@ pub(crate) struct Book {
     chat_id: Option<i64>,
     partial: String,
     cancellable: bool,
+    busy_percent: Option<u8>,
+    busy_seq: u64,
+    busy_visible: bool,
     #[cfg(feature = "knowledge")]
     filters_panel: knowledge::filters::Panel,
     digest: Option<kb::Turn>,
@@ -380,6 +383,9 @@ impl Book {
             chat_id: None,
             partial: String::new(),
             cancellable: false,
+            busy_percent: None,
+            busy_seq: 0,
+            busy_visible: false,
             #[cfg(feature = "knowledge")]
             filters_panel: knowledge::filters::Panel::new(w, cx),
             digest: None,
@@ -434,6 +440,142 @@ impl Book {
         }
     }
 }
+fn is_cancellable(op: &Op) -> bool {
+    match op {
+        Op::Digest { .. }
+        | Op::AskModel { .. }
+        | Op::DownloadModel(_)
+        | Op::Rebuild(_)
+        | Op::Hybrid { .. } => true,
+        Op::Ai(action) => matches!(&**action, dj_studio::ai::Op::ImportLocal { .. }),
+        Op::Prefs(action) => matches!(
+            &**action,
+            dj_studio::prefs::Op::DownloadMedia { .. }
+                | dj_studio::prefs::Op::OfficialMedia
+                | dj_studio::prefs::Op::Download(_)
+                | dj_studio::prefs::Op::AlbumModelDownload(_)
+                | dj_studio::prefs::Op::AlbumModelVerify(_)
+                | dj_studio::prefs::Op::AlbumModelImportZip(_)
+                | dj_studio::prefs::Op::AlbumModelImportDir(_)
+                | dj_studio::prefs::Op::Package(Some(_))
+                | dj_studio::prefs::Op::CheckUpdate
+                | dj_studio::prefs::Op::InstallUpdate
+        ),
+        Op::Capture(action) => matches!(
+            &**action,
+            dj_studio::capture::Op::Scan(_)
+                | dj_studio::capture::Op::Process { .. }
+                | dj_studio::capture::Op::ProcessTo { .. }
+                | dj_studio::capture::Op::Retry(_)
+                | dj_studio::capture::Op::Reindex
+        ),
+        Op::Album(action) => matches!(
+            &**action,
+            dj_studio::album::Op::CopyOriginal(_)
+                | dj_studio::album::Op::AnalyzePhotoWithAi { .. }
+        ),
+        _ => false,
+    }
+}
+
+fn is_immediate_busy(op: &Op) -> bool {
+    is_cancellable(op)
+        || match op {
+            Op::Export { .. }
+            | Op::ExportConfig { .. }
+            | Op::PreviewConfig { .. }
+            | Op::RestoreConfig(_) => true,
+            Op::Prefs(action) => matches!(
+                &**action,
+                dj_studio::prefs::Op::TestNetwork
+                    | dj_studio::prefs::Op::CheckFeed
+                    | dj_studio::prefs::Op::CheckMedia
+                    | dj_studio::prefs::Op::ImportMedia(_)
+                    | dj_studio::prefs::Op::ProbeMedia { .. }
+            ),
+            Op::Samba(action) => matches!(
+                &**action,
+                dj_studio::samba::Op::Connect { .. }
+                    | dj_studio::samba::Op::TestConnection { .. }
+                    | dj_studio::samba::Op::ListDir { .. }
+            ),
+            Op::Album(action) => matches!(
+                &**action,
+                dj_studio::album::Op::TestS3Connection(_)
+                    | dj_studio::album::Op::ListS3Buckets(_)
+                    | dj_studio::album::Op::AddLocalSource(_)
+                    | dj_studio::album::Op::RescanActive { .. }
+                    | dj_studio::album::Op::ConnectS3Source(_)
+            ),
+            _ => false,
+        }
+}
+
+fn busy_label(op: &Op) -> &'static str {
+    match op {
+        Op::DownloadModel(_) => "正在连接下载本地向量模型…",
+        Op::Rebuild(_) => "正在重建向量索引…",
+        Op::AskModel { .. } | Op::Digest { .. } => "正在等待模型响应…",
+        Op::Hybrid { .. } => "正在检索知识库…",
+        Op::Export { .. } | Op::ExportConfig { .. } => "正在导出备份…",
+        Op::PreviewConfig { .. } => "正在读取备份清单…",
+        Op::RestoreConfig(_) => "正在恢复备份…",
+        Op::Ai(action) => match &**action {
+            dj_studio::ai::Op::ImportLocal { .. } => "正在校验并导入本地模型…",
+            dj_studio::ai::Op::Discover(_) => "正在获取模型列表…",
+            dj_studio::ai::Op::ProbeOllama(_) => "正在探测本机 Ollama…",
+            dj_studio::ai::Op::TestChat(_)
+            | dj_studio::ai::Op::TestVision(_)
+            | dj_studio::ai::Op::TestEmbedding(_) => "正在测试模型连接…",
+            _ => "正在处理…",
+        },
+        Op::Prefs(action) => match &**action {
+            dj_studio::prefs::Op::AlbumModelDownload(_) => "正在下载相册本地模型…",
+            dj_studio::prefs::Op::AlbumModelVerify(_) => "正在校验相册模型完整性…",
+            dj_studio::prefs::Op::AlbumModelImportZip(_)
+            | dj_studio::prefs::Op::AlbumModelImportDir(_) => "正在导入并校验相册模型…",
+            dj_studio::prefs::Op::OfficialMedia
+            | dj_studio::prefs::Op::DownloadMedia { .. } => "正在下载 FFmpeg 组件…",
+            dj_studio::prefs::Op::ImportMedia(_) | dj_studio::prefs::Op::ProbeMedia { .. } => {
+                "正在校验 FFmpeg 组件…"
+            }
+            dj_studio::prefs::Op::Download(_) => "正在下载便携包更新…",
+            dj_studio::prefs::Op::Package(_) | dj_studio::prefs::Op::CheckUpdate => {
+                "正在校验更新包…"
+            }
+            dj_studio::prefs::Op::InstallUpdate => "正在准备安装更新…",
+            dj_studio::prefs::Op::TestNetwork => "正在测试网络连接…",
+            dj_studio::prefs::Op::CheckFeed => "正在检查在线更新清单…",
+            _ => "正在处理…",
+        },
+        Op::Capture(action) => match &**action {
+            dj_studio::capture::Op::Scan(_) => "正在扫描待收录文件…",
+            dj_studio::capture::Op::Process { .. }
+            | dj_studio::capture::Op::ProcessTo { .. } => "正在解析并收录文件…",
+            dj_studio::capture::Op::Retry(_) => "正在重试收录任务…",
+            dj_studio::capture::Op::Reindex => "正在重建收录索引…",
+            _ => "正在处理…",
+        },
+        Op::Samba(action) => match &**action {
+            dj_studio::samba::Op::Connect { .. } => "正在连接 Samba 共享…",
+            dj_studio::samba::Op::TestConnection { .. } => "正在测试 Samba 连接…",
+            dj_studio::samba::Op::ListDir { .. } => "正在读取远程目录…",
+            _ => "正在处理…",
+        },
+        Op::Album(action) => match &**action {
+            dj_studio::album::Op::AddLocalSource(_) => "正在添加相册并启动后台扫描…",
+            dj_studio::album::Op::RescanActive { .. } => "正在启动后台重新扫描…",
+            dj_studio::album::Op::ConnectS3Source(_) => "正在挂载对象存储并启动扫描…",
+            dj_studio::album::Op::TestS3Connection(_) => "正在测试对象存储连接…",
+            dj_studio::album::Op::ListS3Buckets(_) => "正在获取存储桶列表…",
+            dj_studio::album::Op::CopyOriginal(_) => "正在读取原图…",
+            dj_studio::album::Op::AnalyzePhotoWithAi { .. } => "正在等待 AI 视觉分析…",
+            _ => "正在处理…",
+        },
+        _ => "正在处理…",
+    }
+}
+
 fn name(s: &str) -> String {
     s.rsplit('/').next().unwrap_or(s).into()
 }
@@ -699,15 +841,36 @@ impl Desktop {
         };
         self.desk.partial.clear();
         self.desk.digest = None;
-        self.desk.cancellable = matches!(&op, Op::Ai(action) if matches!(&**action,dj_studio::ai::Op::ImportLocal{..}))
-            || matches!(
-                &op,
-                Op::Digest { .. }
-                    | Op::AskModel { .. }
-                    | Op::DownloadModel(_)
-                    | Op::Rebuild(_)
-                    | Op::Hybrid { .. }
-            );
+        self.desk.cancellable = is_cancellable(&op);
+        self.desk.busy_percent = None;
+        self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
+        let busy_seq = self.desk.busy_seq;
+        let immediate = is_immediate_busy(&op) || self.desk.drafting.is_some();
+        self.desk.busy_visible = immediate;
+        let busy_msg = if self.desk.drafting.is_some() {
+            "正在保留本地草稿…"
+        } else {
+            busy_label(&op)
+        };
+        #[cfg(feature = "settings")]
+        match &op {
+            Op::DownloadModel(id) => {
+                self.desk.ai_panel.downloading_model = Some(id.clone());
+            }
+            Op::Ai(action) => {
+                if let dj_studio::ai::Op::ImportLocal { model, .. } = &**action {
+                    self.desk.ai_panel.downloading_model = Some(model.clone());
+                }
+            }
+            Op::Prefs(action) => {
+                if let dj_studio::prefs::Op::AlbumModelDownload(id)
+                | dj_studio::prefs::Op::AlbumModelVerify(id) = &**action
+                {
+                    self.desk.prefs_panel.active_album_model = Some(id.clone());
+                }
+            }
+            _ => {}
+        }
         let request = Client::Studio(Box::new(op));
         if dj_studio::write(&mut std::io::sink(), &request).is_err() {
             self.failed("内容过长，请拆分".into(), cx);
@@ -715,14 +878,24 @@ impl Desktop {
         }
         self.busy = true;
         self.warning = false;
-        self.notice = if self.desk.drafting.is_some() {
-            "正在保留本地草稿…"
-        } else {
-            "正在处理…"
-        }
-        .into();
+        self.notice = busy_msg.into();
         if self.tx.send(request).is_err() {
             self.failed("核心连接已断开".into(), cx);
+            return;
+        }
+        if !immediate {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.busy && s.desk.busy_seq == busy_seq && !s.desk.busy_visible {
+                        s.desk.busy_visible = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify()
     }
@@ -772,9 +945,32 @@ impl Desktop {
             cx.notify();
         }
     }
+    pub(crate) fn receive_status(
+        &mut self,
+        message: String,
+        percent: Option<u8>,
+        cx: &mut Ctx,
+    ) {
+        if !self.busy {
+            return;
+        }
+        self.notice = message;
+        if percent.is_some() {
+            self.desk.busy_percent = percent;
+        }
+        self.desk.busy_visible = true;
+        cx.notify();
+    }
     pub(crate) fn failed(&mut self, reason: String, cx: &mut Ctx) {
         #[cfg(feature = "album")]
         self.album_failed();
+        #[cfg(feature = "samba")]
+        self.samba_failed();
+        #[cfg(feature = "settings")]
+        {
+            self.desk.ai_panel.downloading_model = None;
+            self.desk.prefs_panel.active_album_model = None;
+        }
         #[cfg(feature = "knowledge")]
         {
             self.agents_failed();
@@ -782,6 +978,9 @@ impl Desktop {
         }
         self.desk.partial.clear();
         self.desk.cancellable = false;
+        self.desk.busy_percent = None;
+        self.desk.busy_visible = false;
+        self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
         self.busy = false;
         self.desk.after = None;
         self.desk.next = None;
@@ -791,8 +990,16 @@ impl Desktop {
         self.alert(reason, cx)
     }
     pub(crate) fn received(&mut self, v: Update, w: &mut Window, cx: &mut Ctx) {
+        #[cfg(feature = "settings")]
+        {
+            self.desk.ai_panel.downloading_model = None;
+            self.desk.prefs_panel.active_album_model = None;
+        }
         self.desk.partial.clear();
         self.desk.cancellable = false;
+        self.desk.busy_percent = None;
+        self.desk.busy_visible = false;
+        self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
         self.busy = false;
         self.warning = false;
         self.notice.clear();
@@ -1196,9 +1403,12 @@ impl Desktop {
             config.notice
         };
         #[cfg(feature = "settings")]
-        self.received_ai(w, cx);
-        #[cfg(feature = "settings")]
-        self.received_prefs(w, cx);
+        {
+            self.desk.ai_panel.downloading_model = None;
+            self.desk.prefs_panel.active_album_model = None;
+            self.received_ai(w, cx);
+            self.received_prefs(w, cx);
+        }
     }
 
     #[cfg(feature = "knowledge")]

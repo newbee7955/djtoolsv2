@@ -112,52 +112,86 @@ impl Desktop {
         let p = &self.desk.records_panel;
         let v = &self.desk.records;
         let editing = p.editor.is_some();
-        let mut spaces=card().gap_2().flex_none().child(title("空间管理"))
-            .child(hint("分类路径的首段是空间名，其余各级用 / 分隔。新建或移入默认私密空间的资料将标为私密。"))
-            .child(row().flex_wrap().child(div().min_w(px(160.)).flex_1().child(p.input("space")))
-                .child(small(cx,"r-space-private","默认私密",p.private,|s,_,cx|{
-                    s.desk.records_panel.private = !s.desk.records_panel.private;
-                    cx.notify()
-                }))
-                .child(btn(cx,"r-add-space","添加空间",true,|s,_,cx|{
-                    let name=s.desk.records_panel.val("space",cx);
-                    if s.desk.records.config.spaces.contains_key(&name){return s.alert("空间已存在",cx)}
-                    send(s,R::Apply{query:s.desk.records.query.clone(),selected:vec![],edit:Edit::Space(name,Some(s.desk.records_panel.private))},cx)
-                })));
+        let mut spaces = card()
+            .gap_3()
+            .flex_none()
+            .w_full()
+            .child(section_title("空间管理"))
+            .child(hint(
+                "分类路径的首段是空间名，其余各级用 / 分隔。新建或移入默认私密空间的资料将标为私密。",
+            ))
+            .child(
+                row()
+                    .flex_wrap()
+                    .w_full()
+                    .gap_2()
+                    .child(div().min_w(px(160.)).flex_1().child(p.input("space")))
+                    .child(checkbox(
+                        cx,
+                        "r-space-private",
+                        "默认私密",
+                        p.private,
+                        false,
+                        |s, next, _, cx| {
+                            s.desk.records_panel.private = next;
+                            cx.notify()
+                        },
+                    ))
+                    .child(btn(cx, "r-add-space", "添加空间", true, |s, _, cx| {
+                        let name = s.desk.records_panel.val("space", cx);
+                        if s.desk.records.config.spaces.contains_key(&name) {
+                            return s.alert("空间已存在", cx);
+                        }
+                        send(
+                            s,
+                            R::Apply {
+                                query: s.desk.records.query.clone(),
+                                selected: vec![],
+                                edit: Edit::Space(name, Some(s.desk.records_panel.private)),
+                            },
+                            cx,
+                        )
+                    })),
+            );
+        if !v.config.spaces.is_empty() {
+            spaces = spaces.child(card_divider());
+        }
         for (i, (name, private)) in v.config.spaces.iter().enumerate() {
             let space = name.clone();
             let remove = name.clone();
             let guard = *private;
-            spaces = spaces.child(
+            spaces = spaces.child(setting_row(
+                space.clone(),
+                if guard {
+                    "新建或移入此空间的资料将默认标为私密"
+                } else {
+                    "新建或移入此空间的资料默认普通"
+                },
                 row()
-                    .flex_wrap()
-                    .child(label(space.clone()).flex_1().line_clamp(1))
-                    .child(small(
+                    .gap_2()
+                    .child(switch(
                         cx,
                         format!("r-privacy-{i}"),
-                        if guard {
-                            "默认私密"
-                        } else {
-                            "默认普通"
-                        },
                         guard,
-                        move |s, _, cx| {
+                        false,
+                        move |s, next, _, cx| {
                             s.record_confirm(
                                 vec![],
-                                Edit::Space(space.clone(), Some(!guard)),
+                                Edit::Space(space.clone(), Some(next)),
                                 format!(
                                     "将「{space}」的默认权限改为{}？已收录资料保持原权限。",
-                                    if guard { "普通" } else { "私密" }
+                                    if next { "私密" } else { "普通" }
                                 ),
                                 cx,
                             )
                         },
                     ))
-                    .child(small(
+                    .child(ghost_tool(
                         cx,
                         format!("r-del-space-{i}"),
+                        "trash",
                         "移除",
-                        false,
+                        "移除此空间配置（保留既有资料）",
                         move |s, _, cx| {
                             s.record_confirm(
                                 vec![],
@@ -169,31 +203,52 @@ impl Desktop {
                             )
                         },
                     )),
-            );
+            ));
         }
-        let mut editor = card().flex_none().gap_2().child(title(if editing {
-            "编辑自定义类型"
-        } else {
-            "新增自定义类型"
-        }));
+        let mut editor = card()
+            .flex_none()
+            .w_full()
+            .gap_3()
+            .child(section_title(if editing {
+                "编辑自定义类型"
+            } else {
+                "新增自定义类型"
+            }));
         let mut line = row()
             .flex_wrap()
-            .child(div().flex_1().child(p.input("name")));
+            .w_full()
+            .gap_2()
+            .child(div().flex_1().min_w(px(150.)).child(p.input("name")));
         if let Some(id) = &p.editor {
-            line = line.child(badge(id.clone()))
+            line = line.child(badge_tone(id.clone(), BadgeTone::Neutral))
         } else {
-            line = line.child(div().flex_1().child(p.input("id")))
+            line = line.child(div().flex_1().min_w(px(150.)).child(p.input("id")))
         }
-        editor=editor.child(line).child(p.input("desc"))
-            .child(hint("按顺序每行填写「标题 类型」，自动生成键名，或填「键名 标题 类型」。支持 1 至 8 行，类型填 text 或 list。"))
+        editor = editor
+            .child(line)
+            .child(p.input("desc"))
+            .child(hint(
+                "按顺序每行填写「标题 类型」，自动生成键名，或填「键名 标题 类型」。支持 1 至 8 行，类型填 text 或 list。",
+            ))
             .child(kit::textarea(&p.template).h(px(118.)))
-            .child(row()
-                .child(btn(cx,"r-tpl-save","保存模板",true,|s,_,cx|s.record_save_template(cx)))
-                .child(small(cx,"r-tpl-clear",if editing{"取消编辑"}else{"清空"},false,|s,w,cx|s.record_set_template(None,w,cx))));
+            .child(
+                kb_btn_bar()
+                    .child(btn(cx, "r-tpl-save", "保存模板", false, |s, _, cx| {
+                        s.record_save_template(cx)
+                    }))
+                    .child(btn(
+                        cx,
+                        "r-tpl-clear",
+                        if editing { "取消编辑" } else { "清空" },
+                        false,
+                        |s, w, cx| s.record_set_template(None, w, cx),
+                    )),
+            );
         let mut templates = card()
             .gap_3()
             .flex_none()
-            .child(title(format!(
+            .w_full()
+            .child(section_title(format!(
                 "条目类型与模板 · {}",
                 v.config.templates.len()
             )))
@@ -202,94 +257,111 @@ impl Desktop {
             ));
         for (i, t) in v.config.templates.iter().enumerate() {
             let tpl = t.clone();
-            let mut line = row()
-                .flex_wrap()
-                .child(badge(t.label.clone()))
-                .child(hint(t.id.clone()))
-                .child(div().flex_1())
+            let item_row = row()
+                .id(format!("r-tpl-row-{i}"))
+                .w_full()
+                .flex_none()
+                .items_start()
+                .gap_2()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(kit::tokens().border_subtle()))
+                .child(
+                    kb_card_body()
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(badge_tone(t.label.clone(), BadgeTone::Accent))
+                                .child(hint(t.id.clone()))
+                                .when(t.builtin(), |r| {
+                                    r.child(badge_tone("内置", BadgeTone::Neutral))
+                                }),
+                        )
+                        .child(hint(t.description.clone()))
+                        .child(label(
+                            t.fields
+                                .iter()
+                                .map(|f| {
+                                    format!(
+                                        "{}{}",
+                                        f.label,
+                                        if f.kind == "list" { "（列表）" } else { "" }
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                        )),
+                )
                 .child(small(
                     cx,
                     format!("r-use-tpl-{i}"),
                     "按模板新建",
-                    true,
+                    false,
                     move |s, w, cx| s.record_blank(&tpl, w, cx),
                 ));
             if !t.builtin() {
+                let owner = cx.weak_entity();
                 let edit = t.clone();
                 let id = t.id.clone();
                 let name = t.label.clone();
-                line = line
-                    .child(small(
-                        cx,
-                        format!("r-edit-tpl-{i}"),
-                        "编辑",
-                        p.editor.as_ref() == Some(&t.id),
-                        move |s, w, cx| s.record_set_template(Some(edit.clone()), w, cx),
-                    ))
-                    .child(small(
-                        cx,
-                        format!("r-delete-tpl-{i}"),
-                        "删除",
-                        false,
-                        move |s, _, cx| {
-                            s.record_confirm(
-                                vec![],
-                                Edit::DeleteTemplate(id.clone()),
-                                format!("删除模板「{name}」？既有资料保留原类型标识与正文。"),
-                                cx,
-                            )
-                        },
-                    ));
+                templates = templates.child(kit::row_actions(
+                    item_row,
+                    format!("r-tpl-more-{i}"),
+                    "模板操作",
+                    move |menu, _, _| {
+                        let edit_owner = owner.clone();
+                        let edit = edit.clone();
+                        let del_owner = owner.clone();
+                        let id = id.clone();
+                        let name = name.clone();
+                        menu.item(kit::menu_item("编辑模板", move |_, w, cx| {
+                            let _ = edit_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.record_set_template(Some(edit.clone()), w, cx)
+                                }
+                            });
+                        }))
+                        .item(kit::menu_item("删除模板", move |_, _, cx| {
+                            let _ = del_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.record_confirm(
+                                        vec![],
+                                        Edit::DeleteTemplate(id.clone()),
+                                        format!("删除模板「{name}」？既有资料保留原类型标识与正文。"),
+                                        cx,
+                                    )
+                                }
+                            });
+                        }))
+                    },
+                ));
+            } else {
+                templates = templates.child(item_row);
             }
-            templates = templates.child(
-                col()
-                    .flex_none()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(rgb(kit::tokens().border))
-                    .pt_2()
-                    .child(line)
-                    .child(hint(t.description.clone()))
-                    .child(label(
-                        t.fields
-                            .iter()
-                            .map(|f| {
-                                format!(
-                                    "{}{}",
-                                    f.label,
-                                    if f.kind == "list" { "（列表）" } else { "" }
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("   ·   "),
-                    )),
-            );
         }
-        stack()
-            .p_4()
+        col()
+            .id("r-config-scroll")
+            .flex_1()
             .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .p_5()
             .child(
-                row()
-                    .flex_none()
-                    .child(title("空间与模板"))
-                    .child(div().flex_1())
-                    .child(btn(
-                        cx,
-                        "r-back-config",
-                        "返回资料管理",
-                        false,
-                        |s, _, cx| {
-                            s.desk.records_panel.section = Section::List;
-                            cx.notify()
-                        },
-                    )),
-            )
-            .child(
-                col()
-                    .id("r-config-scroll")
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .gap_3()
+                page_container(900.)
+                    .child(page_header(
+                        title("空间与模板"),
+                        btn(
+                            cx,
+                            "r-back-config",
+                            "返回资料管理",
+                            false,
+                            |s, _, cx| {
+                                s.desk.records_panel.section = Section::List;
+                                cx.notify()
+                            },
+                        ),
+                    ))
                     .child(spaces)
                     .child(editor)
                     .child(templates),

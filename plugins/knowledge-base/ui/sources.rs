@@ -234,34 +234,57 @@ impl Desktop {
             s.source_send(S::Start(id, mode), cx)
         });
     }
-    fn source_card(&self, c: &Config, state: Option<&SourceStatus>, cx: &mut Ctx) -> Div {
+    fn source_card(&self, c: &Config, state: Option<&SourceStatus>, cx: &mut Ctx) -> AnyElement {
         let id = c.id;
         let edit = c.clone();
-        let mut panel = card()
-            .flex_none()
-            .gap_2()
+        let state_label = state.map_or("尚未同步", |s| s.state.as_str()).to_owned();
+        let state_tone = if state_label.contains("失败") || state_label.contains("错误") {
+            BadgeTone::Danger
+        } else if state_label.contains("完成") || state_label.contains("正常") {
+            BadgeTone::Success
+        } else if state_label.contains("运行") || state_label.contains("同步中") {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Neutral
+        };
+        let mut body = kb_card_body()
             .child(
                 row()
                     .flex_wrap()
-                    .child(badge(format!("{:?}", c.provider)))
-                    .child(title(short(&c.name, 30)))
-                    .child(hint(if c.private || self.desk.options.private_first {
-                        "私密"
-                    } else {
-                        "普通 · 待审核"
-                    }))
-                    .child(hint(if c.has_secret {
-                        "已保存凭据"
-                    } else {
-                        "待配置凭据"
-                    }))
+                    .w_full()
+                    .gap_2()
+                    .child(badge_tone(format!("{:?}", c.provider), BadgeTone::Accent))
+                    .child(section_title(short(&c.name, 30)))
+                    .child(badge_tone(
+                        if c.private || self.desk.options.private_first {
+                            "私密"
+                        } else {
+                            "普通 · 待审核"
+                        },
+                        if c.private || self.desk.options.private_first {
+                            BadgeTone::Accent
+                        } else {
+                            BadgeTone::Neutral
+                        },
+                    ))
+                    .child(badge_tone(
+                        if c.has_secret {
+                            "已保存凭据"
+                        } else {
+                            "待配置凭据"
+                        },
+                        if c.has_secret {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Warning
+                        },
+                    ))
                     .child(div().flex_1())
-                    .child(badge(state.map_or("尚未同步", |s| &s.state).to_owned())),
+                    .child(badge_tone(state_label, state_tone)),
             )
             .child(label(short(&c.base, 105)))
-            .child(hint(format!(
-                "目标空间  {}    {}    {}",
-                c.space,
+            .child(hint(meta_join([
+                format!("目标空间：{}", c.space),
                 if c.enabled {
                     format!("每 {} 分钟同步", c.minutes)
                 } else {
@@ -271,98 +294,187 @@ impl Desktop {
                     "限单条导入".into()
                 } else {
                     format!(
-                        "范围  {}",
+                        "范围：{}",
                         short(&format!("{} {}", c.keys.join("、"), c.pages.join("、")), 60)
                     )
-                }
-            )));
+                },
+            ])));
         if let Some(s) = state {
             if !s.last.is_empty() {
-                panel = panel.child(hint(format!(
-                    "上次同步  {}    增量游标  {}    全量核对  {}",
+                body = body.child(hint(format!(
+                    "上次同步 {} · 增量游标 {} · 全量核对 {}",
                     s.last,
                     or_dash(&s.cursor),
                     or_dash(&s.full)
                 )));
             }
             if !s.result.is_empty() {
-                panel = panel.child(label(s.result.clone()));
+                body = body.child(label(s.result.clone()));
             }
             if s.running {
-                return panel.child(row().child(label(s.progress.clone()).flex_1()).child(btn(
-                    cx,
-                    format!("stop-{id}"),
-                    "取消同步",
-                    false,
-                    move |s, _, cx| s.source_send(S::Cancel(id), cx),
-                )));
+                let row_card = surface_card(format!("src-card-{id}"), false).child(
+                    body.child(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .child(label(s.progress.clone()).flex_1())
+                            .child(btn(
+                                cx,
+                                format!("stop-{id}"),
+                                "取消同步",
+                                false,
+                                move |s, _, cx| s.source_send(S::Cancel(id), cx),
+                            )),
+                    ),
+                );
+                return row_card.into_any_element();
             }
         }
-        let mut actions = row().flex_wrap();
-        for (i, (text, mode)) in [
-            ("同步预览", PlanMode::Plan),
-            ("增量同步", PlanMode::Incremental),
-            ("按范围导入", PlanMode::Range),
-            ("全量核对", PlanMode::Reconcile),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            actions = actions.child(btn(
-                cx,
-                format!("run-{i}-{id}"),
-                text,
-                i == 0,
-                move |s, _, cx| s.source_start(id, mode.clone(), cx),
-            ));
-        }
-        panel.child(actions.child(div().flex_1())
-            .child(small(cx,format!("edit-{id}"),"编辑",false,move|s,w,cx|s.source_edit(edit.clone(),w,cx)))
-            .child(small(cx,format!("delete-{id}"),"删除",false,move|s,_,cx|{
-                s.confirm("删除本机保存的连接器、凭据及同步状态？已收录的本地资料会保留，原站点无变化。",cx,move|s,_,cx|s.source_send(S::Delete(id),cx))
-            })))
+        let owner = cx.weak_entity();
+        let owner_mode = owner.clone();
+        body = body.child(
+            kb_btn_bar()
+                .child(btn(
+                    cx,
+                    format!("run-0-{id}"),
+                    "同步预览",
+                    false,
+                    move |s, _, cx| s.source_start(id, PlanMode::Plan, cx),
+                ))
+                .child(kit::dropdown(
+                    format!("src-sync-more-{id}"),
+                    "更多同步",
+                    move |mut menu, _, _| {
+                        for (text, mode) in [
+                            ("增量同步", PlanMode::Incremental),
+                            ("按范围导入", PlanMode::Range),
+                            ("全量核对", PlanMode::Reconcile),
+                        ] {
+                            let o = owner_mode.clone();
+                            menu = menu.item(kit::menu_item(text, move |_, _, cx| {
+                                let _ = o.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        s.source_start(id, mode.clone(), cx)
+                                    }
+                                });
+                            }));
+                        }
+                        menu
+                    },
+                )),
+        );
+        kit::row_actions(
+            surface_card(format!("src-card-{id}"), false).child(body),
+            format!("src-more-{id}"),
+            "连接器操作",
+            move |menu, _, _| {
+                let edit_owner = owner.clone();
+                let edit_cfg = edit.clone();
+                let del_owner = owner.clone();
+                menu.item(kit::menu_item("编辑连接器", move |_, w, cx| {
+                    let _ = edit_owner.update(cx, |s, cx| {
+                        if !s.busy {
+                            s.source_edit(edit_cfg.clone(), w, cx)
+                        }
+                    });
+                }))
+                .item(kit::menu_item("删除连接器", move |_, _, cx| {
+                    let _ = del_owner.update(cx, |s, cx| {
+                        if !s.busy {
+                            s.confirm(
+                                "删除本机保存的连接器、凭据及同步状态？已收录的本地资料会保留，原站点无变化。",
+                                cx,
+                                move |s, _, cx| s.source_send(S::Delete(id), cx),
+                            )
+                        }
+                    });
+                }))
+            },
+        )
+        .into_any_element()
     }
     fn source_home(&self, cx: &mut Ctx) -> Div {
         let v = &self.desk.sources;
         let p = &self.desk.sources_panel;
-        let mut page=col().flex_none().gap_3()
-          .child(row().flex_wrap().child(title("数据来源")).child(div().flex_1())
-            .child(btn(cx,"src-add-c","接入 Confluence",true,|s,w,cx|s.source_edit(Config::new(Provider::Confluence),w,cx)))
-            .child(btn(cx,"src-add-j","接入 Jira",false,|s,w,cx|s.source_edit(Config::new(Provider::Jira),w,cx)))
-            .child(small(cx,"src-refresh","刷新",false,|s,_,cx|s.source_send(S::Refresh,cx))))
-          .child(label("使用只读请求同步资料。新连接器默认私密，定时任务默认关闭。请使用仅具查看权限的账号。"));
+        let mut page = page_container(1040.)
+            .child(page_header(
+                title("数据来源"),
+                kit::toolbar()
+                    .child(btn(cx, "src-add-c", "接入 Confluence", true, |s, w, cx| {
+                        s.source_edit(Config::new(Provider::Confluence), w, cx)
+                    }))
+                    .child(btn(cx, "src-add-j", "接入 Jira", false, |s, w, cx| {
+                        s.source_edit(Config::new(Provider::Jira), w, cx)
+                    }))
+                    .child(ghost_tool(
+                        cx,
+                        "src-refresh",
+                        "refresh",
+                        "",
+                        "刷新连接器状态",
+                        |s, _, cx| s.source_send(S::Refresh, cx),
+                    )),
+            ))
+            .child(hint(
+                "使用只读请求同步资料。新连接器默认私密，定时任务默认关闭，请使用仅具查看权限的账号。",
+            ));
         for c in &v.configs {
             page = page.child(self.source_card(c, v.states.iter().find(|s| s.id == c.id), cx));
         }
         if !v.configs.is_empty() {
-            let mut choices = row().flex_wrap();
-            for c in &v.configs {
-                let id = c.id;
-                choices = choices.child(small(
+            let picker = if v.configs.len() <= 4 {
+                let ids: Vec<u64> = v.configs.iter().map(|c| c.id).collect();
+                let active = ids.iter().position(|id| *id == p.quick).unwrap_or(0);
+                div().child(segmented(
                     cx,
-                    format!("q-{id}"),
-                    short(&c.name, 20),
-                    p.quick == id,
-                    move |s, _, cx| {
-                        s.desk.sources_panel.quick = id;
-                        cx.notify()
+                    "src-quick-seg",
+                    v.configs.iter().map(|c| short(&c.name, 16)),
+                    active,
+                    move |s, i, _, cx| {
+                        if let Some(&id) = ids.get(i) {
+                            s.desk.sources_panel.quick = id;
+                            cx.notify()
+                        }
                     },
-                ));
-            }
+                ))
+            } else {
+                let ids: Vec<u64> = v.configs.iter().map(|c| c.id).collect();
+                let names: Vec<String> = v.configs.iter().map(|c| short(&c.name, 22)).collect();
+                let active = ids.iter().position(|id| *id == p.quick);
+                let current = active
+                    .map(|i| names[i].clone())
+                    .unwrap_or_else(|| "选择连接器".into());
+                div().child(select(
+                    cx,
+                    "src-quick-select",
+                    current,
+                    names,
+                    active,
+                    move |s, i, _, cx| {
+                        if let Some(&id) = ids.get(i) {
+                            s.desk.sources_panel.quick = id;
+                            cx.notify()
+                        }
+                    },
+                ))
+            };
             page = page.child(
                 card()
                     .flex_none()
-                    .gap_2()
-                    .child(title("单页快速导入"))
-                    .child(choices)
+                    .w_full()
+                    .gap_3()
+                    .child(section_title("单页快速导入"))
+                    .when(v.configs.len() > 1, |c| c.child(picker))
                     .child(
                         row()
+                            .w_full()
+                            .gap_2()
                             .child(div().flex_1().child(kit::input(&p.fields["quick"])))
                             .child(btn(
                                 cx,
                                 "quick-fetch",
                                 "读取并预览",
-                                true,
+                                false,
                                 |s, _, cx| {
                                     let p = &s.desk.sources_panel;
                                     s.source_start(p.quick, PlanMode::Quick(p.val("quick", cx)), cx)
@@ -374,19 +486,19 @@ impl Desktop {
         page.child(
             card()
                 .flex_none()
-                .gap_2()
-                .child(title("原文件与本地资料"))
-                .child(label(
-                    "检查已收录文件是否发生变化，按需重新提取。文件移动后可按内容匹配新位置。",
+                .w_full()
+                .gap_3()
+                .child(section_title("原文件与本地资料"))
+                .child(hint(
+                    "检查已收录文件是否发生变化，按需重新提取；文件移动后可按内容匹配新位置。",
                 ))
                 .child(
-                    row()
-                        .flex_wrap()
+                    kb_btn_bar()
                         .child(btn(
                             cx,
                             "src-local",
                             "检查本地来源",
-                            true,
+                            false,
                             |s, _, cx| s.source_send(S::Scan(0), cx),
                         ))
                         .child(btn(cx, "src-file", "选择文件", false, |s, _, cx| {
@@ -415,24 +527,30 @@ impl Desktop {
                 .into_any_element()
         } else {
             let (id, body) = if let Some(c) = &p.edit {
-                ("source-edit", self.source_editor(c, cx))
+                (
+                    "source-edit",
+                    page_container(1040.).child(self.source_editor(c, cx)),
+                )
             } else {
                 ("source-home", self.source_home(cx))
             };
             col()
                 .id(id)
                 .flex_1()
+                .min_h_0()
+                .w_full()
                 .overflow_y_scrollbar()
                 .child(body)
                 .into_any_element()
         };
         col()
             .min_h_0()
+            .w_full()
             .p_5()
             .gap_3()
             .flex_1()
             .when(!v.notice.is_empty(), |r| {
-                r.child(label(v.notice.clone()).flex_none().line_clamp(2))
+                r.child(banner(BadgeTone::Accent, v.notice.clone()))
             })
             .child(content)
     }

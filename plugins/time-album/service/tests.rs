@@ -2,6 +2,27 @@ use super::*;
 use dj_studio::album::{Op, S3ProfileDraft, S3Provider};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
+fn wait_scan_done(svc: &Service, prefs: &crate::prefs::Service) -> anyhow::Result<dj_studio::album::View> {
+    let start = std::time::Instant::now();
+    loop {
+        let running = svc
+            .job_progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|j| j.running);
+        if !running {
+            return svc.view(prefs);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "scan timed out: {:?}",
+            svc.job_progress.lock().unwrap().as_ref().map(|j| &j.message)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 #[test]
 fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -17,11 +38,13 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
     let mut ai = crate::ai::Service::open(&root)?;
     let mut svc = Service::new(&root);
 
-    let view = svc.handle(
+    let initial = svc.handle(
         Op::AddLocalSource(photos.to_string_lossy().into_owned()),
         &mut ai,
         &prefs,
     )?;
+    assert!(initial.job.as_ref().is_some_and(|j| j.kind == "scan"));
+    let view = wait_scan_done(&svc, &prefs)?;
     assert_eq!(view.total_photos, 1);
     let pid = view.sections[0].photos[0].id;
 
@@ -83,6 +106,95 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
     let dumped = serde_json::to_string(&v7)?;
     assert!(!dumped.contains("SECRET_AK") && !dumped.contains("SECRET_SK"));
     let _ = &mut prefs;
+    Ok(())
+}
+
+#[test]
+fn background_local_scan_reports_progress_skips_unchanged_and_cancels() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let photos = tmp.path().join("album-multi");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&photos)?;
+    let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([10, 80, 160])));
+    for i in 0..3 {
+        img.save(photos.join(format!("p{i}.png")))?;
+    }
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+
+    let v0 = svc.handle(
+        Op::AddLocalSource(photos.to_string_lossy().into_owned()),
+        &mut ai,
+        &prefs,
+    )?;
+    assert!(v0.job.as_ref().is_some_and(|j| j.kind == "scan"));
+    let v1 = wait_scan_done(&svc, &prefs)?;
+    assert_eq!(v1.total_photos, 3);
+
+    // Rescan should skip unchanged files and report count.
+    let _ = svc.handle(
+        Op::RescanActive {
+            source_gen: v1.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let v2 = wait_scan_done(&svc, &prefs)?;
+    assert_eq!(v2.total_photos, 3);
+    assert!(v2
+        .job
+        .as_ref()
+        .is_some_and(|j| !j.running && j.message.contains("跳过未变动 3 个")));
+
+    // Cancel clears job cleanly without blocking.
+    svc.handle(Op::CancelJob, &mut ai, &prefs)?;
+    assert!(svc.job_progress.lock().unwrap().is_none());
+    Ok(())
+}
+
+#[test]
+fn invalid_local_source_cleans_up_empty_entry() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    std::fs::create_dir_all(&root)?;
+    let missing = tmp.path().join("does-not-exist-dir");
+
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+
+    let _ = svc.handle(
+        Op::AddLocalSource(missing.to_string_lossy().into_owned()),
+        &mut ai,
+        &prefs,
+    )?;
+    let done = wait_scan_done(&svc, &prefs)?;
+    assert!(done.sources.is_empty());
+    assert!(done.active_source_id.is_none());
+    assert!(done
+        .job
+        .as_ref()
+        .is_some_and(|j| !j.running && j.message.contains("任务中止")));
+    Ok(())
+}
+
+#[test]
+fn list_sources_does_not_block_on_missing_path() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    std::fs::create_dir_all(&root)?;
+    let db = AlbumDb::open(&root)?;
+    db.upsert_source(
+        "local-missing",
+        dj_studio::album::SourceKind::Local,
+        "离线盘",
+        r"Z:\definitely-unmounted-smb-share\photos",
+    )?;
+    let list = db.list_sources()?;
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].offline_cached);
     Ok(())
 }
 
@@ -159,11 +271,12 @@ fn retrieval_roundtrip() -> anyhow::Result<()> {
     let prefs = crate::prefs::Service::open(&root)?;
     let mut ai = crate::ai::Service::open(&root)?;
     let mut svc = Service::new(&root);
-    let view = svc.handle(
+    let _ = svc.handle(
         Op::AddLocalSource(photos.to_string_lossy().into_owned()),
         &mut ai,
         &prefs,
     )?;
+    let view = wait_scan_done(&svc, &prefs)?;
     assert_eq!(view.total_photos, 5);
     let sid = view.active_source_id.unwrap();
     let source_gen = view.source_gen;

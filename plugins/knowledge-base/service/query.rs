@@ -59,9 +59,13 @@ impl Studio {
             Op::Rebuild(key) => {
                 self.vector_key(&key)?;
                 let articles = self.kb.pause_index(false)?;
+                let mut processed = 0usize;
+                crate::progress::report(&format!("正在重建向量索引（全文 {articles} 篇）…"));
                 let count = self.kb.rebuild_vectors(&key, |texts| {
                     crate::progress::check()?;
                     let v = self.ai.embed(texts)?;
+                    processed += texts.len();
+                    crate::progress::report(&format!("正在重建向量索引（已处理 {processed} 个片段）…"));
                     crate::progress::check()?;
                     Ok(v)
                 });

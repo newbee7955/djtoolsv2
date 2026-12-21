@@ -9,13 +9,18 @@ pub(super) fn install(root: &Path, source: &Path, model: &str) -> Result<()> {
     let mut pins = crate::session::pinned_local(source, true)?;
     let file = pins.pop().context("无法打开离线模型压缩包")?;
     let dir = tempfile::tempdir_in(root)?;
+    crate::progress::report_progress(format!("正在解压离线模型 {model}…"), 0);
     extract(file, dir.path(), &dj_embeddings::files(model)?)?;
     crate::progress::check()?;
+    crate::progress::report_progress(format!("正在校验并导入本地模型 {model}…"), 98);
     dj_embeddings::import_model(root, model, dir.path())
 }
 fn extract(input: impl Read + Seek, dest: &Path, files: &[(String, String, u64)]) -> Result<()> {
     let mut zip = zip::ZipArchive::new(input).context("请使用 ZIP 格式的离线模型")?;
     ensure!(zip.len() <= 10000, "压缩包条目太多");
+    let total_all: u64 = files.iter().map(|(_, _, len)| *len).sum();
+    let mut done_all = 0u64;
+    let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let mut prefix = None;
     let mut seen = std::collections::HashSet::new();
     for i in 0..zip.len() {
@@ -55,6 +60,23 @@ fn extract(input: impl Read + Seek, dest: &Path, files: &[(String, String, u64)]
             let n = std::io::copy(&mut (&mut data).take(1 << 20), &mut output)?;
             ensure!(n > 0, "模型文件不完整");
             count += n;
+            done_all += n;
+            if last_report.elapsed().as_millis() >= 200 || done_all == total_all {
+                last_report = std::time::Instant::now();
+                let pct = if total_all > 0 {
+                    ((done_all * 95) / total_all).min(95) as u8
+                } else {
+                    0
+                };
+                crate::progress::report_progress(
+                    format!(
+                        "正在解压离线模型（{path}）· {:.1} / {:.1} MiB",
+                        done_all as f64 / (1024.0 * 1024.0),
+                        total_all as f64 / (1024.0 * 1024.0),
+                    ),
+                    pct,
+                );
+            }
         }
         ensure!(count == *len && data.read(&mut [0])? == 0, "模型大小无效");
     }

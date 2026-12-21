@@ -13,18 +13,12 @@ fn toggle(
     on: bool,
     flip: fn(&mut Config),
 ) -> impl IntoElement {
-    small(
-        cx,
-        id,
-        format!("{}  {text}", if on { "✓" } else { "○" }),
-        on,
-        move |s, _, cx| {
-            if let Some(c) = &mut s.desk.sources_panel.edit {
-                flip(c);
-            }
-            cx.notify();
-        },
-    )
+    checkbox(cx, id, text, on, false, move |s, _, _, cx| {
+        if let Some(c) = &mut s.desk.sources_panel.edit {
+            flip(c);
+        }
+        cx.notify();
+    })
 }
 impl Desktop {
     pub(super) fn source_edit(&mut self, c: Config, w: &mut Window, cx: &mut Ctx) {
@@ -237,38 +231,204 @@ impl Desktop {
                 "附加 CQL 条件"
             },
         )));
-        col().flex_none().gap_3().child(row().child(title(format!("{} {:?} 连接器",if c.id==0{"接入"}else{"编辑"},c.provider)))
-            .child(div().flex_1()).child(btn(cx,"edit-back","取消",false,cancel)).child(btn(cx,"edit-save","保存连接器",true,|s,_,cx|s.submit_source(2,cx))))
-          .child(card().flex_none().gap_3()
-            .when(c.id==0,|r|r.child(row().child(hint("服务类型"))
-                .child(small(cx,"provider-conf","Confluence",!jira,|s,w,cx|s.switch_source_provider(Provider::Confluence,w,cx)))
-                .child(small(cx,"provider-jira","Jira",jira,|s,w,cx|s.switch_source_provider(Provider::Jira,w,cx)))))
-            .child(row().child(p.field("name","连接器名称")).child(p.field("base","服务地址，支持上下文路径")))
-            .child(row().flex_wrap()
-                .child(toggle(cx,"cloud","Atlassian Cloud",c.cloud,|c|c.cloud = !c.cloud))
-                .child(toggle(cx,"basic","账号密码 / API Token",c.basic,|c|c.basic = !c.basic))
-                .child(toggle(cx,"direct","绕过全局代理",c.direct,|c|c.direct = !c.direct))
-                .child(toggle(cx,"http","允许可信内网 HTTP",c.allow_http,|c|c.allow_http = !c.allow_http)))
-            .child(hint("默认使用自建服务、PAT 和全局代理。使用 HTTP 时，账号和凭据将以明文传输。"))
-            .child(row().when(c.basic,|r|r.child(p.field("account","用户名或邮箱")))
-                .child(p.field("token",if c.has_secret{"凭据已保存，留空保留"}else if c.basic{"密码或 API Token"}else{"Personal Access Token"})))
-            .child(row().flex_wrap().child(btn(cx,"src-test","测试连接",false,|s,_,cx|s.submit_source(0,cx)))
-                .child(btn(cx,"src-discover",if jira{"拉取项目列表"}else{"拉取空间列表"},false,|s,_,cx|s.submit_source(1,cx)))))
-          .child(scope)
-          .child(card().flex_none().gap_3().child(title("归档位置"))
-            .child(targets).child(types)
-            .child(row().child(p.field("space","知识库空间")).child(p.field("category","分类前缀")).child(p.field("kind","条目类型")))
-            .child(row().flex_wrap()
-                .child(toggle(cx,"private","默认私密",c.private,|c|{c.private = !c.private;if c.private{c.ai=false}}))
-                .when(jira,|r|r.child(toggle(cx,"comments","包含评论",c.comments,|c|c.comments = !c.comments)))
-                .when(!jira,|r|r.child(toggle(cx,"mirror","按页面树镜像分类",c.mirror,|c|c.mirror = !c.mirror)))
-                .when(!c.private&&!self.desk.options.private_first,|r|r.child(toggle(cx,"rerun","更新后请求 AI 摘要",c.ai,|c|c.ai = !c.ai))))
-            .child(hint(if self.desk.options.private_first{"全局私密开关已启用，所有新资料均按私密收录。"}else{"普通资料仍须审核。AI 摘要仅在手动确认时使用全局归类总结模型，跳过私密或敏感内容。"})))
-          .child(card().flex_none().gap_3().child(row().child(title("同步策略")).child(toggle(cx,"timer","启用定时同步",c.enabled,|c|c.enabled = !c.enabled)))
-            .child(row().child(p.field("minutes","轮询间隔（分钟）")).child(p.field("limit","条数上限")).child(p.field("delay","请求间隔（毫秒）")))
-            .child(hint("每 5–1440 分钟同步一次，最多 50000 条。每个请求间隔 0–5000 毫秒。截断的结果不标记缺失或推进游标。")))
-          .child(row().child(div().flex_1()).child(btn(cx,"edit-cancel","取消",false,cancel))
-                 .child(btn(cx,"edit-submit","保存连接器",true,|s,_,cx|s.submit_source(2,cx))))
+        col()
+            .flex_none()
+            .w_full()
+            .gap_3()
+            .child(page_header(
+                title(format!(
+                    "{} {:?} 连接器",
+                    if c.id == 0 { "接入" } else { "编辑" },
+                    c.provider
+                )),
+                kb_btn_bar()
+                    .child(btn(cx, "edit-back", "取消", false, cancel))
+                    .child(btn(cx, "edit-save", "保存连接器", true, |s, _, cx| {
+                        s.submit_source(2, cx)
+                    })),
+            ))
+            .child(
+                card()
+                    .flex_none()
+                    .w_full()
+                    .gap_3()
+                    .when(c.id == 0, |r| {
+                        r.child(setting_row(
+                            "服务类型",
+                            "",
+                            segmented(
+                                cx,
+                                "src-provider",
+                                ["Confluence", "Jira"],
+                                usize::from(jira),
+                                |s, i, w, cx| {
+                                    s.switch_source_provider(
+                                        if i == 1 {
+                                            Provider::Jira
+                                        } else {
+                                            Provider::Confluence
+                                        },
+                                        w,
+                                        cx,
+                                    )
+                                },
+                            ),
+                        ))
+                        .child(card_divider())
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .child(p.field("name", "连接器名称"))
+                            .child(p.field("base", "服务地址，支持上下文路径")),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(toggle(cx, "cloud", "Atlassian Cloud", c.cloud, |c| {
+                                c.cloud = !c.cloud
+                            }))
+                            .child(toggle(cx, "basic", "账号密码 / API Token", c.basic, |c| {
+                                c.basic = !c.basic
+                            }))
+                            .child(toggle(cx, "direct", "绕过全局代理", c.direct, |c| {
+                                c.direct = !c.direct
+                            }))
+                            .child(toggle(cx, "http", "允许可信内网 HTTP", c.allow_http, |c| {
+                                c.allow_http = !c.allow_http
+                            })),
+                    )
+                    .child(hint(
+                        "默认使用自建服务、PAT 和全局代理。使用 HTTP 时，账号和凭据将以明文传输。",
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .when(c.basic, |r| r.child(p.field("account", "用户名或邮箱")))
+                            .child(p.field(
+                                "token",
+                                if c.has_secret {
+                                    "凭据已保存，留空保留"
+                                } else if c.basic {
+                                    "密码或 API Token"
+                                } else {
+                                    "Personal Access Token"
+                                },
+                            )),
+                    )
+                    .child(
+                        kb_btn_bar()
+                            .child(btn(cx, "src-test", "测试连接", false, |s, _, cx| {
+                                s.submit_source(0, cx)
+                            }))
+                            .child(btn(
+                                cx,
+                                "src-discover",
+                                if jira {
+                                    "拉取项目列表"
+                                } else {
+                                    "拉取空间列表"
+                                },
+                                false,
+                                |s, _, cx| s.submit_source(1, cx),
+                            )),
+                    ),
+            )
+            .child(scope)
+            .child(
+                card()
+                    .flex_none()
+                    .w_full()
+                    .gap_3()
+                    .child(section_title("归档位置"))
+                    .child(targets)
+                    .child(types)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .child(p.field("space", "知识库空间"))
+                            .child(p.field("category", "分类前缀"))
+                            .child(p.field("kind", "条目类型")),
+                    )
+                    .child(card_divider())
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(toggle(cx, "private", "默认私密", c.private, |c| {
+                                c.private = !c.private;
+                                if c.private {
+                                    c.ai = false
+                                }
+                            }))
+                            .when(jira, |r| {
+                                r.child(toggle(cx, "comments", "包含评论", c.comments, |c| {
+                                    c.comments = !c.comments
+                                }))
+                            })
+                            .when(!jira, |r| {
+                                r.child(toggle(
+                                    cx,
+                                    "mirror",
+                                    "按页面树镜像分类",
+                                    c.mirror,
+                                    |c| c.mirror = !c.mirror,
+                                ))
+                            })
+                            .when(!c.private && !self.desk.options.private_first, |r| {
+                                r.child(toggle(
+                                    cx,
+                                    "rerun",
+                                    "更新后请求 AI 摘要",
+                                    c.ai,
+                                    |c| c.ai = !c.ai,
+                                ))
+                            }),
+                    )
+                    .child(hint(if self.desk.options.private_first {
+                        "全局私密开关已启用，所有新资料均按私密收录。"
+                    } else {
+                        "普通资料仍须审核。AI 摘要仅在手动确认时使用全局归类总结模型，跳过私密或敏感内容。"
+                    })),
+            )
+            .child(
+                card()
+                    .flex_none()
+                    .w_full()
+                    .gap_3()
+                    .child(setting_row(
+                        "定时同步",
+                        "每 5–1440 分钟同步一次，最多 50000 条；截断结果不标记缺失或推进游标",
+                        switch(cx, "timer", c.enabled, false, |s, next, _, cx| {
+                            if let Some(c) = &mut s.desk.sources_panel.edit {
+                                c.enabled = next;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_3()
+                            .child(p.field("minutes", "轮询间隔（分钟）"))
+                            .child(p.field("limit", "条数上限"))
+                            .child(p.field("delay", "请求间隔（毫秒）")),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(btn(cx, "edit-cancel", "取消", false, cancel))
+                    .child(btn(cx, "edit-submit", "保存连接器", true, |s, _, cx| {
+                        s.submit_source(2, cx)
+                    })),
+            )
     }
     fn switch_source_provider(&mut self, provider: Provider, w: &mut Window, cx: &mut Ctx) {
         let p = &mut self.desk.sources_panel;

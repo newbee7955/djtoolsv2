@@ -135,7 +135,7 @@ pub(super) fn store(
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     let mut buf = [0u8; 65536];
     let mut n = 0u64;
-    let mut reported = 0u64;
+    let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
     loop {
         crate::progress::check()?;
         let k = source.read(&mut buf).context("无法读取完整组件")?;
@@ -145,8 +145,8 @@ pub(super) fn store(
         n += k as u64;
         ensure!(n <= LIMIT, "组件大小超过 512 MiB");
         temp.write_all(&buf[..k])?;
-        if expected.is_some() && n.saturating_sub(reported) >= (1 << 20) {
-            reported = n;
+        if expected.is_some() && last_report.elapsed().as_millis() >= 200 {
+            last_report = std::time::Instant::now();
             crate::progress::report(&format!(
                 "正在下载 FFmpeg 组件 {:.1} MiB…",
                 n as f64 / (1024.0 * 1024.0)
@@ -154,6 +154,7 @@ pub(super) fn store(
         }
     }
     temp.as_file().sync_all()?;
+    crate::progress::report("正在校验 FFmpeg 组件摘要与版本…");
     let hash = inspect(temp.as_file().try_clone()?)?;
     if let Some(expected) = expected {
         ensure!(

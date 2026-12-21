@@ -475,6 +475,7 @@ impl Service {
                     offline::install(&self.root, &source, &model)?;
                 } else {
                     crate::studio::safe_source(&source.join("config.json"))?;
+                    crate::progress::report(&format!("正在校验并导入本地模型 {model}…"));
                     dj_embeddings::import_model(&self.root, &model, &source)?;
                 }
                 format!("{model} 已校验并导入")

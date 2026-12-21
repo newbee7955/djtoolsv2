@@ -261,6 +261,10 @@ pub enum Server {
     /// Release regenerable state only. No user or background task is suspended.
     Rest,
     Progress(String),
+    Status {
+        message: String,
+        percent: Option<u8>,
+    },
     AlbumEvent(Box<album::Event>),
     DownloaderEvent(Box<downloader::Event>),
     SambaEvent(Box<samba::Event>),

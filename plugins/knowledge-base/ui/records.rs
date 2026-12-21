@@ -33,6 +33,8 @@ pub(crate) struct Panel {
     date_filter: bool,
     hide_rail: bool,
     private: bool,
+    show_maintenance: bool,
+    collapsed_groups: [bool; 3],
     rename: Option<(bool, String, usize)>,
 }
 impl Panel {
@@ -88,6 +90,8 @@ impl Panel {
             date_filter: false,
             hide_rail: false,
             private: false,
+            show_maintenance: false,
+            collapsed_groups: [false; 3],
             rename: None,
         }
     }
@@ -280,37 +284,57 @@ impl Desktop {
     fn record_header(&self, cx: &mut Ctx) -> Div {
         let v = &self.desk.records;
         let timeline = self.desk.page == Page::Timeline;
-        let mut header = row().flex_wrap().flex_none().child(title(if timeline {
-            "时间线"
-        } else {
-            "资料管理"
-        }));
         let hidden = self.desk.records_panel.hide_rail;
-        header = header.child(small(
-            cx,
-            "r-rail-toggle",
-            if hidden {
-                "显示目录"
+        let loaded = v.rows.len() + v.events.len();
+        let count_text = if loaded < v.total {
+            format!("已加载 {loaded} / {} 项", v.total)
+        } else {
+            format!("共 {} 项", v.total)
+        };
+        let left = row()
+            .gap_2()
+            .child(ghost_tool(
+                cx,
+                "r-rail-toggle",
+                if hidden { "expand" } else { "collapse" },
+                "",
+                if hidden {
+                    "显示目录"
+                } else {
+                    "收起目录"
+                },
+                |s, _, cx| {
+                    s.desk.records_panel.hide_rail = !s.desk.records_panel.hide_rail;
+                    cx.notify();
+                },
+            ))
+            .child(title(if timeline {
+                "时间线"
             } else {
-                "收起目录"
-            },
-            false,
-            |s, _, cx| {
-                s.desk.records_panel.hide_rail = !s.desk.records_panel.hide_rail;
-                cx.notify();
-            },
-        ));
+                "资料管理"
+            }))
+            .child(badge_tone(count_text, BadgeTone::Neutral));
+
+        let mut right = kit::toolbar();
         if !timeline {
-            header = header
-                .child(btn(cx, "r-new", "新建资料", true, |s, w, cx| {
-                    s.desk.return_to = Page::Records;
-                    s.compose(false, w, cx);
-                    let cat = &s.desk.records.query.category;
-                    if !cat.is_empty() {
-                        s.set("category", cat, w, cx);
-                    }
-                }))
-                .child(small(cx, "r-capture", "快速收录", false, |s, w, cx| {
+            right = right
+                .child(kit::tool(
+                    cx,
+                    "r-new",
+                    "add",
+                    "新建资料",
+                    "新建一条知识库资料",
+                    kit::ActionStyle::Primary,
+                    |s, w, cx| {
+                        s.desk.return_to = Page::Records;
+                        s.compose(false, w, cx);
+                        let cat = &s.desk.records.query.category;
+                        if !cat.is_empty() {
+                            s.set("category", cat, w, cx);
+                        }
+                    },
+                ))
+                .child(btn(cx, "r-capture", "快速收录", false, |s, w, cx| {
                     s.go(Page::Capture, w, cx)
                 }))
                 .child({
@@ -337,64 +361,74 @@ impl Desktop {
                         ))
                     })
                 });
-        } else {
-            header = header.child(small(
+        } else if v.query.mode != Scope::Timeline {
+            right = right.child(btn(
                 cx,
                 "r-time",
-                "全局动态",
-                v.query.mode == Scope::Timeline,
+                "返回全局动态",
+                false,
                 |s, _, cx| s.record_mode(Scope::Timeline, cx),
             ));
         }
-        header
-            .child(div().flex_1())
-            .child(small(cx, "r-refresh", "刷新", false, |s, _, cx| {
-                send(s, R::Browse(s.desk.records.query.clone()), cx)
-            }))
+        right = right.child(ghost_tool(
+            cx,
+            "r-refresh",
+            "refresh",
+            "",
+            "刷新列表",
+            |s, _, cx| send(s, R::Browse(s.desk.records.query.clone()), cx),
+        ));
+        page_header(left, right)
     }
     fn record_cell(&self, i: usize, cx: &mut Ctx) -> AnyElement {
+        let v = &self.desk.records;
+        let q = &v.query;
+        let loaded = v.rows.len() + v.events.len();
+        if i >= loaded {
+            return full_cell(self.kb_more(Feed::Records, cx)).into_any_element();
+        }
+        let cell = if q.mode == Scope::Timeline {
+            self.record_activity(i, cx).into_any_element()
+        } else {
+            self.record_item(&v.rows[i], cx)
+        };
+        full_cell(cell).into_any_element()
+    }
+    pub(crate) fn records_view(&self, cx: &mut Ctx) -> impl IntoElement {
         let p = &self.desk.records_panel;
         let v = &self.desk.records;
         let q = &v.query;
-        if i > 0 {
-            let index = i - 1;
-            if index >= v.rows.len() + v.events.len() {
-                return if v.total == 0 {
-                    div().into_any_element()
-                } else {
-                    self.kb_more(Feed::Records, cx)
-                };
-            }
-            let cell = if q.mode == Scope::Timeline {
-                self.record_activity(index, cx)
-            } else {
-                self.record_item(&v.rows[index], cx)
-            };
-            return cell.mb_2().into_any_element();
+        if p.section == Section::Config {
+            return self.record_config(cx).into_any_element();
         }
-        let mut body = col().gap_2();
-        if q.mode != Scope::Timeline && !p.chosen.is_empty() {
-            body = body.child(self.record_tools(cx))
+        let mut tools = col()
+            .flex_none()
+            .w_full()
+            .gap(kit::space(1.25))
+            .child(self.record_header(cx))
+            .child(self.record_search(cx));
+        if let Some((is_cat, from, n)) = &p.rename {
+            tools = tools.child(self.record_rename(*is_cat, from, *n, cx))
         }
-        if let Some((anchor, title)) = &v.anchor {
+        if q.mode != Scope::Timeline {
+            tools = tools.child(self.record_selection(cx));
+        }
+        if let Some((anchor, anchor_title)) = &v.anchor {
             let id = anchor.0;
             let message = if matches!(q.mode, Scope::Topic(_)) {
                 format!(
-                    "主题演变 · {}    {} 个节点，按收录时间正序",
-                    short(title, 24),
+                    "主题演变 · {}（{} 个节点，按收录时间正序）",
+                    short(anchor_title, 28),
                     v.total
                 )
             } else {
                 format!(
                     "与《{}》相似的同空间资料，按本地向量和文本相似度排列",
-                    short(title, 26)
+                    short(anchor_title, 28)
                 )
             };
-            body = body.child(
-                row()
-                    .flex_none()
-                    .flex_wrap()
-                    .child(badge(message))
+            tools = tools.child(
+                banner(BadgeTone::Accent, message)
                     .child(small(
                         cx,
                         "r-open-anchor",
@@ -420,59 +454,79 @@ impl Desktop {
                     )),
             );
         }
-        if v.total == 0 {
-            body = body.child(
-                col()
-                    .py_6()
-                    .gap_2()
-                    .items_center()
-                    .child(title("暂无匹配记录"))
-                    .child(hint("可重置筛选条件，或从快速收录添加资料。")),
-            )
-        }
-        body.into_any_element()
-    }
-    pub(crate) fn records_view(&self, cx: &mut Ctx) -> impl IntoElement {
-        let p = &self.desk.records_panel;
-        let v = &self.desk.records;
-        let q = &v.query;
-        if p.section == Section::Config {
-            return self.record_config(cx).into_any_element();
-        }
-        let mut tools = col()
-            .id("records-tools")
-            .flex_none()
-            .gap_2()
-            .max_h(px(212.))
-            .overflow_y_scrollbar()
-            .child(self.record_header(cx))
-            .child(self.record_search(cx));
-        if let Some((is_cat, from, n)) = &p.rename {
-            tools = tools.child(self.record_rename(*is_cat, from, *n, cx))
-        }
-        if q.mode != Scope::Timeline {
-            tools = tools.child(self.record_selection(cx));
+        if q.mode != Scope::Timeline
+            && !p.chosen.is_empty()
+            && (p.section != Section::List || v.suggestion.is_some() || v.assessment.is_some())
+        {
+            tools = tools.child(self.record_tools(cx));
         }
         let loaded = v.rows.len() + v.events.len();
-        let body = self
-            .kb_rows(Feed::Records)
-            .render(loaded + 2, cx, Self::record_cell);
+        let has_filters = !q.text.is_empty()
+            || !q.category.is_empty()
+            || !q.source.is_empty()
+            || !q.kind.is_empty()
+            || !q.tag.is_empty()
+            || q.from.is_some()
+            || q.until.is_some()
+            || q.filter != Filter::All
+            || q.public_only;
+        let body = if v.total == 0 {
+            col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(kb_empty(
+                    if has_filters {
+                        "暂无符合当前筛选条件的记录"
+                    } else {
+                        "还没有资料，可新建或从快速收录添加"
+                    },
+                    self.busy,
+                ))
+                .child(if has_filters {
+                    btn(cx, "r-empty-reset", "重置筛选", false, |s, w, cx| {
+                        s.desk.records_panel.date_filter = false;
+                        s.desk.records_panel.set("quick", "", w, cx);
+                        let mode = if s.desk.page == Page::Timeline {
+                            Scope::Timeline
+                        } else {
+                            Scope::All
+                        };
+                        s.record_query(
+                            Query {
+                                mode,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    })
+                    .into_any_element()
+                } else {
+                    btn(cx, "r-empty-capture", "快速收录", true, |s, w, cx| {
+                        s.go(Page::Capture, w, cx)
+                    })
+                    .into_any_element()
+                })
+        } else {
+            self.kb_rows(Feed::Records)
+                .render(loaded + 1, cx, Self::record_cell)
+        };
         let content = stack()
             .min_w_0()
             .min_h_0()
-            .p_4()
+            .p_5()
+            .gap(kit::space(1.5))
             .child(tools)
-            .child(body)
-            .child(hint(format!("已加载 {loaded} 项，共 {} 项", v.total)));
+            .child(body);
         div()
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .w_full()
             .when(!p.hide_rail, |el| el.child(self.record_rail(cx)))
             .child(content)
             .into_any_element()
     }
 }
-
-use gpui::component::scroll::ScrollableElement as _;

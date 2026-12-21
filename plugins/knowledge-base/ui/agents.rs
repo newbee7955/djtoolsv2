@@ -101,7 +101,6 @@ pub(crate) struct Panel {
     initialized: bool,
     fields: [Entity<InputState>; 3],
     sources: bool,
-    project_list: bool,
     filters: Filters,
     loaded: continuation::Batch,
     rows: Rows,
@@ -162,7 +161,6 @@ impl Panel {
             loaded: Default::default(),
             rows: Default::default(),
             sources: false,
-            project_list: false,
             selected: HashSet::new(),
             approved: HashMap::new(),
             opened: None,
@@ -185,7 +183,6 @@ impl Panel {
         self.rows.reset();
         self.selected.clear();
         self.opened = None;
-        self.project_list = false;
         self.docs = false;
     }
 }
@@ -394,24 +391,28 @@ impl Desktop {
         let v = &self.desk.agents;
         let sets = &v.settings;
         let auto = sets.auto;
-        let mut root = col().gap_2().flex_none();
-        let mut actions = row().flex_wrap().child(small(
-            cx,
-            "sessions-auto",
+        let mut root = card().flex_none().w_full().gap_3().child(setting_row(
             "自动扫描已启用来源",
-            auto,
-            move |s, _, cx| s.agent_send(Command::Auto(!auto), cx),
+            "启用后仅在本机读取会话清单，监听会话目录并每 3 分钟复查；使用模型时另行确认",
+            row()
+                .gap_2()
+                .when(sets.enabled.is_empty(), |r| {
+                    r.child(btn(
+                        cx,
+                        "sessions-enable",
+                        "启用并扫描本机来源",
+                        true,
+                        |s, _, cx| s.agent_send(Command::EnableLocal, cx),
+                    ))
+                })
+                .child(switch(
+                    cx,
+                    "sessions-auto",
+                    auto,
+                    false,
+                    move |s, next, _, cx| s.agent_send(Command::Auto(next), cx),
+                )),
         ));
-        if sets.enabled.is_empty() {
-            actions = actions.child(btn(
-                cx,
-                "sessions-enable",
-                "启用并扫描本机来源",
-                true,
-                |s, _, cx| s.agent_send(Command::EnableLocal, cx),
-            ))
-        }
-        root=root.child(actions).child(hint("启用后仅在本机读取会话清单。自动扫描会监听会话目录，每 3 分钟复查。使用模型时另行确认。"));
         for k in Kind::ALL {
             let on = sets.enabled.contains(&k);
             let custom = sets.roots.get(&k);
@@ -430,21 +431,9 @@ impl Desktop {
             } else {
                 "默认本机目录"
             });
-            let mut r = row()
-                .child(div().w(px(135.)).child(small(
-                    cx,
-                    format!("src-{k:?}"),
-                    format!("{} {}", if on { "✓" } else { "○" }, k.name()),
-                    on,
-                    move |s, _, cx| s.agent_send(Command::Enable(k, !on), cx),
-                )))
-                .child(
-                    hint(format!("{display}   ·   {count} 主会话   {bad} 异常"))
-                        .flex_1()
-                        .line_clamp(2),
-                );
+            let mut trailing = row().gap_2();
             if k == Kind::ChatGpt {
-                r = r.child(small(
+                trailing = trailing.child(small(
                     cx,
                     "choose-export",
                     "选择导出文件",
@@ -454,9 +443,9 @@ impl Desktop {
                             s.agent_send(Command::Root(k, Some(p)), cx)
                         })
                     },
-                ))
+                ));
             }
-            r = r.child(small(
+            trailing = trailing.child(small(
                 cx,
                 format!("dir-{k:?}"),
                 "选择目录",
@@ -468,7 +457,7 @@ impl Desktop {
                 },
             ));
             if custom.is_some() {
-                r = r.child(small(
+                trailing = trailing.child(small(
                     cx,
                     format!("restore-{k:?}"),
                     if k == Kind::ChatGpt {
@@ -478,177 +467,207 @@ impl Desktop {
                     },
                     false,
                     move |s, _, cx| s.agent_send(Command::Root(k, None), cx),
-                ))
+                ));
             }
-            root = root.child(r)
+            trailing = trailing.child(switch(
+                cx,
+                format!("src-{k:?}"),
+                on,
+                false,
+                move |s, next, _, cx| s.agent_send(Command::Enable(k, next), cx),
+            ));
+            root = root.child(card_divider()).child(setting_row(
+                k.name(),
+                format!("{display} · {count} 主会话 · {bad} 异常"),
+                trailing,
+            ));
         }
         root
     }
     fn agent_filters(&self, cx: &Ctx) -> Div {
         let p = &self.desk.agents_panel;
         let f = &p.filters;
-        let mut status = row().flex_wrap();
-        for (i, t) in STATES.iter().enumerate() {
-            let count = self
-                .desk
-                .agents
-                .tasks
-                .iter()
-                .filter(|x| f.matches(x, i, true))
-                .count();
-            status = status.child(small(
-                cx,
-                format!("ses-state-{i}"),
-                format!("{t} {count}"),
-                i == f.status,
-                move |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.filters.status = i;
-                    p.filter();
-                    cx.notify()
-                },
-            ))
-        }
-        let mut kinds = row().flex_wrap();
-        for k in std::iter::once(None).chain(Kind::ALL.map(Some)) {
-            kinds = kinds.child(small(
-                cx,
-                format!("ses-kind-{k:?}"),
-                k.map_or("全部来源", Kind::name),
-                f.kind == k,
-                move |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.filters.kind = k;
-                    p.filters.project.clear();
-                    p.filter();
-                    cx.notify()
-                },
-            ))
-        }
-        kinds = kinds
-            .child(small(
-                cx,
-                "ses-archive",
-                ["全部归档状态", "未归档", "已归档"][f.archive],
-                f.archive != 0,
-                |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.filters.archive = (p.filters.archive + 1) % 3;
-                    p.filter();
-                    cx.notify()
-                },
-            ))
-            .child(small(
-                cx,
-                "ses-child",
-                "显示子会话",
-                f.children,
-                |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.filters.children = !p.filters.children;
-                    p.filter();
-                    cx.notify()
-                },
-            ))
-            .child(small(
-                cx,
-                "ses-project",
-                if f.project.is_empty() {
-                    "全部项目 ▾".into()
-                } else {
-                    short(&f.project, 24)
-                },
-                p.project_list || !f.project.is_empty(),
-                |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.project_list = !p.project_list;
-                    cx.notify()
-                },
-            ));
-        let mut filters = col().gap_1().flex_none().child(status).child(kinds);
-        if p.project_list {
-            let mut counts = BTreeMap::new();
-            for t in self
-                .desk
-                .agents
-                .tasks
-                .iter()
-                .filter(|t| f.matches(t, f.status, false))
-            {
-                for path in projects(t) {
-                    *counts.entry(path).or_insert(0usize) += 1
-                }
+
+        let state_labels: Vec<String> = STATES
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let count = self
+                    .desk
+                    .agents
+                    .tasks
+                    .iter()
+                    .filter(|x| f.matches(x, i, true))
+                    .count();
+                format!("{t} ({count})")
+            })
+            .collect();
+        let state_current = state_labels
+            .get(f.status)
+            .cloned()
+            .unwrap_or_else(|| "待处理".into());
+
+        let kind_options: Vec<Option<Kind>> =
+            std::iter::once(None).chain(Kind::ALL.map(Some)).collect();
+        let kind_labels: Vec<&str> = kind_options
+            .iter()
+            .map(|k| k.map_or("全部来源", Kind::name))
+            .collect();
+        let kind_idx = kind_options.iter().position(|k| *k == f.kind);
+        let kind_current = kind_idx.map(|i| kind_labels[i]).unwrap_or("全部来源");
+
+        const ARCHIVES: [&str; 3] = ["全部归档状态", "未归档", "已归档"];
+
+        let mut counts = BTreeMap::new();
+        for t in self
+            .desk
+            .agents
+            .tasks
+            .iter()
+            .filter(|t| f.matches(t, f.status, false))
+        {
+            for path in projects(t) {
+                *counts.entry(path).or_insert(0usize) += 1;
             }
-            let mut menu = col()
-                .id("agent-projects")
-                .overflow_y_scrollbar()
-                .max_h(px(180.))
-                .child(small(
-                    cx,
-                    "ses-project-all",
-                    "全部项目",
-                    f.project.is_empty(),
-                    |s, _, cx| {
+        }
+        let mut proj_keys: Vec<String> = vec![String::new()];
+        let mut proj_labels: Vec<String> = vec!["全部项目".into()];
+        for (name, n) in counts {
+            proj_keys.push(name.clone());
+            proj_labels.push(format!("{} ({n})", short(&name, 26)));
+        }
+        let proj_idx = proj_keys.iter().position(|k| *k == f.project);
+        let proj_current = if f.project.is_empty() {
+            "全部项目".into()
+        } else {
+            short(&f.project, 22)
+        };
+
+        filter_panel()
+            .child(
+                row()
+                    .flex_wrap()
+                    .w_full()
+                    .gap_2()
+                    .child(select(
+                        cx,
+                        "ses-state-select",
+                        state_current,
+                        state_labels,
+                        Some(f.status),
+                        |s, i, _, cx| {
+                            let p = &mut s.desk.agents_panel;
+                            p.filters.status = i;
+                            p.filter();
+                            cx.notify()
+                        },
+                    ))
+                    .child(select(
+                        cx,
+                        "ses-kind-select",
+                        kind_current,
+                        kind_labels,
+                        kind_idx,
+                        move |s, i, _, cx| {
+                            let p = &mut s.desk.agents_panel;
+                            p.filters.kind = kind_options.get(i).copied().flatten();
+                            p.filters.project.clear();
+                            p.filter();
+                            cx.notify()
+                        },
+                    ))
+                    .child(select(
+                        cx,
+                        "ses-archive-select",
+                        ARCHIVES[f.archive.min(2)],
+                        ARCHIVES,
+                        Some(f.archive.min(2)),
+                        |s, i, _, cx| {
+                            let p = &mut s.desk.agents_panel;
+                            p.filters.archive = i;
+                            p.filter();
+                            cx.notify()
+                        },
+                    ))
+                    .child(select(
+                        cx,
+                        "ses-project-select",
+                        proj_current,
+                        proj_labels,
+                        proj_idx,
+                        move |s, i, _, cx| {
+                            if let Some(key) = proj_keys.get(i) {
+                                let p = &mut s.desk.agents_panel;
+                                p.filters.project = key.clone();
+                                p.filter();
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .child(checkbox(
+                        cx,
+                        "ses-child",
+                        "显示子会话",
+                        f.children,
+                        false,
+                        |s, next, _, cx| {
+                            let p = &mut s.desk.agents_panel;
+                            p.filters.children = next;
+                            p.filter();
+                            cx.notify()
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .child(kit::search(&p.fields[0])),
+                    )
+                    .child(div().w(px(158.)).child(kit::input(&p.fields[1])))
+                    .child(div().w(px(158.)).child(kit::input(&p.fields[2])))
+                    .child(btn(cx, "ses-filter", "筛选", false, |s, _, cx| {
                         let p = &mut s.desk.agents_panel;
-                        p.filters.project.clear();
+                        let [search, from, to] = p
+                            .fields
+                            .each_ref()
+                            .map(|e| e.read(cx).value().trim().to_lowercase());
+                        if [&from, &to].iter().any(|x| {
+                            !x.is_empty()
+                                && chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").is_err()
+                        }) || !to.is_empty() && from > to
+                        {
+                            s.alert("请按 YYYY-MM-DD 输入有效日期范围", cx);
+                            return;
+                        }
+                        p.filters.search = search;
+                        p.filters.from = from;
+                        p.filters.to = to;
                         p.filter();
                         cx.notify()
-                    },
-                ));
-            for (i, (name, n)) in counts.into_iter().enumerate() {
-                menu = menu.child(small(
-                    cx,
-                    format!("ses-p{i}"),
-                    format!("{name}  ({n})"),
-                    f.project == name,
-                    move |s, _, cx| {
-                        let p = &mut s.desk.agents_panel;
-                        p.filters.project = name.clone();
-                        p.filter();
-                        cx.notify()
-                    },
-                ))
-            }
-            filters = filters.child(menu);
-        }
-        filters.child(
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(kit::input(&p.fields[0]).cleanable(true)),
-                )
-                .child(div().w(px(157.)).child(kit::input(&p.fields[1])))
-                .child(div().w(px(157.)).child(kit::input(&p.fields[2])))
-                .child(btn(cx, "ses-filter", "筛选", false, |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    let [search, from, to] = p
-                        .fields
-                        .each_ref()
-                        .map(|e| e.read(cx).value().trim().to_lowercase());
-                    if [&from, &to].iter().any(|x| {
-                        !x.is_empty() && chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").is_err()
-                    }) || !to.is_empty() && from > to
-                    {
-                        s.alert("请按 YYYY-MM-DD 输入有效日期范围", cx);
-                        return;
-                    }
-                    p.filters.search = search;
-                    p.filters.from = from;
-                    p.filters.to = to;
-                    p.filter();
-                    cx.notify()
-                }))
-                .child(small(cx, "ses-reset", "重置筛选", false, |s, w, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    for e in &p.fields {
-                        e.update(cx, |f, cx| f.set_value("", w, cx))
-                    }
-                    p.filters = Default::default();
-                    p.filter();
-                    cx.notify()
-                })),
-        )
+                    }))
+                    .child(ghost_tool(
+                        cx,
+                        "ses-reset",
+                        "refresh",
+                        "重置",
+                        "清空所有筛选条件",
+                        |s, w, cx| {
+                            let p = &mut s.desk.agents_panel;
+                            for e in &p.fields {
+                                e.update(cx, |f, cx| f.set_value("", w, cx))
+                            }
+                            p.filters = Default::default();
+                            p.filter();
+                            cx.notify()
+                        },
+                    )),
+            )
     }
 
     fn agent_review(&self, r: &api::Review, t: &Session, cx: &Ctx) -> Div {
@@ -739,62 +758,66 @@ impl Desktop {
         }
         panel
     }
-    fn agent_card(&self, t: &Session, cx: &Ctx) -> Div {
+    fn agent_card(&self, t: &Session, cx: &Ctx) -> AnyElement {
         let p = &self.desk.agents_panel;
-        let mut actions = row().flex_wrap();
         let open = p.opened.as_ref().filter(|r| r.item == t.id);
-        let mut heading = row();
+        let picked = p.selected.contains(&t.id);
+        let mut heading = row().w_full().flex_wrap().gap_2();
         if selectable(t, p.filters.status) {
             let id = t.id.clone();
-            let on = p.selected.contains(&id);
-            heading = heading.child(small(
+            heading = heading.child(checkbox(
                 cx,
                 format!("ses-pick-{}", id.key),
-                if on { "✓" } else { "○" },
-                on,
-                move |s, _, cx| {
+                "",
+                picked,
+                false,
+                move |s, next, _, cx| {
                     let p = &mut s.desk.agents_panel;
-                    if !p.selected.remove(&id) {
+                    if next {
                         p.selected.insert(id.clone());
+                    } else {
+                        p.selected.remove(&id);
                     }
                     p.docs = false;
                     cx.notify()
                 },
-            ))
+            ));
         }
+        let tone = match t.state {
+            State::Done => BadgeTone::Success,
+            State::Review => BadgeTone::Warning,
+            State::Failed | State::Unavailable => BadgeTone::Danger,
+            State::Ignored => BadgeTone::Neutral,
+            State::New | State::Updated => BadgeTone::Accent,
+        };
         heading = heading
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex_1()
+                    .min_w(px(120.))
                     .line_clamp(2)
                     .child(t.title.clone()),
             )
-            .child(badge(t.kind.name()))
-            .child(badge(if t.outcome.is_empty() {
-                STATES[state(t)].into()
-            } else {
-                t.outcome.clone()
-            }));
+            .child(badge_tone(t.kind.name(), BadgeTone::Neutral))
+            .child(badge_tone(
+                if t.outcome.is_empty() {
+                    STATES[state(t)].into()
+                } else {
+                    t.outcome.clone()
+                },
+                tone,
+            ));
         if t.archived {
-            heading = heading.child(hint("已归档"))
+            heading = heading.child(badge_tone("已归档", BadgeTone::Neutral));
         }
         if !t.parent.is_empty() {
-            heading = heading.child(hint("子会话"))
-        }
-        let mut body=col().flex_none().p_3().gap_2().border_b_1().border_color(rgb(kit::tokens().border)).child(heading)
-            .child(hint(format!("{}   ·   开始 {}   ·   最后活动 {}   ·   版本 {}   ·   已入库 {} 条，其中自动私密 {} 条",
-                projects(t).join("  ·  "),when(t.started),when(t.updated),t.id.revision,t.published,t.automatic)));
-        if !t.uuid.is_empty() {
-            body = body.child(hint(format!("会话 UUID  {}", t.uuid)))
-        }
-        if !t.reason.is_empty() {
-            body = body.child(label(t.reason.clone()))
+            heading = heading.child(badge_tone("子会话", BadgeTone::Neutral));
         }
         if matches!(t.state, State::Review | State::Done) {
             let id = t.id.clone();
             let showing = open.is_some();
-            actions = actions.child(small(
+            heading = heading.child(small(
                 cx,
                 format!("ses-view-{}", id.key),
                 if showing {
@@ -814,91 +837,135 @@ impl Desktop {
                     }
                 },
             ));
-            if self.desk.agents.model.is_some() && !t.private_only {
-                let session = t.clone();
-                actions = actions.child(small(
-                    cx,
-                    format!("ses-retry-{}", t.id.key),
-                    if t.published > 0 {
-                        "检查知识变更"
-                    } else {
-                        "用模型重新分析"
-                    },
-                    false,
-                    move |s, _, cx| {
-                        let mode = s.desk.agents_panel.mode;
-                        s.agent_parse(vec![session.clone()], mode, cx)
-                    },
-                ))
-            }
         }
-        if t.automatic > 0 {
-            let id = t.id.clone();
-            let text = format!(
-                "确认撤销「{}」当前版本的 {} 条自动私密收录？",
-                t.title, t.automatic
-            );
-            actions = actions.child(small(
-                cx,
-                format!("ses-undo-{}", id.key),
-                "撤销自动入库",
-                false,
-                move |s, _, cx| {
-                    let id = id.clone();
-                    s.confirm(text.clone(), cx, move |s, _, cx| {
-                        s.desk.agents_panel.opened = None;
-                        s.agent_send(Command::Undo(id), cx)
-                    })
-                },
-            ))
+
+        let mut body = kb_card_body().child(heading).child(hint(format!(
+            "{} · 开始 {} · 最后活动 {} · 版本 {} · 已入库 {} 条（自动私密 {}）",
+            projects(t).join(" · "),
+            when(t.started),
+            when(t.updated),
+            t.id.revision,
+            t.published,
+            t.automatic
+        )));
+        if !t.uuid.is_empty() {
+            body = body.child(hint(format!("UUID · {}", t.uuid)));
         }
-        if t.state == State::Ignored {
-            let id = t.id.clone();
-            actions = actions.child(small(
-                cx,
-                format!("ses-restore-{}", id.key),
-                "恢复处理",
-                false,
-                move |s, _, cx| s.agent_send(Command::Ignore(id.clone(), Ignore::Restore), cx),
-            ))
-        } else if matches!(state(t), 2..=5) {
-            for (ignore, name) in [
-                (Ignore::Revision, "本版本不收录"),
-                (Ignore::Always, "始终忽略此会话"),
-            ] {
-                let id = t.id.clone();
-                actions = actions.child(small(
-                    cx,
-                    format!("ses-ignore-{ignore:?}-{}", id.key),
-                    name,
-                    false,
-                    move |s, _, cx| s.agent_send(Command::Ignore(id.clone(), ignore), cx),
-                ))
-            }
+        if !t.reason.is_empty() {
+            body = body.child(label(t.reason.clone()));
         }
-        body = body.child(actions);
         if let Some(r) = open {
-            body = body.child(self.agent_review(r, t, cx))
+            body = body
+                .child(card_divider())
+                .child(self.agent_review(r, t, cx));
         }
-        body
+
+        let can_reanalyze = matches!(t.state, State::Review | State::Done)
+            && self.desk.agents.model.is_some()
+            && !t.private_only;
+        let can_undo = t.automatic > 0;
+        let is_ignored = t.state == State::Ignored;
+        let can_ignore = matches!(state(t), 2..=5);
+        let session = t.clone();
+        let owner = cx.weak_entity();
+        let card_el = surface_card(format!("ses-card-{}", t.id.key), picked).child(body);
+        if can_reanalyze || can_undo || is_ignored || can_ignore {
+            kit::row_actions(
+                card_el,
+                format!("ses-more-{}", t.id.key),
+                "会话操作",
+                move |mut menu, _, _| {
+                    if can_reanalyze {
+                        let re_owner = owner.clone();
+                        let s_clone = session.clone();
+                        menu = menu.item(kit::menu_item(
+                            if s_clone.published > 0 {
+                                "检查知识变更"
+                            } else {
+                                "用模型重新分析"
+                            },
+                            move |_, _, cx| {
+                                let _ = re_owner.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        let mode = s.desk.agents_panel.mode;
+                                        s.agent_parse(vec![s_clone.clone()], mode, cx)
+                                    }
+                                });
+                            },
+                        ));
+                    }
+                    if can_undo {
+                        let undo_owner = owner.clone();
+                        let id = session.id.clone();
+                        let text = format!(
+                            "确认撤销「{}」当前版本的 {} 条自动私密收录？",
+                            session.title, session.automatic
+                        );
+                        menu = menu.item(kit::menu_item("撤销自动入库", move |_, _, cx| {
+                            let _ = undo_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    let id = id.clone();
+                                    s.confirm(text.clone(), cx, move |s, _, cx| {
+                                        s.desk.agents_panel.opened = None;
+                                        s.agent_send(Command::Undo(id), cx)
+                                    })
+                                }
+                            });
+                        }));
+                    }
+                    if is_ignored {
+                        let res_owner = owner.clone();
+                        let id = session.id.clone();
+                        menu = menu.item(kit::menu_item("恢复处理", move |_, _, cx| {
+                            let _ = res_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.agent_send(Command::Ignore(id.clone(), Ignore::Restore), cx)
+                                }
+                            });
+                        }));
+                    } else if can_ignore {
+                        for (ignore, name) in [
+                            (Ignore::Revision, "本版本不收录"),
+                            (Ignore::Always, "始终忽略此会话"),
+                        ] {
+                            let ig_owner = owner.clone();
+                            let id = session.id.clone();
+                            menu = menu.item(kit::menu_item(name, move |_, _, cx| {
+                                let _ = ig_owner.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        s.agent_send(Command::Ignore(id.clone(), ignore), cx)
+                                    }
+                                });
+                            }));
+                        }
+                    }
+                    menu
+                },
+            )
+            .into_any_element()
+        } else {
+            card_el.into_any_element()
+        }
     }
     fn agent_header(&self, filtered: &[&Session], shown: &[&Session], cx: &Ctx) -> Div {
         let p = &self.desk.agents_panel;
         let v = &self.desk.agents;
         let f = &p.filters;
-        let mut area = col().gap_3();
+        let mut area = col().w_full().gap_3();
         if p.sources || v.settings.enabled.is_empty() {
             area = area.child(self.agent_sources(cx))
         }
         for warning in &v.warnings {
-            area = area.child(hint(warning.clone()))
+            area = area.child(banner(BadgeTone::Warning, warning.clone()))
         }
         if !p.result.is_empty() {
-            area = area.child(label(p.result.clone()))
+            area = area.child(banner(BadgeTone::Accent, p.result.clone()))
         }
         area = area.child(self.agent_filters(cx));
         let mut line = row()
             .flex_wrap()
+            .w_full()
+            .gap_2()
             .child(hint(format!("匹配 {} 个会话", filtered.len())));
         for (all, items) in [(false, shown), (true, filtered)] {
             let ids = items
@@ -910,12 +977,11 @@ impl Desktop {
                 continue;
             }
             let checked = ids.iter().all(|id| p.selected.contains(id));
-            line = line.child(small(
+            line = line.child(checkbox(
                 cx,
                 format!("ses-all-{all}"),
                 format!(
-                    "{} {}  {}",
-                    if checked { "✓" } else { "○" },
+                    "{} ({})",
                     if all {
                         "选择全部匹配"
                     } else {
@@ -924,9 +990,10 @@ impl Desktop {
                     ids.len()
                 ),
                 checked,
-                move |s, _, cx| {
+                false,
+                move |s, next, _, cx| {
                     let p = &mut s.desk.agents_panel;
-                    if checked {
+                    if !next {
                         for id in &ids {
                             p.selected.remove(id);
                         }
@@ -940,11 +1007,14 @@ impl Desktop {
         }
         area = area.child(line);
         if shown.is_empty() {
-            area = area.child(label(if v.settings.enabled.is_empty() {
-                "请先在来源设置中启用至少一个来源"
-            } else {
-                "当前筛选下没有会话"
-            }))
+            area = area.child(kit::empty(
+                if v.settings.enabled.is_empty() {
+                    "请先在来源设置中启用至少一个来源"
+                } else {
+                    "当前筛选下没有会话"
+                },
+                false,
+            ));
         }
         area
     }
@@ -952,68 +1022,65 @@ impl Desktop {
         let p = &self.desk.agents_panel;
         let v = &self.desk.agents;
         let f = &p.filters;
-        let mut top = row()
-            .flex_wrap()
-            .child(title("AI 会话"))
-            .child(hint(format!("上次扫描  {}", when(v.last_scan))))
-            .child(div().flex_1())
-            .child(small(
-                cx,
-                "ses-sources",
-                format!("来源设置  ·  {} 项已启用", v.settings.enabled.len()),
-                p.sources,
-                |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.sources = !p.sources;
-                    cx.notify()
-                },
-            ))
-            .child(btn(cx, "ses-scan", "重新扫描", false, |s, _, cx| {
-                s.agent_send(Command::Scan, cx)
-            }));
+        let mut top = page_header(
+            row()
+                .gap_2()
+                .child(title("AI 会话"))
+                .child(hint(format!("上次扫描 · {}", when(v.last_scan)))),
+            kit::toolbar()
+                .child(kit::tool(
+                    cx,
+                    "ses-sources",
+                    "sliders",
+                    format!("来源设置 ({})", v.settings.enabled.len()),
+                    "管理本机 AI 会话来源目录与自动扫描",
+                    kit::ActionStyle::toggle(p.sources),
+                    |s, _, cx| {
+                        let p = &mut s.desk.agents_panel;
+                        p.sources = !p.sources;
+                        cx.notify()
+                    },
+                ))
+                .child(btn(cx, "ses-scan", "重新扫描", false, |s, _, cx| {
+                    s.agent_send(Command::Scan, cx)
+                })),
+        );
         if p.total > 0 || v.progress.is_some() {
             let msg = v
                 .progress
                 .as_ref()
                 .map(|x| {
                     format!(
-                        "{} {}/{}   请求 {} 次   已接收 {} 字",
+                        "{} {}/{} · 请求 {} 次 · 已接收 {} 字",
                         x.stage, x.part, x.parts, x.request, x.characters
                     )
                 })
                 .unwrap_or_default();
-            top = row()
-                .flex_wrap()
-                .child(label(format!(
-                    "第 {} 批   累计 {}/{}    {msg}    已耗时 {} 秒",
+            top = banner(
+                BadgeTone::Accent,
+                format!(
+                    "第 {} 批 · 累计 {}/{} · {msg} · 已耗时 {} 秒",
                     p.done / 200 + 1,
                     p.done,
                     p.total,
                     p.started.elapsed().as_secs()
-                )))
-                .child(
-                    div()
-                        .id("ses-stop")
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .focus_visible(|d| {
-                            d.border_2().border_color(gpui::rgb(kit::tokens().focus))
-                        })
-                        .px_3()
-                        .py_1()
-                        .rounded(kit::radius())
-                        .bg(rgb(kit::tokens().selected))
-                        .child(if p.cancel {
-                            "正在停止…"
-                        } else {
-                            "停止后续处理"
-                        })
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.desk.agents_panel.cancel = true;
-                            s.desk.agents_panel.queue.clear();
-                            cx.notify()
-                        })),
-                );
+                ),
+            )
+            .child(btn(
+                cx,
+                "ses-stop",
+                if p.cancel {
+                    "正在停止…"
+                } else {
+                    "停止后续处理"
+                },
+                false,
+                |s, _, cx| {
+                    s.desk.agents_panel.cancel = true;
+                    s.desk.agents_panel.queue.clear();
+                    cx.notify()
+                },
+            ));
         }
         let matched = v
             .tasks
@@ -1035,13 +1102,14 @@ impl Desktop {
                         .iter()
                         .filter_map(|&i| v.tasks.get(i))
                         .collect::<Vec<_>>();
-                    return s
-                        .agent_header(&filtered, &filtered[..loaded.min(filtered.len())], cx)
-                        .mb_3()
-                        .into_any_element();
+                    return full_cell(
+                        s.agent_header(&filtered, &filtered[..loaded.min(filtered.len())], cx)
+                            .mb_1(),
+                    )
+                    .into_any_element();
                 }
                 if i > loaded {
-                    return kit::more(
+                    return full_cell(kit::more(
                         cx,
                         "agents-more",
                         loaded,
@@ -1058,13 +1126,13 @@ impl Desktop {
                                 cx.notify()
                             }
                         },
-                    )
+                    ))
                     .into_any_element();
                 }
                 let Some(t) = v.tasks.get(matched[i - 1]) else {
-                    return div().into_any_element();
+                    return div().w_full().into_any_element();
                 };
-                s.agent_card(t, cx).mb_3().into_any_element()
+                full_cell(s.agent_card(t, cx)).into_any_element()
             });
         let selected = filtered
             .iter()
@@ -1079,42 +1147,54 @@ impl Desktop {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let mut bottom = col().gap_1().flex_none();
+        let mut bottom = col().gap_2().flex_none().w_full();
         if !selected.is_empty() || matches!(f.status, 5 | 6 | 9 | 1) {
-            let mut modes = row().flex_wrap().child(hint("模型处理方式"));
-            for (mode, text) in [
-                (Ingest::Auto, "智能私密自动入库"),
-                (Ingest::Manual, "人工审核"),
-                (Ingest::Summary, "仅生成摘要"),
-            ] {
-                modes = modes.child(small(
-                    cx,
-                    format!("ses-mode-{mode:?}"),
-                    text,
-                    p.mode == mode,
-                    move |s, _, cx| {
-                        s.desk.agents_panel.mode = mode;
-                        cx.notify()
-                    },
-                ))
-            }
-            modes = modes.child(small(
-                cx,
-                "ses-docs",
-                "单会话附加引用设计文档",
-                p.docs,
-                |s, _, cx| {
-                    let p = &mut s.desk.agents_panel;
-                    p.docs = !p.docs;
-                    cx.notify()
-                },
-            ));
-            bottom = bottom.child(modes)
+            let mode_idx = match p.mode {
+                Ingest::Auto => 0,
+                Ingest::Manual => 1,
+                Ingest::Summary => 2,
+                Ingest::Local => 0,
+            };
+            bottom = bottom.child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(hint("模型处理方式"))
+                    .child(segmented(
+                        cx,
+                        "ses-mode",
+                        ["智能私密自动入库", "人工审核", "仅生成摘要"],
+                        mode_idx,
+                        |s, i, _, cx| {
+                            s.desk.agents_panel.mode = match i {
+                                1 => Ingest::Manual,
+                                2 => Ingest::Summary,
+                                _ => Ingest::Auto,
+                            };
+                            cx.notify()
+                        },
+                    ))
+                    .child(checkbox(
+                        cx,
+                        "ses-docs",
+                        "单会话附加引用设计文档",
+                        p.docs,
+                        false,
+                        |s, next, _, cx| {
+                            s.desk.agents_panel.docs = next;
+                            cx.notify()
+                        },
+                    )),
+            );
         }
         if !selected.is_empty() {
             let mut batch = row()
                 .flex_wrap()
-                .child(badge(format!("已选 {} 个会话", selected.len())))
+                .gap_2()
+                .child(badge_tone(
+                    format!("已选 {} 个会话", selected.len()),
+                    BadgeTone::Accent,
+                ))
                 .child(small(cx, "ses-clear", "清空", false, |s, _, cx| {
                     s.desk.agents_panel.selected.clear();
                     cx.notify()
@@ -1151,7 +1231,8 @@ impl Desktop {
             let restricted = approved.iter().any(|t| t.private_only);
             let mut buttons = row()
                 .flex_wrap()
-                .child(badge(format!("已核实 {count} 条")))
+                .gap_2()
+                .child(badge_tone(format!("已核实 {count} 条"), BadgeTone::Success))
                 .child(small(
                     cx,
                     "ses-clear-checked",
@@ -1163,20 +1244,18 @@ impl Desktop {
                     },
                 ));
             if restricted {
-                buttons = buttons.child(hint("本批仅允许私密收录"))
+                buttons = buttons.child(hint("本批仅允许私密收录"));
             } else {
-                for (private, text) in [(true, "私密"), (false, "普通发布")] {
-                    buttons = buttons.child(small(
-                        cx,
-                        format!("ses-private-{private}"),
-                        text,
-                        p.private == private,
-                        move |s, _, cx| {
-                            s.desk.agents_panel.private = private;
-                            cx.notify()
-                        },
-                    ))
-                }
+                buttons = buttons.child(segmented(
+                    cx,
+                    "ses-private-mode",
+                    ["私密", "普通发布"],
+                    usize::from(!p.private),
+                    |s, i, _, cx| {
+                        s.desk.agents_panel.private = i == 0;
+                        cx.notify()
+                    },
+                ));
             }
             bottom = bottom.child(buttons.child(btn(
                 cx,
@@ -1186,7 +1265,12 @@ impl Desktop {
                 move |s, _, cx| s.agent_publish(approved.clone(), cx),
             )))
         }
-        stack().p_4().child(top).child(area).child(bottom)
+        stack()
+            .p_5()
+            .gap(kit::space(1.5))
+            .child(top)
+            .child(area)
+            .child(bottom)
     }
 }
 fn when(stamp: i64) -> String {
@@ -1219,5 +1303,3 @@ fn scope(items: &[Session]) -> String {
         if items.len() > 8 { "\n…" } else { "" }
     )
 }
-
-use gpui::component::scroll::ScrollableElement as _;

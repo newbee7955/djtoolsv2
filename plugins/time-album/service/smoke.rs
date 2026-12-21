@@ -32,8 +32,9 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
     else {
         bail!("missing Album AddLocalSource view")
     };
-    ensure!(view.total_photos == 2);
     ensure!(view.sources.len() == 1);
+    let view = wait_album_scan(&mut s)?;
+    ensure!(view.total_photos == 2);
 
     // Mock S3 connection + object scan + ListAllMyBuckets 403 fallback
     let mut jpeg_bytes = Vec::new();
@@ -69,9 +70,10 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
     ensure!(v2.s3_profiles.len() == 1);
     let s3_id = v2.s3_profiles[0].id.clone();
 
-    let Update::Album(v3) = s.apply(Op::Album(Box::new(AlbumOp::ConnectS3Source(s3_id))))? else {
+    let Update::Album(_) = s.apply(Op::Album(Box::new(AlbumOp::ConnectS3Source(s3_id))))? else {
         bail!("missing ConnectS3Source view")
     };
+    let v3 = wait_album_scan(&mut s)?;
     ensure!(v3.total_photos == 1);
 
     // Ensure AI consent disabled rejects remote AI analyze cleanly
@@ -84,4 +86,21 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
         .is_err());
 
     Ok(())
+}
+
+fn wait_album_scan(s: &mut Studio) -> Result<dj_studio::album::View> {
+    let start = std::time::Instant::now();
+    loop {
+        let Update::Album(v) = s.apply(Op::Album(Box::new(AlbumOp::Refresh)))? else {
+            bail!("missing Album Refresh view")
+        };
+        if !v.job.as_ref().is_some_and(|j| j.running) {
+            return Ok(*v);
+        }
+        ensure!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "album background scan timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
 }

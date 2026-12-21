@@ -142,6 +142,10 @@ pub struct Service {
     pub(crate) ai_answer: String,
     pub(crate) video_hits: Vec<VideoHit>,
     pub(crate) pipe: Arc<Mutex<Option<crate::progress::Pipe>>>,
+    pub(crate) source_offline: Arc<Mutex<std::collections::HashMap<String, bool>>>,
+    pub(crate) probing_sources: Arc<AtomicBool>,
+    pub(crate) last_probe: Mutex<Option<std::time::Instant>>,
+    pub(crate) active_job_id: Arc<AtomicU64>,
     pub(crate) job_cancel: Arc<AtomicBool>,
     pub(crate) job_pause: Arc<AtomicBool>,
     pub(crate) job_progress: Arc<Mutex<Option<JobProgress>>>,
@@ -192,6 +196,10 @@ impl Service {
             ai_answer: String::new(),
             video_hits: Vec::new(),
             pipe: Arc::new(Mutex::new(None)),
+            source_offline: Default::default(),
+            probing_sources: Arc::new(AtomicBool::new(false)),
+            last_probe: Mutex::new(None),
+            active_job_id: Arc::new(AtomicU64::new(0)),
             job_cancel: Arc::new(AtomicBool::new(false)),
             job_pause: Arc::new(AtomicBool::new(false)),
             job_progress: Arc::new(Mutex::new(None)),
@@ -199,6 +207,63 @@ impl Service {
             player: video_player::Player::new(),
             notice: String::new(),
         }
+    }
+
+    pub(crate) fn is_job_running(&self, kind: &str) -> bool {
+        self.job_progress
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|j| j.running && j.kind == kind))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn spawn_source_probe(&self) {
+        let should_probe = {
+            let mut last = self.last_probe.lock().unwrap();
+            let now = std::time::Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(15)) {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if !should_probe {
+            return;
+        }
+        if self
+            .probing_sources
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let root = self.root.clone();
+        let cache = self.source_offline.clone();
+        let probing = self.probing_sources.clone();
+        let pipe = self.pipe.clone();
+        let gen_ref = self.source_gen.clone();
+        std::thread::spawn(move || {
+            let sources = AlbumDb::open(&root)
+                .ok()
+                .and_then(|d| d.list_sources().ok())
+                .unwrap_or_default();
+            let mut changed = false;
+            for s in sources {
+                if s.kind != SourceKind::Local {
+                    continue;
+                }
+                let offline = !Path::new(&s.location).exists();
+                let mut map = cache.lock().unwrap();
+                if map.insert(s.id, offline).unwrap_or(false) != offline {
+                    changed = true;
+                }
+            }
+            probing.store(false, Ordering::Release);
+            if changed {
+                Self::emit(&pipe, Event::SearchReady(gen_ref.load(Ordering::Acquire)));
+            }
+        });
     }
 
     pub fn attach_pipe(&mut self, pipe: crate::progress::Pipe) {
@@ -314,7 +379,14 @@ pub(crate) fn build_view(
     db: &AlbumDb,
     prefs: &crate::prefs::Service,
 ) -> Result<View> {
-    let sources = db.list_sources()?;
+    let mut sources = db.list_sources()?;
+    if let Ok(cache) = svc.source_offline.lock() {
+        for s in &mut sources {
+            if s.kind == SourceKind::Local {
+                s.offline_cached = cache.get(&s.id).copied().unwrap_or(false);
+            }
+        }
+    }
     let active = svc
         .active_source_id
         .as_ref()

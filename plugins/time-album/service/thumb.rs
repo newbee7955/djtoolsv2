@@ -231,14 +231,44 @@ pub(crate) fn emit_original_async(svc: &Service, photo_id: i64, proxy: Option<St
         let valid =
             || gen_ref.load(Ordering::Acquire) == gen_now && epoch.load(Ordering::Acquire) == token;
         let Ok(db) = AlbumDb::open(&root) else {
+            if valid() {
+                Service::emit(
+                    &pipe,
+                    Event::OriginalReady {
+                        turns,
+                        photo_id,
+                        b64: String::new(),
+                    },
+                );
+            }
             return;
         };
         let Ok(Some((src_id, rel_key, _))) = db.photo_thumb_rel(photo_id) else {
+            if valid() {
+                Service::emit(
+                    &pipe,
+                    Event::OriginalReady {
+                        turns,
+                        photo_id,
+                        b64: String::new(),
+                    },
+                );
+            }
             return;
         };
         let Ok((bytes, _)) =
             load_photo_bytes(&db, s3_cfg.as_ref(), proxy.as_deref(), &src_id, &rel_key)
         else {
+            if valid() {
+                Service::emit(
+                    &pipe,
+                    Event::OriginalReady {
+                        turns,
+                        photo_id,
+                        b64: String::new(),
+                    },
+                );
+            }
             return;
         };
         let ex = exif::extract_from_bytes(&bytes, &rel_key);
@@ -246,6 +276,16 @@ pub(crate) fn emit_original_async(svc: &Service, photo_id: i64, proxy: Option<St
             return;
         }
         let Ok(dyn_img) = decode(&bytes) else {
+            if valid() {
+                Service::emit(
+                    &pipe,
+                    Event::OriginalReady {
+                        turns,
+                        photo_id,
+                        b64: String::new(),
+                    },
+                );
+            }
             return;
         };
         drop(bytes);
@@ -260,6 +300,16 @@ pub(crate) fn emit_original_async(svc: &Service, photo_id: i64, proxy: Option<St
             _ => oriented,
         };
         let Ok(jpeg) = fingerprint::make_thumbnail_jpeg(&oriented, 1920) else {
+            if valid() {
+                Service::emit(
+                    &pipe,
+                    Event::OriginalReady {
+                        turns,
+                        photo_id,
+                        b64: String::new(),
+                    },
+                );
+            }
             return;
         };
         if valid() {

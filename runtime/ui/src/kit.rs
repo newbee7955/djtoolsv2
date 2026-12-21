@@ -946,6 +946,68 @@ pub fn status(msg: impl Into<SharedString>, busy: bool, warning: bool) -> Div {
                 .text_color(gpui::rgb(color)),
         )
 }
+pub fn progress_bar(percent: Option<u8>) -> Div {
+    let t = tokens();
+    let track = div()
+        .relative()
+        .w_full()
+        .h(px(6.))
+        .rounded_full()
+        .bg(gpui::rgb(t.surface_subtle()))
+        .border_1()
+        .border_color(gpui::rgb(t.border_subtle()))
+        .overflow_hidden();
+    match percent {
+        Some(pct) => {
+            let ratio = (pct.min(100) as f32) / 100.0;
+            track.child(
+                div()
+                    .h_full()
+                    .w(relative(ratio))
+                    .rounded_full()
+                    .bg(gpui::rgb(t.accent)),
+            )
+        }
+        None => track.child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(0.15))
+                .w(relative(0.4))
+                .rounded_full()
+                .bg(gpui::rgb(mix(t.accent, t.panel, 25))),
+        ),
+    }
+}
+pub fn busy_banner(msg: impl Into<SharedString>, percent: Option<u8>) -> Div {
+    let t = tokens();
+    col()
+        .flex_none()
+        .gap(space(0.6))
+        .px(space(1.5))
+        .py(space(1.))
+        .min_w(px(260.))
+        .max_w(px(520.))
+        .rounded(radius())
+        .bg(gpui::rgb(t.panel))
+        .border_1()
+        .border_color(gpui::rgb(mix(t.border, t.accent, 45)))
+        .shadow_md()
+        .child(
+            row()
+                .gap(space(1.))
+                .child(glyph("loader", t.accent, 15.))
+                .child(
+                    label(msg)
+                        .flex_1()
+                        .line_clamp(2)
+                        .text_color(gpui::rgb(t.text)),
+                )
+                .when_some(percent, |d, pct| d.child(badge(format!("{pct}%")))),
+        )
+        .child(progress_bar(percent))
+}
 pub fn empty(msg: impl Into<SharedString>, busy: bool) -> Div {
     col()
         .items_center()

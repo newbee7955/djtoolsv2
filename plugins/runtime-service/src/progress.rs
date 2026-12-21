@@ -60,7 +60,23 @@ pub fn report(part: &str) {
         if let Some(a) = active.as_ref() {
             let _ = dj_studio::write(
                 &mut *a.sink.lock().unwrap(),
-                &Server::Progress(part.to_owned()),
+                &Server::Status {
+                    message: part.to_owned(),
+                    percent: None,
+                },
+            );
+        }
+    });
+}
+pub fn report_progress(message: impl Into<String>, percent: u8) {
+    ACTIVE.with_borrow(|active| {
+        if let Some(a) = active.as_ref() {
+            let _ = dj_studio::write(
+                &mut *a.sink.lock().unwrap(),
+                &Server::Status {
+                    message: message.into(),
+                    percent: Some(percent.min(100)),
+                },
             );
         }
     });

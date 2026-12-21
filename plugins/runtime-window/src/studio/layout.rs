@@ -339,9 +339,56 @@ impl Desktop {
                 }
             }))
             .child(header)
-            .child(content)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(content)
+                    .when(self.busy && self.desk.busy_visible, |v| {
+                        let banner = kit::busy_banner(notice.clone(), self.desk.busy_percent);
+                        v.child(
+                            div()
+                                .absolute()
+                                .top(kit::space(1.5))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .px_4()
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(banner)
+                                        .when(self.desk.cancellable, |r| {
+                                            r.child(
+                                                kit::control(
+                                                    "cancel-op-top",
+                                                    "停止",
+                                                    kit::Kind::Button,
+                                                )
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    let _ = s.tx.send(Client::Cancel);
+                                                    s.notice = "正在取消…".into();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            )
             .child(
                 kit::status(notice, self.busy, self.warning)
+                    .when_some(
+                        self.busy
+                            .then_some(self.desk.busy_percent)
+                            .flatten(),
+                        |v, pct| v.child(badge(format!("{pct}%"))),
+                    )
                     .when(self.desk.cancellable && self.busy, |v| {
                         v.child(
                             kit::control("cancel-op", "停止", kit::Kind::Button).on_click(

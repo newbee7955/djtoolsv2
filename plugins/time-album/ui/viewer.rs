@@ -38,6 +38,8 @@ impl Desktop {
         let thumbnail = (p.turns == 0)
             .then(|| p.thumbs.get(&(card_info.source_id.clone(), pid)).cloned())
             .flatten();
+        let has_preview = thumbnail.is_some() || p.original_img.is_some();
+        let waiting_original = p.original_img.is_none() && !p.original_failed;
         let preview = thumbnail.into_iter().chain(p.original_img.clone());
 
         // Find prev / next IDs inside active timeline sections
@@ -223,7 +225,50 @@ impl Desktop {
                                         }
                                     }))
                                     .children(preview.map(|im|div().absolute().inset_0().left(px(dx)).top(px(dy)).right(px(-dx)).bottom(px(-dy))
-                                        .child(img(im).absolute().left(relative((1.-scale)/2.)).top(relative((1.-scale)/2.)).w(relative(scale)).h(relative(scale)).object_fit(ObjectFit::Contain)))),
+                                        .child(img(im).absolute().left(relative((1.-scale)/2.)).top(relative((1.-scale)/2.)).w(relative(scale)).h(relative(scale)).object_fit(ObjectFit::Contain))))
+                                    .when(!has_preview && waiting_original, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(kit::empty("正在加载原图…", true)),
+                                        )
+                                    })
+                                    .when(!has_preview && p.original_failed, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(kit::empty(
+                                                    "原图加载失败，请检查来源连接或目录是否可访问",
+                                                    false,
+                                                )),
+                                        )
+                                    })
+                                    .when(has_preview && waiting_original, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(kit::space(1.))
+                                                .right(kit::space(1.))
+                                                .child(badge("原图加载中…")),
+                                        )
+                                    })
+                                    .when(has_preview && p.original_failed, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(kit::space(1.))
+                                                .right(kit::space(1.))
+                                                .child(badge_tone("原图加载失败", BadgeTone::Warning)),
+                                        )
+                                    }),
                             ),
                     )
                     .when(!p.slideshow,|d|d.child(
