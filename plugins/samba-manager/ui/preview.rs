@@ -170,6 +170,21 @@ impl Desktop {
         let pid = self.desk.smb.active_profile_id.clone().unwrap_or_default();
         let path = ip.path.clone();
 
+        let p = &self.desk.smb_panel;
+        let picture = if p.picture_error.is_some() {
+            None
+        } else {
+            p.preview_image
+                .clone()
+                .or_else(|| p.thumbs.get(&ip.path).cloned())
+        };
+        let loading = p.preview_image.is_none() && p.picture_error.is_none();
+        let retry = ip.clone();
+        let message = match p.picture_percent {
+            Some(100) => "正在解码图片…",
+            Some(_) => "正在读取原图…",
+            None => "正在连接共享目录…",
+        };
         div()
             .absolute()
             .inset_0()
@@ -181,7 +196,9 @@ impl Desktop {
             .child(
                 card()
                     .w(px(780.))
+                    .max_w_full()
                     .h(px(560.))
+                    .max_h_full()
                     .gap_3()
                     .child(
                         row()
@@ -230,10 +247,40 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when_some(self.desk.smb_panel.preview_image.clone(), |d, image| {
+                            .overflow_hidden()
+                            .when_some(picture, |d, image| {
                                 d.child(img(image).w_full().h_full().object_fit(ObjectFit::Contain))
+                            })
+                            .when_some(p.picture_error.clone(), |d, reason| {
+                                d.child(col().gap_3().items_center().child(hint(reason)).child(
+                                    btn(
+                                        cx,
+                                        "smb-preview-retry",
+                                        "重新加载",
+                                        true,
+                                        move |s, _, cx| {
+                                            s.smb_open_picture(retry.clone(), cx);
+                                        },
+                                    ),
+                                ))
                             }),
-                    ),
+                    )
+                    .when(loading, |d| {
+                        d.child(
+                            col()
+                                .gap_1()
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .child(kit::glyph("loader", kit::tokens().accent, 15.))
+                                        .child(hint(message))
+                                        .when_some(p.picture_percent, |r, percent| {
+                                            r.child(badge(format!("{percent}%")))
+                                        }),
+                                )
+                                .child(kit::progress_bar(p.picture_percent)),
+                        )
+                    }),
             )
     }
 

@@ -163,7 +163,6 @@ pub struct View {
     pub profile_saved: bool,
     pub test_report: Option<(bool, String)>,
     pub text_preview: Option<TextPreview>,
-    pub image_preview: Option<ImagePreview>,
     pub video_info: Option<VideoInfo>,
     pub download_dir: String,
     pub notice: String,
@@ -227,7 +226,12 @@ pub enum Op {
     },
     PreviewImage {
         profile_id: String,
-        path: String,
+        dir_gen: u64,
+        id: u64,
+        item: ThumbRequestItem,
+    },
+    CancelImage {
+        id: u64,
     },
     OpenVideo {
         profile_id: String,
@@ -272,6 +276,16 @@ pub enum Op {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Transfer(TransferTask),
+    ImageProgress {
+        id: u64,
+        dir_gen: u64,
+        percent: u8,
+    },
+    ImageReady {
+        id: u64,
+        dir_gen: u64,
+        result: std::result::Result<ImagePreview, String>,
+    },
     Thumbnail {
         dir_gen: u64,
         profile_id: String,

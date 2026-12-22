@@ -516,7 +516,7 @@ impl Desktop {
         let panel = &self.desk.prefs_panel;
         block("从可信来源下载", "提供独立版 ffmpeg.exe 的 HTTPS 直链和 SHA-256。校验成功后保存在当前配置，程序不会自动运行。")
             .child(row().child(btn(cx,"ff-official","从 ffmpeg-static 安装",true,|s,_,cx|{
-                s.confirm("从 GitHub 的 eugeneware/ffmpeg-static 项目获取最新正式版，下载 Windows x64 组件？将访问 api.github.com、github.com 和 release-assets.githubusercontent.com。核对发布摘要及程序格式后设为当前组件，不会自动执行。",cx,|s,_,cx|submit(s,P::OfficialMedia,cx))
+                s.confirm("从 GitHub 的 eugeneware/ffmpeg-static 项目下载 Windows x64 组件？优先使用最新正式版，发布接口不可用时使用预先核验的 b6.1.1。将访问 api.github.com、github.com 和 release-assets.githubusercontent.com。核对发布摘要及程序格式后设为当前组件，不会自动执行。",cx,|s,_,cx|submit(s,P::OfficialMedia,cx))
             })))
             .child(hint("也可指定独立版直链及已知摘要"))
             .child(kit::input(&panel.media_url))

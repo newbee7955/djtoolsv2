@@ -1072,7 +1072,9 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
                 );
             } else {
                 let count = ui.market.queued() + usize::from(ui.market.installing.is_some());
-                let name = if count > 0 {
+                let name = if !ui.market.failed.is_empty() {
+                    format!("失败 ({})", ui.market.failed.len())
+                } else if count > 0 {
                     format!("下载 ({count})")
                 } else {
                     "下载管理".to_owned()
@@ -1084,12 +1086,12 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
                 let y = height - p(43);
                 if !ui.market.syncing() && ui.market.installing.is_none() && ui.market.queued() > 0
                 {
-                    let label = if !ui.market.paused {
-                        "暂停"
-                    } else if ui.market.failure.is_some() {
+                    let label = if ui.market.queue.is_empty() {
                         "重试"
-                    } else {
+                    } else if ui.market.paused {
                         "继续"
+                    } else {
+                        "暂停"
                     };
                     put(PAUSE, label, rect(right - p(154), y, p(72), h));
                 }
@@ -1188,7 +1190,9 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
             };
             add(ROW_MENU, "更多操作", 36);
             if row.remote.is_some() && ui.market.pending(&row.app.id) {
-                let label = if ui
+                let label = if ui.market.is_failed(&row.app.id) {
+                    "重新下载".into()
+                } else if ui
                     .market
                     .installing
                     .as_ref()
@@ -1202,11 +1206,7 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
                     .is_some_and(|o| o.app.id == row.app.id)
                 {
                     if ui.market.paused {
-                        if ui.market.failure.is_some() {
-                            "待重试".into()
-                        } else {
-                            "已暂停".into()
-                        }
+                        "已暂停".into()
                     } else {
                         format!("下载 {}%", ui.market.percent)
                     }
@@ -1306,7 +1306,7 @@ const DISMISS: usize = 273;
 const CONTENT: i32 = 274;
 struct Prompt<'a> {
     title: &'a str,
-    ask: bool,
+    action: Option<&'a str>,
     result: Cell<Option<bool>>,
 }
 unsafe extern "system" fn dialog(w: HWND, m: u32, p: usize, l: isize) -> isize {
@@ -1344,8 +1344,16 @@ unsafe extern "system" fn dialog(w: HWND, m: u32, p: usize, l: isize) -> isize {
             icon(
                 dc,
                 rect(u(22), u(21), u(22), u(22)),
-                if state.ask { "info" } else { "alert" },
-                if state.ask { t.accent } else { t.danger },
+                if state.action.is_some() {
+                    "info"
+                } else {
+                    "alert"
+                },
+                if state.action.is_some() {
+                    t.accent
+                } else {
+                    t.danger
+                },
             );
             pen.text(
                 state.title,
@@ -1359,7 +1367,9 @@ unsafe extern "system" fn dialog(w: HWND, m: u32, p: usize, l: isize) -> isize {
             EndPaint(w, &ps);
         }
         WM_COMMAND if p & 65535 == ACCEPT || p & 65535 == DISMISS => {
-            state.result.set(Some(state.ask && (p & 65535) == ACCEPT));
+            state
+                .result
+                .set(Some(state.action.is_some() && (p & 65535) == ACCEPT));
         }
         WM_CLOSE => state.result.set(Some(false)),
         WM_DPICHANGED => {
@@ -1373,7 +1383,7 @@ unsafe extern "system" fn dialog(w: HWND, m: u32, p: usize, l: isize) -> isize {
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            arrange_dialog(w, state.ask);
+            arrange_dialog(w, state.action);
         }
         WM_NCDESTROY => {
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
@@ -1383,7 +1393,8 @@ unsafe extern "system" fn dialog(w: HWND, m: u32, p: usize, l: isize) -> isize {
     }
     0
 }
-unsafe fn arrange_dialog(w: HWND, ask: bool) {
+unsafe fn arrange_dialog(w: HWND, action: Option<&str>) {
+    let ask = action.is_some();
     let r = client(w);
     let u = |n| px(w, n);
     let body = GetDlgItem(w, CONTENT);
@@ -1393,21 +1404,45 @@ unsafe fn arrange_dialog(w: HWND, ask: bool) {
         position(body, rect(u(22), u(62), r.right - u(44), r.bottom - u(142)));
     }
     let y = r.bottom - u(50);
-    if ask {
-        button(w, ACCEPT, "确认", rect(r.right - u(115), y, u(93), u(36)));
+    let width = if action.is_some_and(|s| s.chars().count() > 3) {
+        132
+    } else {
+        93
+    };
+    if let Some(label) = action {
+        button(
+            w,
+            ACCEPT,
+            label,
+            rect(r.right - u(22 + width), y, u(width), u(36)),
+        );
     }
     button(
         w,
         DISMISS,
         if ask { "取消" } else { "关闭" },
-        rect(r.right - u(if ask { 218 } else { 115 }), y, u(93), u(36)),
+        rect(
+            r.right - u(if ask { 125 + width } else { 115 }),
+            y,
+            u(93),
+            u(36),
+        ),
     );
 }
 pub(super) unsafe fn prompt(owner: HWND, title: &str, message: &str, ask: bool) -> bool {
+    prompt_action(owner, title, message, ask.then_some("确认"))
+}
+pub(super) unsafe fn prompt_action(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    action: Option<&str>,
+) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
+    let ask = action.is_some();
     let state = Prompt {
         title,
-        ask,
+        action,
         result: Cell::new(None),
     };
     let name = wide("Doujiao2.Prompt");
@@ -1474,7 +1509,7 @@ pub(super) unsafe fn prompt(owner: HWND, title: &str, message: &str, ask: bool) 
         super::alert(message);
         return false;
     }
-    arrange_dialog(w, ask);
+    arrange_dialog(w, action);
     let old = GetFocus();
     EnableWindow(owner, 0);
     ShowWindow(w, SW_SHOW);

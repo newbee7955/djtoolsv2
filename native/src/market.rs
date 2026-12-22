@@ -20,7 +20,9 @@ pub(super) struct Market {
     active: Option<Transfer>,
     pub paused: bool,
     pub percent: u8,
-    pub failure: Option<String>,
+    pub failed: Vec<(Offer, String)>,
+    cleanup: Vec<Offer>,
+    sync_error: Option<String>,
     pub installing: Option<Offer>,
     pub quitting: bool,
 }
@@ -34,11 +36,24 @@ impl Market {
         self.active.is_some() || self.installing.is_some()
     }
     pub fn pending(&self, id: &str) -> bool {
-        self.queue.iter().any(|o| o.app.id == id)
+        self.is_failed(id)
+            || self.queue.iter().any(|o| o.app.id == id)
             || self.installing.as_ref().is_some_and(|o| o.app.id == id)
     }
     pub fn queued(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + self.failed.len()
+    }
+    pub fn is_failed(&self, id: &str) -> bool {
+        self.failed.iter().any(|(offer, _)| offer.app.id == id)
+    }
+    pub fn retry(&mut self, only: Option<&str>) {
+        for (offer, reason) in std::mem::take(&mut self.failed) {
+            if only.is_none_or(|id| offer.app.id == id) {
+                self.queue.push_back(offer);
+            } else {
+                self.failed.push((offer, reason));
+            }
+        }
     }
     pub fn syncing(&self) -> bool {
         self.active.as_ref().is_some_and(|x| x.offer.is_none())
@@ -58,33 +73,78 @@ impl Drop for Market {
     }
 }
 impl Manager {
-    fn discard_download(&self, offer: &Offer) {
+    fn clean_cancelled(&mut self) {
         let dir = catalog::directory(&self.root);
         if let Ok(_guard) = catalog::transfer_lock(&dir) {
-            let _ = std::fs::remove_file(dir.join(format!("{}.part", offer.sha256)));
+            for offer in self.market.cleanup.drain(..) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.part", offer.sha256)));
+            }
         }
     }
-    pub(super) fn show_queue(&self) {
-        let mut rows = vec![self.note.clone()];
+    pub(super) fn retry_downloads(&mut self, only: Option<&str>) {
+        self.market.retry(only);
+        self.note = if self.market.paused {
+            "已加入重试队列，点击继续恢复下载"
+        } else {
+            "已加入重试队列，将尝试从上次中断处继续"
+        }
+        .into();
+        self.layout(false);
+    }
+    pub(super) fn show_queue(&mut self) {
+        let mut rows = Vec::new();
+        let retry = !self.market.failed.is_empty();
+        if retry {
+            rows.push(format!(
+                "{} 项未完成，可在插件列表中单独重新下载。",
+                self.market.failed.len()
+            ));
+            for (offer, reason) in &self.market.failed {
+                rows.push(format!("{} · {}", offer.app.title, reason));
+            }
+        }
         if let Some(o) = &self.market.installing {
             rows.push(format!("安装中 · {}", o.app.title));
         }
         for (i, o) in self.market.queue.iter().enumerate() {
+            let status = if self.market.paused {
+                "已暂停".into()
+            } else if i == 0 && self.market.active.is_some() {
+                format!("下载 {}%", self.market.percent)
+            } else {
+                "等待中".into()
+            };
             rows.push(format!(
-                "{}.  {}   {}   {:.1} MiB",
-                i + 1,
+                "{status} · {}  {}  {:.1} MiB",
                 o.app.title,
                 o.app.version,
                 o.size as f64 / 1048576.
             ));
         }
-        if let Some(reason) = &self.market.failure {
-            if reason != &self.note {
-                rows.push(reason.clone());
-            }
+        if !self.market.queue.is_empty() {
+            rows.push("临时网络错误将自动重试 2 次，失败后继续下一项。".into());
+        } else if let Some(reason) = &self.market.sync_error {
+            rows.push(reason.clone());
         }
-        unsafe {
-            paint::prompt(self.w, "下载管理", &rows.join("\n"), false);
+        if rows.is_empty() {
+            rows.push(
+                if self.market.syncing() {
+                    "正在同步插件目录…"
+                } else {
+                    "暂无下载任务"
+                }
+                .into(),
+            );
+        }
+        if unsafe {
+            paint::prompt_action(
+                self.w,
+                "下载管理",
+                &rows.join("\n\n"),
+                retry.then_some("重试失败项"),
+            )
+        } {
+            self.retry_downloads(None);
         }
     }
     pub(super) fn merge_offers(
@@ -149,11 +209,11 @@ impl Manager {
     }
     pub(super) fn sync_market(&mut self) -> Result<()> {
         ensure!(
-            !self.market.busy() && self.market.queue.is_empty() && self.job.is_none(),
+            !self.market.busy() && self.market.queued() == 0 && self.job.is_none(),
             "请先完成或取消当前任务"
         );
         self.market.enabled = true;
-        self.market.failure = None;
+        self.market.sync_error = None;
         self.market.picked.clear();
         self.transfer(None);
         Ok(())
@@ -206,6 +266,10 @@ impl Manager {
                     .collect();
                 return self.add_offers(items);
             }
+            PAUSE if self.market.queue.is_empty() && !self.market.failed.is_empty() => {
+                self.retry_downloads(None);
+                return Ok(());
+            }
             PAUSE
                 if self.market.installing.is_none()
                     && !self.market.queue.is_empty()
@@ -213,7 +277,7 @@ impl Manager {
             {
                 if self.market.paused {
                     self.market.paused = false;
-                    self.market.failure = None;
+                    self.market.sync_error = None;
                     self.note = "正在恢复下载…".into();
                 } else {
                     self.market.paused = true;
@@ -223,15 +287,16 @@ impl Manager {
             }
             STOP_DOWNLOAD => {
                 self.market.stop();
+                self.market.cleanup.extend(self.market.queue.drain(..));
+                self.market
+                    .cleanup
+                    .extend(self.market.failed.drain(..).map(|(offer, _)| offer));
                 if self.market.active.is_none() {
-                    if let Some(offer) = self.market.queue.front() {
-                        self.discard_download(offer);
-                    }
+                    self.clean_cancelled();
                 }
-                self.market.queue.clear();
                 self.market.percent = 0;
                 self.market.paused = false;
-                self.market.failure = None;
+                self.market.sync_error = None;
                 self.note = if self.market.installing.is_some() {
                     "当前插件正在安装，已取消其余任务"
                 } else {
@@ -299,9 +364,7 @@ impl Manager {
             }
         };
         if task.stop.load(Ordering::Acquire) {
-            if let Some(offer) = task.offer.filter(|o| !self.market.pending(&o.app.id)) {
-                self.discard_download(&offer);
-            }
+            self.clean_cancelled();
             self.layout(false);
             return Ok(());
         }
@@ -310,7 +373,7 @@ impl Manager {
                 self.refresh()?;
                 if let Err(e) = reply {
                     self.note = format!("目录同步失败，保留本地目录 · {e}");
-                    self.market.failure = Some(self.note.clone());
+                    self.market.sync_error = Some(self.note.clone());
                 } else {
                     self.note = "目录已是最新，选择插件即可安装".into();
                 }
@@ -337,9 +400,10 @@ impl Manager {
                 self.note = "正在验证插件并安装，请稍候…".into();
             }
             (Some(o), Err(e)) => {
-                self.market.paused = true;
+                self.market.queue.pop_front();
+                self.market.percent = 0;
                 self.note = format!("{} · {e}", o.app.title);
-                self.market.failure = Some(self.note.clone());
+                self.market.failed.push((o, e.to_string()));
             }
             _ => bail!("插件下载未完成"),
         }

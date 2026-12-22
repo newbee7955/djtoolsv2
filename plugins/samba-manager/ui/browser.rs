@@ -228,6 +228,10 @@ impl Desktop {
     }
 
     fn on_entry_click(&mut self, pid: String, ent: SambaEntry, cx: &mut Ctx) {
+        if !ent.is_dir && is_image_ext(&ent.ext) {
+            self.smb_open_picture(ent, cx);
+            return;
+        }
         if self.busy {
             return;
         }
@@ -244,14 +248,6 @@ impl Desktop {
         } else if is_text_ext(&ent.ext) {
             self.smb_dispatch(
                 SmbOp::PreviewText {
-                    profile_id: pid,
-                    path: ent.path,
-                },
-                cx,
-            );
-        } else if is_image_ext(&ent.ext) {
-            self.smb_dispatch(
-                SmbOp::PreviewImage {
                     profile_id: pid,
                     path: ent.path,
                 },
@@ -891,7 +887,10 @@ impl Desktop {
             .child(toolbar)
             .child(action_bar)
             .when(p.missing_ffmpeg, |d| {
-                d.child(hint("视频缩略图需要 FFmpeg。请在应用设置中校验组件后刷新目录。").px_3())
+                d.child(
+                    hint("部分视频无法生成缩略图。请在应用设置中安装或校验 FFmpeg，再刷新目录。")
+                        .px_3(),
+                )
             })
             .child(body)
             .when(smb.more_entries && !p.hidden, |d| {

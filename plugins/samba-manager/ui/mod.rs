@@ -44,7 +44,11 @@ pub(crate) struct Panel {
     // Preview state
     text_area: Option<Entity<TextareaState>>,
     text: Option<api::TextPreview>,
-    picture: Option<api::ImagePreview>,
+    picture: Option<SambaEntry>,
+    picture_seq: u64,
+    reading: Option<u64>,
+    picture_percent: Option<u8>,
+    picture_error: Option<String>,
     entries: Vec<SambaEntry>,
     order: std::cell::RefCell<browser::Order>,
     scroll: UniformListScrollHandle,
@@ -154,6 +158,10 @@ impl Panel {
             text_area: None,
             text: None,
             picture: None,
+            picture_seq: 0,
+            reading: None,
+            picture_percent: None,
+            picture_error: None,
             entries: Vec::new(),
             order: Default::default(),
             scroll: Default::default(),
@@ -303,6 +311,58 @@ impl Desktop {
             p.standby.resume(&mut p.thumbs, 240 * 180 * 4, cx);
             cx.notify();
         }
+        self.smb_update_picture(cx);
+    }
+
+    fn smb_open_picture(&mut self, entry: SambaEntry, cx: &mut Ctx) {
+        let p = &mut self.desk.smb_panel;
+        p.picture = Some(entry);
+        p.picture_percent = None;
+        p.picture_error = None;
+        kit::release_image(&mut p.preview_image, cx);
+        self.smb_update_picture(cx);
+        cx.notify();
+    }
+
+    // The modal is local state. Only the request waits for any preceding
+    // thumbnail acknowledgement, and closing it invalidates late replies.
+    fn smb_update_picture(&mut self, cx: &mut Ctx) {
+        if self.busy {
+            return;
+        }
+        let p = &mut self.desk.smb_panel;
+        if p.hidden || p.picture.is_none() {
+            if let Some(id) = p.reading.take() {
+                p.picture_percent = None;
+                self.smb_dispatch(SmbOp::CancelImage { id }, cx);
+            }
+            return;
+        }
+        if p.reading.is_some() || p.preview_image.is_some() || p.picture_error.is_some() {
+            return;
+        }
+        let Some(profile_id) = self.desk.smb.active_profile_id.clone() else {
+            return;
+        };
+        let ent = p.picture.as_ref().unwrap();
+        let item = api::ThumbRequestItem {
+            path: ent.path.clone(),
+            ext: ent.ext.clone(),
+            size: ent.size,
+            mtime_ms: ent.mtime_ms,
+        };
+        p.picture_seq = p.picture_seq.wrapping_add(1).max(1);
+        let id = p.picture_seq;
+        p.reading = Some(id);
+        self.smb_dispatch(
+            SmbOp::PreviewImage {
+                profile_id,
+                id,
+                dir_gen: self.desk.smb.dir_gen,
+                item,
+            },
+            cx,
+        );
     }
 
     fn smb_close_preview(&mut self, cx: &mut Ctx) {
@@ -310,7 +370,9 @@ impl Desktop {
         p.text_area = None;
         p.text = None;
         p.picture = None;
+        p.picture_error = None;
         kit::release_image(&mut p.preview_image, cx);
+        self.smb_update_picture(cx);
         cx.notify();
     }
 
@@ -323,6 +385,11 @@ impl Desktop {
     }
 
     pub(crate) fn samba_failed(&mut self) {
+        let p = &mut self.desk.smb_panel;
+        if p.picture.is_some() && p.preview_image.is_none() && p.reading.is_some() {
+            p.reading = None;
+            p.picture_error = Some("图片请求失败，请重试或刷新目录".into());
+        }
         if matches!(self.desk.smb.conn_status, ConnStatus::Connecting) {
             self.desk.smb.conn_status = ConnStatus::Error("连接失败".into());
         }
@@ -418,6 +485,8 @@ impl Desktop {
             p.order.take();
             p.scroll = Default::default();
             p.picture = None;
+            p.reading = None;
+            p.picture_error = None;
             p.text = None;
             p.text_area = None;
             kit::release_image(&mut p.preview_image, cx);
@@ -436,18 +505,6 @@ impl Desktop {
             area.update(cx, |ta, cx| ta.set_value(content, w, cx));
             p.text_area = Some(area);
             p.text = Some(tp);
-        }
-        if let Some(mut ip) = smb.image_preview.take() {
-            kit::release_image(&mut p.preview_image, cx);
-            if let Ok(bytes) = STANDARD.decode(std::mem::take(&mut ip.data_b64)) {
-                let fmt = if ip.is_png {
-                    ImageFormat::Png
-                } else {
-                    ImageFormat::Jpeg
-                };
-                p.preview_image = Some(Arc::new(Image::from_bytes(fmt, bytes)));
-                p.picture = Some(ip);
-            }
         }
 
         let mut autoplay = false;
@@ -485,6 +542,7 @@ impl Desktop {
                 cx,
             );
         }
+        self.smb_update_picture(cx);
         cx.notify();
     }
 
@@ -514,6 +572,51 @@ impl Desktop {
                             cx,
                         );
                     }
+                }
+            }
+            SmbEvent::ImageProgress {
+                id,
+                dir_gen,
+                percent,
+            } => {
+                let p = &mut self.desk.smb_panel;
+                if dir_gen != self.desk.smb.dir_gen
+                    || p.reading != Some(id)
+                    || p.picture.is_none()
+                    || p.hidden
+                {
+                    return;
+                }
+                p.picture_percent = Some(percent.min(100));
+            }
+            SmbEvent::ImageReady {
+                id,
+                dir_gen,
+                result,
+            } => {
+                let p = &mut self.desk.smb_panel;
+                if dir_gen != self.desk.smb.dir_gen
+                    || p.reading != Some(id)
+                    || p.picture.is_none()
+                    || p.hidden
+                {
+                    return;
+                }
+                p.reading = None;
+                p.picture_percent = None;
+                match result.and_then(|ip| {
+                    let fmt = if ip.is_png {
+                        ImageFormat::Png
+                    } else {
+                        ImageFormat::Jpeg
+                    };
+                    STANDARD
+                        .decode(ip.data_b64)
+                        .map(|bytes| Arc::new(Image::from_bytes(fmt, bytes)))
+                        .map_err(|_| "预览图片数据不完整，请重试".to_owned())
+                }) {
+                    Ok(image) => p.preview_image = Some(image),
+                    Err(message) => p.picture_error = Some(message),
                 }
             }
             SmbEvent::Thumbnail {

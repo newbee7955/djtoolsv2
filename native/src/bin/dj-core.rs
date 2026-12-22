@@ -18,6 +18,38 @@ fn wide(s: &str) -> Vec<u16> {
 fn find(name: &str) -> HWND {
     unsafe { FindWindowW(wide(name).as_ptr(), std::ptr::null()) }
 }
+// Use only the versions shipped for known built-ins. Never adopt an
+// arbitrary upgrade candidate from the external plugin catalog.
+fn bundled(id: &str) -> &'static str {
+    match id {
+        "markdown-editor" | "remote-assist" | "clipboard-history" | "video-downloader"
+        | "knowledge-base" | "object-storage" | "file-workspace" | "time-album"
+        | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer" | "screen-recorder"
+        | "dev-toys" => "2.10.1",
+        "samba-manager" => "2.10.2",
+        "settings" => "2.10.3",
+        _ => "",
+    }
+}
+
+#[test]
+fn offline_upgrade_versions_match_signed_package_sources() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");
+    let mut checked = 0;
+    for folder in std::fs::read_dir(root).unwrap() {
+        let file = folder.unwrap().path().join("app.json");
+        if file.is_file() {
+            let app: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let id = app["id"].as_str().unwrap();
+            assert_eq!(bundled(id), app["version"].as_str().unwrap(), "{id}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 16);
+    assert_eq!(bundled("external"), "");
+}
+
 struct Host {
     profile: String,
     store: Store,
@@ -252,16 +284,6 @@ impl Host {
             }
             return Ok(());
         }
-        // Use only the versions shipped for known built-ins. Never adopt an
-        // arbitrary upgrade candidate from the external plugin catalog.
-        let bundled = |id: &str| match id {
-            "samba-manager" | "markdown-editor" | "remote-assist" | "clipboard-history"
-            | "video-downloader" | "knowledge-base" | "object-storage" | "file-workspace"
-            | "time-album" | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer"
-            | "screen-recorder" | "dev-toys" => "2.10.1",
-            "settings" => "2.10.2",
-            _ => "",
-        };
         let upgrade = |s: &dj_native::Slot| {
             let Ok(current) = semver::Version::parse(&s.current.version) else {
                 return false;

@@ -65,6 +65,35 @@ fn start(code: u16, range: Option<&str>, offset: u64, total: u64) -> Result<u64>
     Ok(offset)
 }
 
+// Only temporary failures while acquiring bytes are retryable. Validation,
+// staging and installation errors must go straight back to the user.
+#[derive(Debug)]
+struct Transient(&'static str);
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+fn network_error(e: ureq::Error) -> anyhow::Error {
+    match e {
+        ureq::Error::StatusCode(408 | 429 | 500..=599)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::Io(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::BodyStalled
+        | ureq::Error::ConnectProxyFailed(_) => {
+            Transient("连接中断或服务暂不可用，请检查网络和代理").into()
+        }
+        ureq::Error::StatusCode(code) => {
+            anyhow::anyhow!("下载请求返回 HTTP {code}，请检查代理或同步目录")
+        }
+        _ => anyhow::anyhow!("无法建立可信下载连接，请检查网络、证书和代理"),
+    }
+}
+
 struct Client {
     base: Url,
     agent: ureq::Agent,
@@ -85,9 +114,7 @@ impl Client {
             if offset > 0 {
                 request = request.header("Range", format!("bytes={offset}-"));
             }
-            let response = request
-                .call()
-                .map_err(|_| anyhow::anyhow!("下载失败，请检查网络、代理及发布文件"))?;
+            let response = request.call().map_err(network_error)?;
             let code = response.status().as_u16();
             if matches!(code, 301 | 302 | 303 | 307 | 308) {
                 let location = response
@@ -135,6 +162,23 @@ impl Client {
     }
     fn download(&self, dir: &Path, offer: &Offer, out: &Path) -> Result<()> {
         let _lock = catalog::transfer_lock(dir)?;
+        for delay in [1, 3] {
+            match self.attempt(dir, offer, out) {
+                Err(e) if e.is::<Transient>() => {
+                    std::thread::sleep(std::time::Duration::from_secs(delay))
+                }
+                other => return other,
+            }
+        }
+        self.attempt(dir, offer, out).map_err(|e| {
+            if e.is::<Transient>() {
+                e.context("已自动重试 2 次，仍未下载完成")
+            } else {
+                e
+            }
+        })
+    }
+    fn attempt(&self, dir: &Path, offer: &Offer, out: &Path) -> Result<()> {
         let path = dir.join(format!("{}.part", offer.sha256));
         // Replace rather than truncate an existing path. Revalidate the whole archive before decoding.
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -152,9 +196,23 @@ impl Client {
                 file.set_len(0)?;
                 file.rewind()?;
             }
-            let copied = io::copy(&mut stream.take(offer.size - from + 1), &mut file)
-                .context("传输中断，重试可续传")?;
-            ensure!(copied == offer.size - from, "下载长度不符，请重试");
+            let mut body = stream.take(offer.size - from + 1);
+            let mut buffer = [0u8; 65536];
+            let mut pos = from;
+            loop {
+                let n = body
+                    .read(&mut buffer)
+                    .map_err(|_| Transient("传输中断，重试可续传"))?;
+                if n == 0 {
+                    break;
+                }
+                pos += n as u64;
+                ensure!(pos <= offer.size, "下载长度超出清单限制");
+                file.write_all(&buffer[..n])?;
+            }
+            if pos != offer.size {
+                return Err(Transient("传输提前结束，重试可续传").into());
+            }
         }
         file.flush()?;
         file.rewind()?;
@@ -255,6 +313,15 @@ mod tests {
         .is_ok());
         assert!(redirect(&base, "https://github.com.other.example/bad").is_err());
         assert!(redirect(&base, "http://github.com/bad").is_err());
+    }
+    #[test]
+    fn retries_are_limited_to_transient_failures() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(network_error(ureq::Error::StatusCode(status)).is::<Transient>());
+        }
+        for status in [400, 401, 403, 404, 416] {
+            assert!(!network_error(ureq::Error::StatusCode(status)).is::<Transient>());
+        }
     }
     #[test]
     fn resume_requires_exact_range() {

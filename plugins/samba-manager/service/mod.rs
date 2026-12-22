@@ -1,4 +1,6 @@
+mod native_thumb;
 pub mod player;
+mod preview;
 #[cfg(test)]
 #[path = "../ui/seek.rs"]
 mod seek_tests;
@@ -82,7 +84,7 @@ pub struct Service {
     player: VideoPlayer,
     test_report: Option<(bool, String)>,
     text_preview: Option<dj_studio::samba::TextPreview>,
-    image_preview: Option<dj_studio::samba::ImagePreview>,
+    previews: Option<preview::Previews>,
     video_info: Option<VideoInfo>,
     notice: String,
 }
@@ -108,7 +110,7 @@ impl Service {
             player: VideoPlayer::new(),
             test_report: None,
             text_preview: None,
-            image_preview: None,
+            previews: None,
             video_info: None,
             notice: String::new(),
         }
@@ -124,6 +126,7 @@ impl Service {
     }
 
     pub fn shutdown(&mut self) {
+        self.previews = None;
         self.player.stop();
         // Studio also calls stop() on the initial Start request. Keep the
         // attached window pipe, but never reuse a stopped queue or listener.
@@ -136,7 +139,10 @@ impl Service {
         self.clients.clear();
     }
 
-    fn update_thumbnail_generation(&self) {
+    fn update_media_generation(&self) {
+        if let Some(p) = &self.previews {
+            p.cancel(None);
+        }
         if let Some(pool) = &self.thumbs {
             pool.cancel_below(self.dir_gen);
         }
@@ -247,7 +253,6 @@ impl Service {
             profile_saved: false,
             test_report: self.test_report.clone(),
             text_preview: self.text_preview.take(),
-            image_preview: self.image_preview.take(),
             video_info: self.video_info.clone(),
             download_dir: prefs.downloads_dir().display().to_string(),
             notice: self.notice.clone(),
@@ -265,9 +270,8 @@ impl Service {
             self.entries = VecDeque::new();
             self.media = HashSet::new();
             self.dir_gen += 1;
-            self.update_thumbnail_generation();
+            self.update_media_generation();
             self.text_preview = None;
-            self.image_preview = None;
             self.video_info = None;
         }
     }
@@ -320,7 +324,6 @@ impl Service {
                 self.clients.remove(&id);
                 self.player.stop();
                 self.text_preview = None;
-                self.image_preview = None;
                 self.video_info = None;
 
                 let mut client = match SmbClient::connect(&cfg) {
@@ -345,7 +348,7 @@ impl Service {
                 self.conn_status = ConnStatus::Connected;
                 self.current_path = base_display;
                 self.dir_gen += 1;
-                self.update_thumbnail_generation();
+                self.update_media_generation();
                 self.replace_entries(listed);
                 self.notice = if self.current_path.is_empty() {
                     format!("已连接，根目录共 {} 项", self.entries.len())
@@ -370,7 +373,7 @@ impl Service {
                 let display = to_display_path(&norm);
                 let list = self.with_client(&profile_id, |c| c.list_directory(&norm))?;
                 self.dir_gen = dir_gen.max(self.dir_gen + 1);
-                self.update_thumbnail_generation();
+                self.update_media_generation();
                 self.current_path = display;
                 self.replace_entries(list);
             }
@@ -385,7 +388,7 @@ impl Service {
                 let cur = samba_relative_path(&self.current_path)?;
                 let list = self.with_client(&profile_id, |c| c.list_directory(&cur))?;
                 self.dir_gen += 1;
-                self.update_thumbnail_generation();
+                self.update_media_generation();
                 self.replace_entries(list);
                 self.notice = format!("已创建文件夹「{}」", name.trim());
             }
@@ -402,7 +405,7 @@ impl Service {
                 let cur = samba_relative_path(&self.current_path)?;
                 let list = self.with_client(&profile_id, |c| c.list_directory(&cur))?;
                 self.dir_gen += 1;
-                self.update_thumbnail_generation();
+                self.update_media_generation();
                 self.replace_entries(list);
                 self.notice = format!("已重命名为「{}」", new_name.trim());
             }
@@ -416,7 +419,7 @@ impl Service {
                 let cur = samba_relative_path(&self.current_path)?;
                 let list = self.with_client(&profile_id, |c| c.list_directory(&cur))?;
                 self.dir_gen += 1;
-                self.update_thumbnail_generation();
+                self.update_media_generation();
                 self.replace_entries(list);
                 self.notice = "删除成功".into();
             }
@@ -472,16 +475,41 @@ impl Service {
                         .map_err(|e| dj_smb2::SmbError::Network(e.to_string()))
                 })?;
                 self.text_preview = Some(preview);
-                self.image_preview = None;
             }
-            Op::PreviewImage { profile_id, path } => {
-                let norm = samba_relative_path(&path)?;
-                let preview = self.with_client(&profile_id, |c| {
-                    player::preview_image(c, &norm)
-                        .map_err(|e| dj_smb2::SmbError::Network(e.to_string()))
-                })?;
-                self.image_preview = Some(preview);
+            Op::PreviewImage {
+                profile_id,
+                dir_gen,
+                id,
+                item,
+            } => {
+                ensure!(
+                    dir_gen == self.dir_gen
+                        && self.active_profile_id.as_ref() == Some(&profile_id)
+                        && thumb::image_ext(&item.ext)
+                        && self.media.contains(&media_id(
+                            &item.path,
+                            &item.ext,
+                            item.size,
+                            item.mtime_ms
+                        )),
+                    "图片已变更，请刷新目录"
+                );
+                let cfg = self.profile_cfg(&profile_id)?;
+                let path = samba_relative_path(&item.path)?;
+                let pipe = self.pipe.clone().context("图片预览通道未连接")?;
+                if self.previews.is_none() {
+                    self.previews = Some(preview::Previews::new()?);
+                }
+                self.previews
+                    .as_ref()
+                    .unwrap()
+                    .start(pipe, cfg, path, dir_gen, id)?;
                 self.text_preview = None;
+            }
+            Op::CancelImage { id } => {
+                if let Some(p) = &self.previews {
+                    p.cancel(Some(id));
+                }
             }
             Op::OpenVideo { profile_id, path } => {
                 let cfg = self.profile_cfg(&profile_id)?;

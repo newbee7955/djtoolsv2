@@ -82,16 +82,39 @@ pub fn preview_text(client: &mut SmbClient, path: &str) -> Result<TextPreview> {
     })
 }
 
-pub fn preview_image(client: &mut SmbClient, path: &str) -> Result<ImagePreview> {
-    let st = client.stat(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    ensure!(
-        st.size <= MAX_IMAGE_BYTES,
-        "图片文件超过 16 MiB，建议下载到本地后查看"
-    );
-    let (bytes, total) = client
-        .read_range(path, 0, MAX_IMAGE_BYTES)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    ensure!(total <= MAX_IMAGE_BYTES, "图片已变更，请下载到本地查看");
+pub fn preview_image(
+    client: &mut SmbClient,
+    path: &str,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<ImagePreview> {
+    let (file, total) = client
+        .open_read(path)
+        .map_err(|e| anyhow::anyhow!("{}", e.user_message()))?;
+    let read = (|| -> Result<_> {
+        ensure!(
+            total <= MAX_IMAGE_BYTES,
+            "图片超过 16 MiB，请下载到本地查看"
+        );
+        ensure!(total > 0, "图片文件为空");
+        let mut bytes = Vec::with_capacity(total as usize);
+        while (bytes.len() as u64) < total {
+            let offset = bytes.len() as u64;
+            ensure!(progress(offset, total), "预览已取消");
+            let want = (total - offset).min(65536) as u32;
+            let chunk = client
+                .read_at(file, offset, want)
+                .map_err(|e| anyhow::anyhow!("{}", e.user_message()))?;
+            ensure!(
+                !chunk.is_empty() && chunk.len() <= want as usize,
+                "图片读取不完整，请重试"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    })();
+    let _ = client.close_file(file);
+    let bytes = read?;
+    ensure!(progress(total, total), "预览已取消");
     let img = super::thumb::decode_scaled(&bytes, 1920, 1920)
         .context("无法解码或图片尺寸超出预览限制，请下载到本地查看")?;
     drop(bytes);

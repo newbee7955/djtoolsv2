@@ -31,10 +31,24 @@ def scenario(start, job, root, profile, win, core, screens):
         state = json.loads((root / "native-v1/apps.json").read_bytes())
         version = state["samba-manager"]["current"]["version"]
         print("Samba version", version, flush=True)
-        assert version in {"2.8.2", "2.9.0", "2.9.1", "2.9.2", "2.10.0", "2.10.1"}
+        assert version in {
+            "2.8.2",
+            "2.9.0",
+            "2.9.1",
+            "2.9.2",
+            "2.10.0",
+            "2.10.1",
+            "2.10.2",
+        }
         from media282 import fixture_media
 
-        fixture_media(root, profile, options.media)
+        if options.slow:
+            # Never resolve a machine FFmpeg during the native fallback test.
+            import os
+
+            os.environ["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
+        else:
+            fixture_media(root, profile, options.media)
     start("--open", "samba-manager")
 
     def pane():
@@ -63,6 +77,8 @@ def scenario(start, job, root, profile, win, core, screens):
     cmd = [options.fixture.resolve(strict=True)]
     if options.media:
         cmd.append(options.media.resolve(strict=True))
+        if options.slow:
+            cmd.append("--slow")
     with subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -170,6 +186,54 @@ def scenario(start, job, root, profile, win, core, screens):
                         (name, red, blue, yellow, "cached", len(cache))
                     )
 
+                if options.slow:
+
+                    def escape():
+                        expect(u.PostMessageW(h, 0x100, 27, 1))
+                        expect(u.PostMessageW(h, 0x101, 27, 1))
+                        time.sleep(0.35)
+
+                    def dimmed(name):
+                        with Image.open(screens / f"{name}.png") as image:
+                            return max(image.getpixel((50, 450))[:3]) < 230
+
+                    # Wait for the low-resolution tile before requesting the remote image.
+                    for _ in range(24):
+                        snap("slow-grid")
+                        with Image.open(screens / "slow-grid.png") as image:
+                            if image.getpixel((510, 169))[1] < 60:
+                                break
+                    else:
+                        raise AssertionError("image thumbnail missing")
+                    before = time.monotonic()
+                    point(h, 510, 169)
+                    snap("slow-preview")
+                    elapsed = time.monotonic() - before
+                    print("Preview sample", round(elapsed, 2), "s", flush=True)
+                    assert elapsed < 2 and dimmed("slow-preview"), (
+                        "preview must open before the last read"
+                    )
+                    escape()
+                    snap("slow-closed")
+                    assert not dimmed("slow-closed")
+                    point(h, 510, 169)
+                    time.sleep(5)
+                    snap("slow-complete")
+                    assert (
+                        dimmed("slow-complete")
+                        and count_colors("slow-complete")[0] > 225000
+                    )
+                    escape()
+                    point(h, 911, 164)
+                    snap("slow-error")
+                    assert dimmed("slow-error")
+                    escape()
+                    snap("slow-clean")
+                    assert not dimmed("slow-clean")
+                    print(
+                        "Slow image visible, Esc, reopen, completion and invalid image PASS",
+                        flush=True,
+                    )
                 colors("samba-grid", 6000)
 
                 # Verify scheduling follows the visible rows even when no
@@ -217,7 +281,7 @@ def scenario(start, job, root, profile, win, core, screens):
                 snap("samba-search")
                 red, blue, yellow = count_colors("samba-search")
                 assert red < 100 and blue < 100 and yellow > 1000, (red, blue, yellow)
-                if version in ("2.9.2", "2.10.0", "2.10.1"):
+                if version in ("2.9.2", "2.10.0", "2.10.1", "2.10.2"):
 
                     def esc():
                         for msg, flag in ((0x100, 1), (0x101, 0xC0000001)):
@@ -291,6 +355,11 @@ if __name__ == "__main__":
     parser.add_argument("--upgrade", type=Path)
     parser.add_argument(
         "--media", type=Path, help="verified test ffmpeg.exe for synthetic PNG and MP4"
+    )
+    parser.add_argument(
+        "--slow",
+        action="store_true",
+        help="slow PNG and H.264 with no configured FFmpeg",
     )
     options = parser.parse_args()
     if options.media and not options.fixture:

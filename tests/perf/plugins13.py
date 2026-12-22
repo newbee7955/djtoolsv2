@@ -54,7 +54,11 @@ def scenario(start, job, root, profile, win, core, screens):
         installed = json.loads((root / "native-v1/apps.json").read_bytes())
         for plugin in options.only or PLUGINS:
             action = "--upgrade" if plugin in installed else "--install"
-            package = options.packages / f"{plugin}-2.10.1.djn"
+            package = options.packages / f"{plugin}-2.10.3.djn"
+            if not package.is_file():
+                package = options.packages / f"{plugin}-2.10.2.djn"
+            if not package.is_file():
+                package = options.packages / f"{plugin}-2.10.1.djn"
             if not package.is_file():
                 package = options.packages / f"{plugin}-2.10.0.djn"
             if not package.is_file():
@@ -169,6 +173,13 @@ def scenario(start, job, root, profile, win, core, screens):
             assert im.getcolors(50) is None, label
             return im.copy()
 
+    def idle_footer(frame):
+        # The profile label is replaced by a progress bar while the view
+        # is busy and intentionally ignores clicks.
+        w, h = frame.size
+        label = frame.crop((w - 190, h - 29, w - 10, h - 8))
+        return sum(n for n, col in label.getcolors(5000) if min(col[:3]) < 150) > 30
+
     time.sleep(3)
     before = cpu_ms(job)
     time.sleep(2)
@@ -235,8 +246,15 @@ def scenario(start, job, root, profile, win, core, screens):
                 "2.9.2",
                 "2.10.0",
                 "2.10.1",
+                "2.10.2",
+                "2.10.3",
             }
             if hier:
+                wait(
+                    lambda h=h: idle_footer(capture(h, "settings")),
+                    "settings ready",
+                    20,
+                )
 
                 def nav_click(x, y, label, h=h):
                     point(h, x, y)
@@ -313,6 +331,8 @@ def scenario(start, job, root, profile, win, core, screens):
 
             def memory_cards(h=h):
                 im = capture(h, "memories")
+                if not idle_footer(im):
+                    return False
                 colors = im.crop((0, 0, im.width, 350)).getcolors(500000)
                 points = []
                 for i in range(66, 72):
@@ -341,16 +361,19 @@ def scenario(start, job, root, profile, win, core, screens):
             ]
             assert locations
             point(h, *locations[len(locations) // 2])
-            time.sleep(1)
-            enlarged = capture(h, "open-memory")
-            assert (
-                sum(
-                    n
-                    for n, v in enlarged.getcolors(1500000)
-                    if all(abs(x - y) < 9 for x, y in zip(colour(71), v))
+
+            def memory_opened(h=h):
+                enlarged = capture(h, "open-memory")
+                return (
+                    sum(
+                        n
+                        for n, v in enlarged.getcolors(1500000)
+                        if all(abs(x - y) < 9 for x, y in zip(colour(71), v))
+                    )
+                    > 20000
                 )
-                > 20000
-            )
+
+            wait(memory_opened, "selected memory preview", 12)
             expect(u.PostMessageW(h, 0x100, 27, 1))
             expect(u.PostMessageW(h, 0x101, 27, (1 << 30) | 1))
             # The close request completes asynchronously. Confirm that the

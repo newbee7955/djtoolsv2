@@ -279,27 +279,55 @@ fn asset_cdn(link: &str) -> Result<()> {
     Ok(())
 }
 
+// GitHub API limits need not block access to Releases. A received document
+// still has to pass all the normal tag, origin, size and digest checks.
+fn component_source(data: Option<&[u8]>) -> Result<(String, String, u64)> {
+    if let Some(data) = data {
+        return release_asset(data);
+    }
+    crate::progress::report_progress("发布接口暂不可用，正在下载已核验的 ffmpeg-static b6.1.1", 0);
+    Ok((
+        format!("https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/{ASSET}"),
+        "8883a3dffbd0a16cf4ef95206ea05283f78908dbfb118f73c83f4951dcc06d77".into(),
+        29_581_307,
+    ))
+}
+
 pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(String, String)> {
     crate::progress::report_progress("正在读取 ffmpeg-static 正式版清单", 0);
-    let agent = crate::net::download_agent(proxy, 180)?;
-    let meta = agent
+    let meta = crate::net::download_agent(proxy, 12)?
         .get(RELEASE)
         .header("User-Agent", "Doujiao-Desktop-2")
-        .call()
-        .context("无法读取组件发布信息")?;
-    ensure!(meta.status().as_u16() == 200, "无法获取组件清单");
-    let mut data = Vec::new();
-    meta.into_body()
-        .into_reader()
-        .take(512 * 1024 + 1)
-        .read_to_end(&mut data)?;
-    let (url, hash, total) = release_asset(&data)?;
+        .header("Accept", "application/vnd.github+json")
+        .call();
+    let data = match meta {
+        Ok(meta) => {
+            ensure!(meta.status().as_u16() == 200, "组件清单响应异常");
+            let mut bytes = Vec::new();
+            meta.into_body()
+                .into_reader()
+                .take(512 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .ok()
+                .map(|_| bytes)
+        }
+        Err(ureq::Error::StatusCode(code)) if !matches!(code, 403 | 429 | 500..=599) => {
+            anyhow::bail!("GitHub 发布接口返回 HTTP {code}，请检查代理设置或导入本地 FFmpeg")
+        }
+        Err(_) => None,
+    };
     crate::progress::check()?;
+    let (url, hash, total) = component_source(data.as_deref())?;
+    let agent = crate::net::download_agent(proxy, 600)?;
     let mut response = agent
         .get(&url)
         .header("Accept-Encoding", "identity")
         .call()
-        .context("无法获取组件")?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "无法连接 GitHub 组件下载地址，请检查网络与代理后重试，或导入本地 FFmpeg"
+            )
+        })?;
     // One explicitly approved GitHub release CDN, no arbitrary redirects,
     // no forwarded credentials, no signed URL in progress/error output.
     if response.status().as_u16() == 302 {
@@ -363,6 +391,10 @@ pub(super) fn official_component(root: &Path, proxy: Option<&str>) -> Result<(St
 fn component_metadata_and_download_progress() {
     let mut release = serde_json::json!({"tag_name":"b6.1.1","draft":false,"prerelease":false,"assets":[{"name":ASSET,"size":100,"browser_download_url":"https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64.gz","digest":format!("sha256:{}","a".repeat(64))}]});
     assert!(release_asset(release.to_string().as_bytes()).is_ok());
+    let (url, hash, size) = component_source(None).unwrap();
+    assert!(url.ends_with("/b6.1.1/ffmpeg-win32-x64.gz"));
+    assert!(hash_ok(&hash) && size == 29_581_307);
+    assert!(component_source(Some(b"invalid")).is_err());
     release["assets"][0]["digest"] = Value::Null;
     assert!(release_asset(release.to_string().as_bytes()).is_err());
     assert!(asset_cdn("https://release-assets.githubusercontent.com.evil.test/abc").is_err());

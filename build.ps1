@@ -9,6 +9,7 @@ param(
     [switch]$Installer,
     [switch]$Online,
     [string]$PluginTag,
+    [string]$PluginMinHost,
     [string]$PreviousCatalog,
     [string]$ReusePackages,
     [string]$OutputDirectory = "$PSScriptRoot/dist"
@@ -17,8 +18,8 @@ $ErrorActionPreference = 'Stop'
 if ($Installer -and ($StageOnly -or $Plugin -ne 'all')) {
     throw '-Installer needs a complete release ZIP. Use it with -Plugin all and without -StageOnly.'
 }
-if (($Online -and ($StageOnly -or $Plugin -ne 'all')) -or (($PluginTag -or $PreviousCatalog) -and !$Online)) {
-    throw '-Online requires a full release, -PluginTag and -PreviousCatalog require -Online.'
+if (($Online -and ($StageOnly -or $Plugin -ne 'all')) -or (($PluginTag -or $PreviousCatalog -or $PluginMinHost) -and !$Online)) {
+    throw '-Online requires a full release, -PluginTag, -PreviousCatalog and -PluginMinHost require -Online.'
 }
 if ($ReusePackages) {
     if (!$Online -or $UpgradeSample) { throw '-ReusePackages requires -Online without -UpgradeSample.' }
@@ -244,6 +245,7 @@ try {
     if ($Online) {
         if (!$PluginTag) { $PluginTag = "plugins-$version" }
         $options = @('--base',$base,'--output',$dest,'--pack',$pack,'--tag',$PluginTag)
+        if ($PluginMinHost) { $options += @('--min-host',$PluginMinHost) }
         if ($PreviousCatalog) { $options += @('--previous',$PreviousCatalog) }
         & py -3 -X utf8 -B tools/plugin_release.py @options
         if ($LASTEXITCODE -ne 0) { throw 'Online packaging failed.' }

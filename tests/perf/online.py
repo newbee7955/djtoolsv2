@@ -41,6 +41,14 @@ class Endpoint(BaseHTTPRequestHandler):
         if not path or s.mode == "offline":
             self.send_error(404)
             return
+        if name.endswith(".zip"):
+            s.attempts.append(name)
+            if s.mode == "flaky" and len(s.attempts) == 1:
+                self.send_error(503)
+                return
+            if s.mode == "skip" and name.startswith("markdown-editor-"):
+                self.send_error(503)
+                return
         offset = 0
         if self.headers.get("Range"):
             offset = int(self.headers["Range"].split("=")[1].rstrip("-"))
@@ -63,7 +71,7 @@ class Endpoint(BaseHTTPRequestHandler):
                     chunk = bytes([chunk[0] ^ 1]) + chunk[1:]
                 self.wfile.write(chunk)
                 if name.endswith(".zip"):
-                    if s.mode == "cut":
+                    if s.mode == "cut" or (s.mode == "flaky" and len(s.attempts) == 2):
                         return
                     if s.mode == "slow":
                         time.sleep(0.035)
@@ -79,6 +87,7 @@ def mirror(assets):
             if p.suffix in (".json", ".zip", ".sig")
         }
         s.mode = ""
+        s.attempts = []
         s.ranges = []
         thread = threading.Thread(target=s.serve_forever, daemon=True)
         thread.start()
@@ -150,11 +159,23 @@ def cli(args, s):
             call("--disable", pid)
         before = installed()
         for s.mode in ["tamper", "cut", "bad-range"]:
+            s.attempts.clear()
             call("--install-online", pid, ok=False)
             assert installed() == before
-        s.mode = ""
+            assert len(s.attempts) == (3 if s.mode == "cut" else 1), (
+                s.mode,
+                s.attempts,
+            )
+        s.mode = "flaky"
+        s.attempts.clear()
+        s.ranges.clear()
         call("--install-online", pid)
-        assert len(s.ranges) >= 2 and s.ranges[-1][1] > 0
+        assert len(s.attempts) == 3 and len(s.ranges) >= 1 and s.ranges[-1][1] > 0
+        print(
+            "OK 503 then interrupted read, automatic resume, no retries on tamper/bad-range",
+            flush=True,
+        )
+        s.mode = ""
         assert not list((root / "plugin-center").glob("*.part"))
         call("--install-online", pid, ok=False)
         if args.older:
@@ -291,35 +312,66 @@ def desktop(args, s):
             )
             assert any(offset == saved for _, offset in s.ranges), s.ranges
             snap("complete")
-            s.mode = "cut"
-            click(1032)
+            s.mode = "skip"
+            s.attempts.clear()
+            click(1029)
+            click(1039)
+            click(36)
             confirm()
-            wait(lambda: pause("重试"), "interrupted download")
+            wait(
+                lambda: pause("重试") and "dev-toys" in state(),
+                "skip failed item and continue batch",
+                40,
+            )
+            assert "markdown-editor" not in state()
+            assert len([x for x in s.attempts if x.startswith("markdown-editor-")]) == 3
+            assert title(control(main, 1022)) == "重新下载"
             snap("retry")
+            click(39)
+            wait(lambda: find("Doujiao2.Prompt", None), "download manager")
+            prompt = find("Doujiao2.Prompt", None)
+            assert title(control(prompt, 272)) == "重试失败项"
+            shot(prompt, "retry-dialog")
+            confirm(False)
+            click(1022)
+            wait(lambda: pause("重试"), "row retry", 25)
+            assert len([x for x in s.attempts if x.startswith("markdown-editor-")]) == 6
             s.mode = ""
-            click(37)
-            wait(lambda: "dev-toys" in state() and not visible(38), "retry success")
+            click(39)
+            confirm()
+            wait(
+                lambda: "markdown-editor" in state() and not visible(38),
+                "dialog retry success",
+            )
+            print("OK queue continued, row retry and retry dialog", flush=True)
             click(33)
             snap("installed")
             click(30)
             s.mode = "slow"
-            click(1022)
+            for _ in range(5):
+                if visible(1052):
+                    break
+                expect(u.PostMessageW(main, 0x111, 18, 0))
+                time.sleep(0.22)
+            click(1052)
             confirm()
             wait(lambda: partial() > 200000, "in progress")
             click(38)
             wait(lambda: not visible(38), "cancel")
-            assert "markdown-editor" not in state() and partial() == 0
+            assert "video-downloader" not in state() and partial() == 0
             s.mode = "offline"
             click(35)
             wait(lambda: not visible(38), "sync failure")
             snap("offline")
             expect(u.MoveWindow(main, 0, 0, 960, 560, True))
             snap("narrow")
-            if not visible(1022):
+            for _ in range(6):
+                if visible(1052):
+                    break
                 expect(u.PostMessageW(main, 0x111, 18, 0))
-                wait(lambda: visible(1022), "scroll to cached offer")
+                time.sleep(0.22)
             snap("narrow-scroll")
-            assert visible(1022) and len(state()) == 4
+            assert visible(1052) and len(state()) == 5
             assert root.name == profile and profile.startswith("perf-")
             spec = dict(
                 version=1,

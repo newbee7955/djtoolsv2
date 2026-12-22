@@ -252,8 +252,11 @@ pub fn generate_thumbnail_sync(
     item: &ThumbRequestItem,
     ffmpeg: Option<&Path>,
     stream: &StreamServer,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Option<Vec<u8>> {
+    if cancelled() {
+        return None;
+    }
     let cache = cache_file(root, cfg, profile_id, &item.path, item.size, item.mtime_ms);
     if let Ok(f) = fs::File::open(&cache) {
         let mut cached = Vec::new();
@@ -305,10 +308,13 @@ pub fn generate_thumbnail_sync(
         let _ = client.close_file(fid);
         decoded?
     } else if video(&ext) {
-        let ff = ffmpeg?;
-        stream.with_thumbnail_url(profile_id, &item.path, cfg.clone(), |url| {
-            extract_video_frame_jpeg(ff, url, cancelled)
-        })?
+        if let Some(ff) = ffmpeg {
+            stream.with_thumbnail_url(profile_id, &item.path, cfg.clone(), |url| {
+                extract_video_frame_jpeg(ff, url, cancelled)
+            })?
+        } else {
+            super::native_thumb::jpeg(cfg, &item.path, cancelled)?
+        }
     } else {
         return None;
     };
@@ -319,12 +325,15 @@ pub fn generate_thumbnail_sync(
 fn generate_thumbnail(
     root: &Path,
     job: &ThumbJob,
-    current_gen: &AtomicU64,
+    current_gen: &Arc<AtomicU64>,
     stream: &StreamServer,
 ) -> Option<Vec<u8>> {
     if job.cancelled.load(Ordering::Acquire) || job.dir_gen < current_gen.load(Ordering::Acquire) {
         return None;
     }
+    let stop = job.cancelled.clone();
+    let generation = current_gen.clone();
+    let dir_gen = job.dir_gen;
     generate_thumbnail_sync(
         root,
         &job.profile_id,
@@ -332,10 +341,7 @@ fn generate_thumbnail(
         &job.item,
         job.ffmpeg.as_deref(),
         stream,
-        || {
-            job.cancelled.load(Ordering::Acquire)
-                || job.dir_gen != current_gen.load(Ordering::Acquire)
-        },
+        move || stop.load(Ordering::Acquire) || dir_gen != generation.load(Ordering::Acquire),
     )
 }
 

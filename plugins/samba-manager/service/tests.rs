@@ -282,18 +282,31 @@ fn end_to_end_samba_workflows_against_mock_server() -> Result<()> {
     assert_eq!(gbk_p.content, "中文 GBK 预览测试");
     assert!(gbk_p.encoding.contains("GBK"));
 
-    let img_p = svc.handle(
-        Op::PreviewImage {
-            profile_id: pid.clone(),
-            path: "docs/pic.png".into(),
+    let cfg = recs[0].to_smb_config();
+    let mut client = dj_smb2::SmbClient::connect(&cfg)?;
+    assert!(player::preview_image(&mut client, "docs/pic.png", |_, _| false).is_err());
+    let mut complete = false;
+    let image = player::preview_image(&mut client, "docs/pic.png", |done, total| {
+        complete = done == total;
+        true
+    })?;
+    assert!(image.is_png && complete);
+    let stale = Op::PreviewImage {
+        profile_id: pid.clone(),
+        dir_gen: view.dir_gen,
+        id: 77,
+        item: ThumbRequestItem {
+            path: media.path.clone(),
+            ext: media.ext.clone(),
+            size: media.size,
+            mtime_ms: media.mtime_ms,
         },
-        &prefs,
-    )?;
-    assert!(img_p.image_preview.unwrap().is_png);
-    assert!(
-        svc.view(&prefs, false).image_preview.is_none(),
-        "preview data must not be replayed in later replies"
-    );
+    };
+    assert!(svc
+        .handle(stale, &prefs)
+        .unwrap_err()
+        .to_string()
+        .contains("刷新目录"));
 
     // 6. Thumbnails: EXIF fast-path & PNG decode
     let stream_srv = StreamServer::new();
@@ -628,7 +641,7 @@ fn bounded_thumbnails_on_signed_loopback() -> Result<()> {
             &item(name),
             ff,
             &stream,
-            || stop,
+            move || stop,
         )
     };
     fs::write(share.path().join("bad.jpg"), b"broken")?;
@@ -661,7 +674,29 @@ fn bounded_thumbnails_on_signed_loopback() -> Result<()> {
         .arg(share.path().join("blue.mp4"))
         .status()?
         .success());
-    assert!(generate("blue.mp4", None, false).is_none());
+    fs::write(share.path().join("broken.mp4"), b"not a video")?;
+    assert!(generate("broken.mp4", None, false).is_none());
+    assert!(std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=green:size=320x180:duration=0.25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p"
+        ])
+        .arg(share.path().join("native.mp4"))
+        .status()?
+        .success());
+    assert!(generate("native.mp4", None, true).is_none());
+    let green = generate("native.mp4", None, false).expect("H.264 thumbnail without FFmpeg");
+    let rgb = image::load_from_memory(&green)?.to_rgb8();
+    assert!(rgb.width() <= 240 && rgb.height() <= 180);
+    assert!(rgb.get_pixel(10, 10)[1] > 100);
     let blue = generate("blue.mp4", Some(ffmpeg), false).expect("short MP4 over HTTP range");
     let rgb = image::load_from_memory(&blue)?.to_rgb8();
     assert!(rgb.get_pixel(10, 10)[2] > 220);

@@ -56,6 +56,14 @@ pub struct MockSmbServer {
 
 impl MockSmbServer {
     pub fn start(root: PathBuf, policy: MockSmbPolicy) -> std::io::Result<Self> {
+        Self::start_with_read_delay(root, policy, Duration::ZERO)
+    }
+
+    pub fn start_with_read_delay(
+        root: PathBuf,
+        policy: MockSmbPolicy,
+        delay: Duration,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -70,7 +78,7 @@ impl MockSmbServer {
                         let r = root_clone.clone();
                         let p = policy.clone();
                         let s = stop_flag.clone();
-                        conns.push(thread::spawn(move || handle_client(stream, r, p, s)));
+                        conns.push(thread::spawn(move || handle_client(stream, r, p, s, delay)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -182,6 +190,7 @@ fn handle_client(
     root: PathBuf,
     policy: MockSmbPolicy,
     stop: Arc<AtomicBool>,
+    delay: Duration,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
@@ -524,6 +533,9 @@ fn handle_client(
                 }
             }
             CMD_READ => {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
                 let len = u32::from_le_bytes(req[68..72].try_into().unwrap()) as usize;
                 let off = u64::from_le_bytes(req[72..80].try_into().unwrap());
                 let fid: [u8; 16] = req[80..96].try_into().unwrap();

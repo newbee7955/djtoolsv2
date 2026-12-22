@@ -778,9 +778,7 @@ impl Manager {
                 let installed = self.market.installing.take();
                 if let (Some(offer), Err(error)) = (&installed, &answer) {
                     self.note = format!("{} · {error}", offer.app.title);
-                    self.market.failure = Some(self.note.clone());
-                    self.market.paused = true;
-                    self.market.queue.push_front(offer.clone());
+                    self.market.failed.push((offer.clone(), error.to_string()));
                     self.refresh()?;
                     return Ok(());
                 }
@@ -792,7 +790,17 @@ impl Manager {
                 }
                 self.note = installed.map_or_else(
                     || "操作完成，其他插件保持运行。".into(),
-                    |o| format!("{} {} 安装完成", o.app.title, o.app.version),
+                    |o| {
+                        if self.market.queue.is_empty() && !self.market.failed.is_empty() {
+                            format!(
+                                "{} 已安装，另有 {} 项未完成，可在下载管理中重试",
+                                o.app.title,
+                                self.market.failed.len()
+                            )
+                        } else {
+                            format!("{} {} 安装完成", o.app.title, o.app.version)
+                        }
+                    },
                 );
                 self.refresh()?;
                 self.start_services(None);
@@ -973,6 +981,10 @@ impl Manager {
                 }
                 if cmd % 10 == ADD {
                     if let Some(offer) = row.remote {
+                        if self.market.is_failed(&id) {
+                            self.retry_downloads(Some(&id));
+                            return Ok(());
+                        }
                         if self.market.pending(&id) {
                             self.show_queue();
                             return Ok(());
