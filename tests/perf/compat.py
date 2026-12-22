@@ -61,7 +61,7 @@ def test(previous, current):
     album = expected.get("time-album") == "2.9.3"
     assert all(
         (
-            v == {"settings": "2.10.3", "samba-manager": "2.10.2"}.get(k, "2.10.1")
+            v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
             if expected.get("settings") == "2.10.3"
             else v == ("2.10.2" if k == "settings" else "2.10.1")
             if expected.get("settings") == "2.10.2"
@@ -207,7 +207,7 @@ def test(previous, current):
         rolled_back = (
             "samba-manager"
             if original.get("samba-manager") == "2.10.1"
-            and expected.get("samba-manager") == "2.10.2"
+            and expected.get("samba-manager") == "2.10.3"
             else "time-album"
             if album
             else "video-downloader"

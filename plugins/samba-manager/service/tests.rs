@@ -683,7 +683,7 @@ fn bounded_thumbnails_on_signed_loopback() -> Result<()> {
             "-f",
             "lavfi",
             "-i",
-            "color=green:size=320x180:duration=0.25",
+            "color=red:size=320x180:duration=0.25",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -693,10 +693,13 @@ fn bounded_thumbnails_on_signed_loopback() -> Result<()> {
         .status()?
         .success());
     assert!(generate("native.mp4", None, true).is_none());
-    let green = generate("native.mp4", None, false).expect("H.264 thumbnail without FFmpeg");
-    let rgb = image::load_from_memory(&green)?.to_rgb8();
-    assert!(rgb.width() <= 240 && rgb.height() <= 180);
-    assert!(rgb.get_pixel(10, 10)[1] > 100);
+    let native = generate("native.mp4", None, false).expect("H.264 thumbnail without FFmpeg");
+    let rgb = image::load_from_memory(&native)?.to_rgb8();
+    // H.264 decoders may pad a 180-row frame to 192 rows. Keep only the
+    // visible area, including its last row, for the thumbnail.
+    assert_eq!(rgb.dimensions(), (240, 135));
+    assert!(rgb.get_pixel(10, 10)[0] > 220);
+    assert!(rgb.get_pixel(120, 134)[0] > 220);
     let blue = generate("blue.mp4", Some(ffmpeg), false).expect("short MP4 over HTTP range");
     let rgb = image::load_from_memory(&blue)?.to_rgb8();
     assert!(rgb.get_pixel(10, 10)[2] > 220);

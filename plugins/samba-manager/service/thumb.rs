@@ -158,8 +158,14 @@ fn cache_file(
     size: u64,
     mtime_ms: i64,
 ) -> PathBuf {
+    // Keep picture caches, refresh video thumbnails that may include codec padding.
+    let version = if video(&path.rsplit('.').next().unwrap_or("").to_ascii_lowercase()) {
+        "v3"
+    } else {
+        "v2"
+    };
     let key = format!(
-        "v2\0{}\0{}\0{}\0{}\0{}\0{}\0{profile_id}\0{path}\0{size}\0{mtime_ms}",
+        "{version}\0{}\0{}\0{}\0{}\0{}\0{}\0{profile_id}\0{path}\0{size}\0{mtime_ms}",
         cfg.host, cfg.port, cfg.share, cfg.base_path, cfg.username, cfg.domain
     );
     let digest = hex::encode(Sha256::digest(key.as_bytes()));

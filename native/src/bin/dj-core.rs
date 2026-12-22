@@ -26,8 +26,7 @@ fn bundled(id: &str) -> &'static str {
         | "knowledge-base" | "object-storage" | "file-workspace" | "time-album"
         | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer" | "screen-recorder"
         | "dev-toys" => "2.10.1",
-        "samba-manager" => "2.10.2",
-        "settings" => "2.10.3",
+        "samba-manager" | "settings" => "2.10.3",
         _ => "",
     }
 }

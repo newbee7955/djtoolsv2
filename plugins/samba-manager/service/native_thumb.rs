@@ -195,7 +195,8 @@ unsafe fn first_frame(stream: IStream) -> Result<Vec<u8>> {
     let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
     reader.SetStreamSelection(video, true)?;
-    dimensions(&reader.GetNativeMediaType(video, 0)?)?;
+    let source = reader.GetNativeMediaType(video, 0)?;
+    let encoded = dimensions(&source)?;
     let format = MFCreateMediaType()?;
     format.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     format.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -212,6 +213,18 @@ unsafe fn first_frame(stream: IStream) -> Result<Vec<u8>> {
         };
         let ty = reader.GetCurrentMediaType(video)?;
         let (w, h) = dimensions(&ty)?;
+        // Some H.264 decoders return aligned RGB surfaces, including the
+        // rows outside the visible picture. Stride still uses the full frame.
+        let visible = aperture(&ty, w, h)
+            .or_else(|| aperture(&source, w, h))
+            .unwrap_or_else(|| {
+                let (sw, sh) = encoded;
+                if sw <= w && sh <= h && w - sw < 32 && h - sh < 32 {
+                    (0, 0, sw, sh)
+                } else {
+                    (0, 0, w, h)
+                }
+            });
         let stride = ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 4) as i32;
         let buf = sample.ConvertToContiguousBuffer()?;
         let mut len = 0;
@@ -220,7 +233,13 @@ unsafe fn first_frame(stream: IStream) -> Result<Vec<u8>> {
         let rgb = if !ptr.is_null() && len <= 64 << 20 {
             // The buffer stays locked throughout this copy. Bound both stride
             // and the output allocation before using decoder-supplied metadata.
-            downsample(std::slice::from_raw_parts(ptr, len as usize), w, h, stride)
+            downsample(
+                std::slice::from_raw_parts(ptr, len as usize),
+                w,
+                h,
+                stride,
+                visible,
+            )
         } else {
             None
         };
@@ -249,9 +268,35 @@ unsafe fn dimensions(ty: &IMFMediaType) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn downsample(raw: &[u8], w: u32, h: u32, stride: i32) -> Option<image::RgbImage> {
+unsafe fn aperture(ty: &IMFMediaType, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+        let mut bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+        let mut n = 0;
+        if ty.GetBlob(&key, &mut bytes, Some(&mut n)).is_err() || n as usize != bytes.len() {
+            continue;
+        }
+        // MFVideoArea is a C structure containing only integer fields.
+        let area = bytes.as_ptr().cast::<MFVideoArea>().read_unaligned();
+        let x = area.OffsetX.value as u32;
+        let y = area.OffsetY.value as u32;
+        let w = area.Area.cx as u32;
+        let h = area.Area.cy as u32;
+        if w > 0 && h > 0 && w <= width && h <= height && x <= width - w && y <= height - h {
+            return Some((x, y, w, h));
+        }
+    }
+    None
+}
+
+fn downsample(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: i32,
+    (left, top, w, h): (u32, u32, u32, u32),
+) -> Option<image::RgbImage> {
     let pitch = stride.unsigned_abs() as usize;
-    if pitch < (w * 4) as usize || pitch.checked_mul(h as usize)? > raw.len() {
+    if pitch < (width * 4) as usize || pitch.checked_mul(height as usize)? > raw.len() {
         return None;
     }
     let (tw, th) = if w * 180 >= h * 240 {
@@ -260,9 +305,9 @@ fn downsample(raw: &[u8], w: u32, h: u32, stride: i32) -> Option<image::RgbImage
         ((180 * w / h).max(1), 180)
     };
     Some(image::RgbImage::from_fn(tw, th, |x, y| {
-        let row = y * h / th;
-        let y = if stride < 0 { h - 1 - row } else { row };
-        let i = y as usize * pitch + (x * w / tw * 4) as usize;
+        let row = top + y * h / th;
+        let y = if stride < 0 { height - 1 - row } else { row };
+        let i = y as usize * pitch + ((left + x * w / tw) * 4) as usize;
         image::Rgb([raw[i + 2], raw[i + 1], raw[i]])
     }))
 }

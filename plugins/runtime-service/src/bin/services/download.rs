@@ -94,6 +94,28 @@ fn network_error(e: ureq::Error) -> anyhow::Error {
     }
 }
 
+// Windows can briefly deny a rename while a scanner or another reader
+// holds the file. Retry the same handle without another HTTP request.
+fn persist_partial(mut tmp: tempfile::NamedTempFile, path: &Path) -> Result<File> {
+    let mut backoff = [20, 40, 80, 160, 320, 480, 640].into_iter();
+    loop {
+        match tmp.persist(path) {
+            Ok(file) => return Ok(file),
+            Err(e) => {
+                if cfg!(windows) && matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = backoff.next() {
+                        tmp = e.file;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err(e.error)
+                    .context("无法保存下载缓存，请检查目录权限或文件占用后重新下载");
+            }
+        }
+    }
+}
+
 struct Client {
     base: Url,
     agent: ureq::Agent,
@@ -187,7 +209,7 @@ impl Client {
                 io::copy(&mut old.take(offer.size), &mut tmp)?;
             }
         }
-        let mut file = tmp.persist(&path)?;
+        let mut file = persist_partial(tmp, &path)?;
         let offset = file.stream_position()?;
         if offset < offer.size {
             let suffix = format!("download/{}/{}.zip", offer.release, offer.stem());
@@ -322,6 +344,28 @@ mod tests {
         for status in [400, 401, 403, 404, 416] {
             assert!(!network_error(ureq::Error::StatusCode(status)).is::<Transient>());
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn briefly_locked_partial_preserves_resume_position() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.part");
+        fs::write(&path, b"old")?;
+        // An open handle allowing read and write but not delete blocks replacement.
+        let held = File::options().read(true).share_mode(3).open(&path)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir.path())?;
+        tmp.write_all(b"partial")?;
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            drop(held);
+        });
+        let result = persist_partial(tmp, &path);
+        unlock.join().unwrap();
+        let mut file = result?;
+        assert_eq!(file.stream_position()?, 7);
+        assert_eq!(fs::read(path)?, b"partial");
+        Ok(())
     }
     #[test]
     fn resume_requires_exact_range() {
