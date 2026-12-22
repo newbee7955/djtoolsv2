@@ -782,8 +782,17 @@ impl Desktop {
             }
             AlbumEvent::JobUpdated(jp) => {
                 if !jp.running {
-                    if jp.kind == "gps" {
+                    if jp.kind == "gps" || jp.kind == "scan" {
                         self.desk.album_panel.atlas = Default::default();
+                    }
+                    if jp.kind == "scan" {
+                        // Replaced files keep their photo IDs. Reload visible tiles after
+                        // the scan without disturbing the current filter, scroll or selection.
+                        let panel = &mut self.desk.album_panel;
+                        panel.standby.clear();
+                        panel.thumbs.clear(cx);
+                        panel.missing.clear();
+                        panel.requested_ids.clear();
                     }
                     self.desk.album_panel.pending_refresh = true;
                     self.notice = jp.message.clone();

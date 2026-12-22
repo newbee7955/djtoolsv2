@@ -2,7 +2,7 @@
   "api": 3,
   "id": "video-analyzer",
   "title": "AI 视频分析",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "本地提取字幕、语音和分镜，确认发送后生成带时间线的分析报告，支持追问和知识库收录。",
   "order": 14,
   "background": false,

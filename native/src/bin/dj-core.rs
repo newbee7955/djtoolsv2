@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 #[path = "../center.rs"]
 mod center;
+#[path = "../distribution.rs"]
+mod distribution;
 use anyhow::{bail, ensure, Context, Result};
 use dj_native::{profile_dir, public_key, Action, App, Store, PROFILE};
 use std::{
@@ -235,13 +237,29 @@ impl Host {
         {
             self.store.change(dj_native::SETTINGS, Action::Enable)?;
         }
+        if self.is_online() {
+            self.check_seed()?;
+            // A profile created online already made its own choices. Switching
+            // to the offline edition must not introduce previously bundled apps.
+            if first {
+                self.store.init_empty()?;
+            }
+            if add_media {
+                std::fs::write(media_marker, b"2.8.0")?;
+            }
+            if introduce {
+                std::fs::write(marker, b"2.6.0")?;
+            }
+            return Ok(());
+        }
         // Use only the versions shipped for known built-ins. Never adopt an
         // arbitrary upgrade candidate from the external plugin catalog.
         let bundled = |id: &str| match id {
             "samba-manager" | "markdown-editor" | "remote-assist" | "clipboard-history"
             | "video-downloader" | "knowledge-base" | "object-storage" | "file-workspace"
             | "time-album" | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer"
-            | "screen-recorder" | "settings" | "dev-toys" => "2.10.0",
+            | "screen-recorder" | "dev-toys" => "2.10.1",
+            "settings" => "2.10.2",
             _ => "",
         };
         let upgrade = |s: &dj_native::Slot| {
@@ -343,6 +361,12 @@ fn run() -> Result<()> {
             Ok(())
         }
         "--init" => host.initialize(),
+        "--sync-plugins" => host.sync_plugins(),
+        "--install-online" => host.install_online(&arg()?),
+        "--list-online" => {
+            println!("{}", serde_json::to_string(&host.offers()?)?);
+            Ok(())
+        }
         "--verify" => host.verify(),
         "--install" | "--upgrade" => host.install(Path::new(&arg()?), None),
         "--enable" => host.change(&arg()?, Action::Enable),
@@ -376,6 +400,14 @@ fn run() -> Result<()> {
         }
         "--stop" => host.stop(&arg()?),
         "--self-test" => {
+            if host.is_online() {
+                host.check_seed()?;
+                ensure!(
+                    host.store.available(&host.catalog())?.is_empty(),
+                    "在线版混入离线插件"
+                );
+                return Ok(());
+            }
             let tmp = tempfile::tempdir()?;
             for (a, file) in host.store.available(&host.catalog())? {
                 let store = Store::new(tmp.path().join(&a.id), public_key()?);

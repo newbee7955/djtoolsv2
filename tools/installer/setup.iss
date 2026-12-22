@@ -163,7 +163,10 @@ begin
     if Copy(Row, 65, 2) <> '  ' then continue;
     Relative := Copy(Row, 67, Length(Row));
     if Pos('  ' + Relative, String(Current)) <> 0 then continue;
-    if Pos('plugins/', Relative) = 1 then begin
+    if (Relative = 'plugins.json') or (Relative = 'plugins.sig') then begin
+      Folder := ExpandConstant('{app}');
+      Leaf := Relative;
+    end else if Pos('plugins/', Relative) = 1 then begin
       Folder := ExpandConstant('{app}\plugins');
       Leaf := Copy(Relative, 9, Length(Relative));
       if ExtractFileExt(Leaf) <> '.djn' then continue;
@@ -205,7 +208,7 @@ end;
 
 function OfferStart(): Boolean;
 begin
-  Result := not CheckForMutexes('Local\Doujiao2.Manager.stable9');
+  Result := not CheckForMutexes('Local\Doujiao2.Manager.default');
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

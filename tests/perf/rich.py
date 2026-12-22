@@ -72,11 +72,12 @@ def test_routes(start, job, root, profile, win, core, samples):
     shot(library, "captured")
     config = open_plugin("settings", "应用设置")
     shot(config, "settings-layout")
-    point(config, 64, 288)
+    # The current settings tree indents the AI service leaf under Models and tools.
+    point(config, 64, 268)
     expect(u.PostMessageW(config, 0x200, 0, (420 << 16) | 660))
     time.sleep(1.2)
     with capture(config) as pixel:
-        until_pixel(pixel, 22, 288, ACTIVE)
+        until_pixel(pixel, 148, 268, ACTIVE)
     shot(config, "models")
     assert open_plugin("knowledge-base", "知识库", "--ask") == library
     with capture(library) as pixel:

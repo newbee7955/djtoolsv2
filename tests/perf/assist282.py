@@ -212,8 +212,8 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.8)
     state = json.loads((root / "native-v1/apps.json").read_bytes())
     version = state["remote-assist"]["current"]["version"]
-    compact = version in ("2.9.2", "2.10.0")
-    assert version in ("2.8.2", "2.9.0", "2.9.2", "2.10.0")
+    compact = version in ("2.9.2", "2.10.0", "2.10.1")
+    assert version in ("2.8.2", "2.9.0", "2.9.2", "2.10.0", "2.10.1")
 
     def pane():
         return next(

@@ -4,6 +4,19 @@ mod bridge;
 mod services;
 #[cfg(feature = "settings")]
 pub use services::run_services;
+
+#[cfg(feature = "settings")]
+pub fn plugin_agent(
+    root: &std::path::Path,
+    loopback: bool,
+    seconds: u64,
+) -> anyhow::Result<ureq::Agent> {
+    if loopback {
+        return net::download_agent(Some(""), seconds);
+    }
+    let proxy = prefs::Service::consumer(root, false, false, true)?.proxy()?;
+    net::download_agent(proxy.as_deref(), seconds)
+}
 mod probe;
 pub use bridge::{open, receive, route, Link};
 include!("id.rs");

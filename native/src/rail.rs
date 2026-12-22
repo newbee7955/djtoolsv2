@@ -348,6 +348,10 @@ unsafe fn activate(w: HWND, i: usize) {
     match target {
         Target::Home => enqueue(main, ACT, HOME, 0),
         Target::Open(i) => enqueue(main, ACT, ROW + i * 10 + OPEN, 0),
+        Target::Install(i) => {
+            enqueue(main, ACT, HOME, 0);
+            enqueue(main, ACT, ROW + i * 10 + ADD, 0);
+        }
         Target::Action(i, j) => enqueue(main, QUICK, i, j as isize),
     }
 }

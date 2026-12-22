@@ -11,11 +11,13 @@ use std::collections::HashSet;
 const REV: &str = "92dcbea108899e5d:cpu70:jpeg360:q8/v1";
 const DIM: usize = 768;
 const LIMIT: usize = 60;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
     pub id: i64,
     pub bytes: i64,
     pub modified: i64,
+    pub revision: i64,
+    trashed: bool,
 }
 #[derive(Default)]
 pub struct Query {
@@ -58,13 +60,15 @@ impl AlbumDb {
         Ok(self.conn.query_row("SELECT COUNT(p.id),COUNT(v.photo) FROM photos p LEFT JOIN photo_vectors v ON v.photo=p.id AND v.revision=?2 AND v.bytes=p.size_bytes AND v.modified=p.modified_at AND length(v.vector)=768 WHERE p.source_id=?1 AND p.deleted_at IS NULL AND p.media_type='image'",params![sid,REV],|r|Ok((r.get(0)?,r.get(1)?)))?)
     }
     pub fn vector_pending(&self, sid: &str, after: i64) -> Result<Vec<Stamp>> {
-        let mut stmt=self.conn.prepare("SELECT p.id,p.size_bytes,p.modified_at FROM photos p LEFT JOIN photo_vectors v ON v.photo=p.id AND v.revision=?2 AND v.bytes=p.size_bytes AND v.modified=p.modified_at AND length(v.vector)=768 WHERE p.source_id=?1 AND p.media_type='image' AND p.deleted_at IS NULL AND v.photo IS NULL AND p.id>?3 ORDER BY p.id LIMIT 48")?;
+        let mut stmt=self.conn.prepare("SELECT p.id,p.size_bytes,p.modified_at,COALESCE(s.revision,0) FROM photos p LEFT JOIN photo_scan_state s ON p.id=s.photo LEFT JOIN photo_vectors v ON v.photo=p.id AND v.revision=?2 AND v.bytes=p.size_bytes AND v.modified=p.modified_at AND length(v.vector)=768 WHERE p.source_id=?1 AND p.media_type='image' AND p.deleted_at IS NULL AND v.photo IS NULL AND p.id>?3 ORDER BY p.id LIMIT 48")?;
         let rows = stmt
             .query_map(params![sid, REV, after], |r| {
                 Ok(Stamp {
                     id: r.get(0)?,
                     bytes: r.get(1)?,
                     modified: r.get(2)?,
+                    revision: r.get(3)?,
+                    trashed: false,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -76,11 +80,51 @@ impl AlbumDb {
     pub fn save_vector(&self, sid: &str, stamp: &Stamp, v: &[f32]) -> Result<bool> {
         let bytes = encode(v)?;
         Ok(self.conn.execute("INSERT OR REPLACE INTO photo_vectors(photo,revision,bytes,modified,vector)
-        SELECT id,?3,size_bytes,modified_at,?4 FROM photos WHERE id=?1 AND source_id=?2 AND size_bytes=?5 AND modified_at=?6 AND deleted_at IS NULL",
-            params![stamp.id,sid,REV,bytes,stamp.bytes,stamp.modified])?==1)
+        SELECT id,?3,size_bytes,modified_at,?4 FROM photos WHERE id=?1 AND source_id=?2 AND size_bytes=?5 AND modified_at=?6 AND deleted_at IS NULL
+            AND COALESCE((SELECT revision FROM photo_scan_state WHERE photo=?1),0)=?7",
+            params![stamp.id,sid,REV,bytes,stamp.bytes,stamp.modified,stamp.revision])?==1)
     }
     pub fn visual_stamp(&self, sid: &str, id: i64) -> Result<Stamp> {
-        Ok(self.conn.query_row("SELECT size_bytes,modified_at FROM photos WHERE source_id=?1 AND id=?2 AND deleted_at IS NULL AND media_type='image'",params![sid,id],|r|Ok(Stamp{id,bytes:r.get(0)?,modified:r.get(1)?}))?)
+        let stamp = self.thumbnail_stamp(sid, id)?;
+        ensure!(!stamp.trashed, "照片已移入回收站");
+        Ok(stamp)
+    }
+
+    // The trash grid can preview images. Recognition and search only use live photos.
+    pub fn thumbnail_stamp(&self, sid: &str, id: i64) -> Result<Stamp> {
+        Ok(self.conn.query_row(
+            "SELECT p.size_bytes,p.modified_at,COALESCE(s.revision,0),p.deleted_at IS NOT NULL
+            FROM photos p LEFT JOIN photo_scan_state s ON s.photo=p.id
+            WHERE p.source_id=?1 AND p.id=?2 AND p.media_type='image'",
+            params![sid, id],
+            |r| {
+                Ok(Stamp {
+                    id,
+                    bytes: r.get(0)?,
+                    modified: r.get(1)?,
+                    revision: r.get(2)?,
+                    trashed: r.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    /// Recheck after slow I/O, without keeping a write lock during inference.
+    pub fn save_if_current(
+        &self,
+        sid: &str,
+        stamp: &Stamp,
+        save: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let now = self.thumbnail_stamp(sid, stamp.id)?;
+        ensure!(now == *stamp, "照片已更换，已丢弃旧结果");
+        save()?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn image_style(&self, sid: &str, id: i64) -> Result<Option<(u64, Vec<f32>)>> {
         Ok(self.conn.query_row("SELECT dhash,color_sig FROM photos WHERE source_id=?1 AND id=?2 AND deleted_at IS NULL AND length(color_sig)=48",params![sid,id],|r|Ok((r.get::<_,i64>(0)? as u64,decode_sig(&r.get::<_,Vec<u8>>(1)?)))).optional()?)

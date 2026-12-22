@@ -2,7 +2,7 @@
   "api": 3,
   "id": "object-storage",
   "title": "对象存储管理",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "连接 S3 兼容存储，浏览与预览对象，批量上传下载，分享限时链接。",
   "order": 15,
   "background": false,

@@ -169,7 +169,7 @@ fn save_stream(
                 progress_text(size, total, start.elapsed().as_secs_f64())
             );
             if let Some(n) = total.filter(|n| *n > 0) {
-                let pct = ((size * 100) / n).min(98) as u8;
+                let pct = ((size * 80) / n).min(80) as u8;
                 crate::progress::report_progress(msg, pct);
             } else {
                 crate::progress::report(&msg);
@@ -177,7 +177,7 @@ fn save_stream(
         }
     }
     ensure!(total.is_none_or(|n| n == size), "下载不完整，请重新下载");
-    crate::progress::report_progress("下载完成，正在核验摘要与包内文件", 99);
+    crate::progress::report_progress("下载完成，正在核验摘要与包内文件", 80);
     ensure!(
         hex::encode(digest.finalize()).eq_ignore_ascii_case(&candidate.sha256),
         "便携包 SHA-256 与在线清单不一致，未保存文件"

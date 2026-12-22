@@ -194,6 +194,10 @@ pub fn group_ready(root: &Path, group_id: &str) -> bool {
 }
 
 pub fn sha256_file(path: &Path, expected_len: u64) -> Result<String> {
+    checked_hash(path, expected_len, &|| Ok(()))
+}
+
+fn checked_hash(path: &Path, expected_len: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
     let meta = check_regular_non_link(path)?;
     ensure!(
         meta.len() == expected_len,
@@ -205,6 +209,7 @@ pub fn sha256_file(path: &Path, expected_len: u64) -> Result<String> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
+        check()?;
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -218,27 +223,44 @@ pub fn sha256_file(path: &Path, expected_len: u64) -> Result<String> {
 }
 
 pub fn verify(root: &Path, group_id: &str) -> Result<GroupStatus> {
+    verify_with(root, group_id, || Ok(()))
+}
+
+pub fn verify_with(
+    root: &Path,
+    group_id: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<GroupStatus> {
+    check()?;
     let group = find_group(group_id)?;
     let mut problems = Vec::new();
     for asset in group.assets {
+        check()?;
         let p = file_path(root, asset.file_name);
-        if !p.exists() {
-            problems.push(format!("缺少 {}", asset.file_name));
-            continue;
-        }
-        match sha256_file(&p, asset.bytes) {
-            Ok(hash) if hash.eq_ignore_ascii_case(asset.sha256) => {}
-            Ok(_) => {
-                let _ = fs::remove_file(&p);
-                problems.push(format!(
-                    "{} 校验失败并已移除，请重新下载或导入",
-                    asset.file_name
-                ));
+        let valid = match check_regular_non_link(&p) {
+            Ok(meta) if meta.len() != asset.bytes => Ok(false),
+            Ok(_) => checked_hash(&p, asset.bytes, &check)
+                .map(|hash| hash.eq_ignore_ascii_case(asset.sha256)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                problems.push(format!("缺少 {}", asset.file_name));
+                continue;
             }
-            Err(e) => {
-                let _ = fs::remove_file(&p);
-                problems.push(format!("{} 无效（{e}）", asset.file_name));
-            }
+            Err(e) => Err(e),
+        };
+        check()?;
+        let name = asset.file_name;
+        match valid {
+            Ok(true) => {}
+            Ok(false) => match fs::remove_file(&p) {
+                Ok(()) => problems.push(format!("{name} 校验失败并已移除，请重新下载或导入")),
+                Err(e) => problems.push(format!("{name} 校验失败，未能移除（{e}）")),
+            },
+            Err(e) => problems.push(format!(
+                "{name} 暂时无法校验，文件已保留，请稍后重试（{e}）"
+            )),
         }
     }
     let mut st = status_of_group(root, group);
@@ -464,7 +486,61 @@ fn all_assets() -> impl Iterator<Item = &'static AssetSpec> {
     CATALOG.iter().flat_map(|g| g.assets.iter())
 }
 
+fn stage_asset(
+    mut reader: impl Read,
+    dest: &Path,
+    asset: &AssetSpec,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let mut out = File::create(dest)?;
+    let mut buf = [0; 64 * 1024];
+    let mut written = 0;
+    let mut digest = Sha256::new();
+    loop {
+        check()?;
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        ensure!(written <= asset.bytes, "模型文件超出预期大小");
+        out.write_all(&buf[..n])?;
+        digest.update(&buf[..n]);
+    }
+    ensure!(
+        written == asset.bytes && hex::encode(digest.finalize()).eq_ignore_ascii_case(asset.sha256),
+        "{} SHA-256 校验失败",
+        asset.file_name
+    );
+    out.sync_all()?;
+    Ok(())
+}
+
+fn install_staged(
+    root: &Path,
+    staging: &Path,
+    files: Vec<String>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    // All staged bytes have been verified. Do not interrupt the short commit between files.
+    check()?;
+    for name in &files {
+        fs::rename(staging.join(name), file_path(root, name))?;
+        let _ = fs::remove_file(part_path(root, name));
+    }
+    Ok(files)
+}
+
 pub fn import_zip(root: &Path, zip_path: &Path) -> Result<Vec<String>> {
+    import_zip_with(root, zip_path, || Ok(()))
+}
+
+pub fn import_zip_with(
+    root: &Path,
+    zip_path: &Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    check()?;
     check_regular_non_link(zip_path)?;
     let file = File::open(zip_path).context("无法打开模型压缩包")?;
     let mut archive = ZipArchive::new(file).context("无效的 ZIP 压缩包")?;
@@ -480,6 +556,7 @@ pub fn import_zip(root: &Path, zip_path: &Path) -> Result<Vec<String>> {
     let mut seen = HashSet::new();
 
     for i in 0..archive.len() {
+        check()?;
         let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
@@ -501,39 +578,29 @@ pub fn import_zip(root: &Path, zip_path: &Path) -> Result<Vec<String>> {
             entry.size()
         );
 
-        let tmp_file = staging.path().join(asset.file_name);
-        {
-            let mut out = File::create(&tmp_file)?;
-            let mut limited = (&mut entry).take(asset.bytes + 1);
-            let copied = std::io::copy(&mut limited, &mut out)?;
-            ensure!(copied == asset.bytes, "{leaf} 解压字节数异常");
-            out.sync_all()?;
-        }
-        let hash = sha256_file(&tmp_file, asset.bytes)?;
-        ensure!(
-            hash.eq_ignore_ascii_case(asset.sha256),
-            "{leaf} SHA-256 校验失败"
-        );
+        stage_asset(
+            &mut entry,
+            &staging.path().join(asset.file_name),
+            asset,
+            &check,
+        )?;
         imported.push(asset.file_name.to_string());
     }
 
     ensure!(!imported.is_empty(), "压缩包内未找到任何有效的相册模型文件");
-    for name in &imported {
-        let src = staging.path().join(name);
-        let dst = file_path(root, name);
-        let part = part_path(root, name);
-        if part.exists() {
-            let _ = fs::remove_file(&part);
-        }
-        if dst.exists() {
-            let _ = fs::remove_file(&dst);
-        }
-        fs::rename(&src, &dst)?;
-    }
-    Ok(imported)
+    install_staged(root, staging.path(), imported, &check)
 }
 
 pub fn import_dir(root: &Path, dir_path: &Path) -> Result<Vec<String>> {
+    import_dir_with(root, dir_path, || Ok(()))
+}
+
+pub fn import_dir_with(
+    root: &Path,
+    dir_path: &Path,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    check()?;
     let meta = fs::symlink_metadata(dir_path).context("所选目录不存在")?;
     ensure!(
         !meta.file_type().is_symlink() && meta.is_dir(),
@@ -545,19 +612,19 @@ pub fn import_dir(root: &Path, dir_path: &Path) -> Result<Vec<String>> {
     let mut matched = Vec::new();
 
     for asset in all_assets() {
+        check()?;
         let candidate = dir_path.join(asset.file_name);
-        if !candidate.exists() {
+        if !candidate.try_exists()? {
             continue;
         }
-        let hash = sha256_file(&candidate, asset.bytes)
-            .with_context(|| format!("{} 校验失败", asset.file_name))?;
-        ensure!(
-            hash.eq_ignore_ascii_case(asset.sha256),
-            "{} SHA-256 校验失败",
-            asset.file_name
-        );
-        let tmp = staging.path().join(asset.file_name);
-        fs::copy(&candidate, &tmp)?;
+        let meta = check_regular_non_link(&candidate)?;
+        ensure!(meta.len() == asset.bytes, "{} 大小不匹配", asset.file_name);
+        stage_asset(
+            File::open(&candidate)?,
+            &staging.path().join(asset.file_name),
+            asset,
+            &check,
+        )?;
         matched.push(asset.file_name.to_string());
     }
 
@@ -565,19 +632,7 @@ pub fn import_dir(root: &Path, dir_path: &Path) -> Result<Vec<String>> {
         !matched.is_empty(),
         "所选目录中未找到已校验匹配的相册模型文件"
     );
-    for name in &matched {
-        let src = staging.path().join(name);
-        let dst = file_path(root, name);
-        let part = part_path(root, name);
-        if part.exists() {
-            let _ = fs::remove_file(&part);
-        }
-        if dst.exists() {
-            let _ = fs::remove_file(&dst);
-        }
-        fs::rename(&src, &dst)?;
-    }
-    Ok(matched)
+    install_staged(root, staging.path(), matched, &check)
 }
 
 #[cfg(test)]
@@ -704,4 +759,56 @@ mod tests {
         assert!(!part_path(root, "mock.bin").exists());
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn review_transient_read_error_preserves_model() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir()?;
+    let spec = CATALOG[0].assets[0];
+    std::fs::create_dir_all(models_dir(tmp.path()))?;
+    let file = file_path(tmp.path(), spec.file_name);
+    let h = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(4)
+        .open(&file)?;
+    h.set_len(spec.bytes)?;
+    let code = std::fs::File::open(&file).unwrap_err().raw_os_error();
+    assert_eq!(code, Some(32));
+    let v = verify(tmp.path(), "face")?;
+    drop(h);
+    assert!(!v.ready && v.error.contains("文件已保留"));
+    assert!(file.exists());
+    Ok(())
+}
+
+#[test]
+fn cancel_between_copy_chunks_preserves_existing_model() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dest = models_dir(root.path());
+    fs::create_dir_all(&dest)?;
+    let asset = &CATALOG[0].assets[0];
+    let installed = dest.join(asset.file_name);
+    fs::write(&installed, b"previous")?;
+    let calls = std::cell::Cell::new(0);
+    let check = || {
+        calls.set(calls.get() + 1);
+        ensure!(calls.get() < 3, "停止");
+        Ok(())
+    };
+    {
+        let staging = tempfile::tempdir_in(&dest)?;
+        let result = stage_asset(
+            std::io::repeat(1),
+            &staging.path().join(asset.file_name),
+            asset,
+            &check,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "停止");
+    }
+    assert_eq!(fs::read(installed)?, b"previous");
+    assert_eq!(fs::read_dir(&dest)?.count(), 1);
+    Ok(())
 }

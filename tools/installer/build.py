@@ -1,4 +1,4 @@
-"""Build an offline, per-user Windows installer from a trusted full release ZIP."""
+"""Build a per-user Windows installer from a trusted online or offline release ZIP."""
 
 import argparse
 import hashlib
@@ -37,12 +37,16 @@ def release_info(stem, version):
     require(match, f"Unsupported 2.x host version: {version}")
     minor, patch, preview = match.groups()
     base = f"Preview{preview}" if preview else version
-    suffix = re.fullmatch(rf"Doujiao2-{re.escape(base)}(?:-R([1-9]\d*))?-win-x64", stem)
+    suffix = re.fullmatch(
+        rf"Doujiao2-{re.escape(base)}(?:-R([1-9]\d*))?(-Online)?-win-x64", stem
+    )
     require(suffix, "Archive name must identify this host version and revision")
     revision = suffix[1] or "0"
     label = f"Preview {preview}" if preview else version
     if suffix[1]:
         label += f" R{revision}"
+    if suffix[2]:
+        label += " 在线版"
     # Stable follows all previews of the same base. R numbers order rebuilds only.
     parts = [2, int(minor), int(patch), int(preview or 65535), int(revision)]
     require(
@@ -59,11 +63,13 @@ def release_info(stem, version):
     }
 
 
-def validate_layout(paths):
+def validate_layout(paths, online=False):
     ids = set()
     runtime = set()
     libraries = set()
-    for name in paths - BASE - SIDECARS:
+    channel = {"plugins.json", "plugins.sig"} if online else set()
+    require(channel <= paths, "Incomplete online catalog")
+    for name in paths - BASE - SIDECARS - channel:
         plugin = re.fullmatch(r"plugins/([a-z][a-z0-9-]*)-\d+\.\d+\.\d+\.djn", name)
         if plugin:
             require(plugin[1] not in ids, f"Duplicate plugin: {name}")
@@ -78,7 +84,8 @@ def validate_layout(paths):
         libraries.add(item[2])
     expected = {p.parent.name for p in (ROOT / "plugins").glob("*/app.json")}
     require(
-        ids == expected and "settings" in ids, f"Plugin set mismatch: {ids ^ expected}"
+        not ids if online else ids == expected and "settings" in ids,
+        f"Plugin set mismatch: {ids ^ expected}",
     )
     require(
         len(runtime) == 1
@@ -108,7 +115,14 @@ def stage(archive, expected_hash, dest):
                 len(paths) == len(names) and all(n.startswith(prefix) for n in names),
                 "Invalid release root or duplicate entries",
             )
-            validate_layout(paths)
+            online = archive.stem.endswith("-Online-win-x64")
+            validate_layout(paths, online)
+            if online:
+                require(
+                    z.getinfo(prefix + "plugins.sig").file_size == 64
+                    and 0 < z.getinfo(prefix + "plugins.json").file_size <= 524288,
+                    "Invalid online catalog",
+                )
             require(
                 sum(i.file_size for i in z.infolist()) <= 2 * 1024**3
                 and z.getinfo(prefix + "SHA256SUMS.txt").file_size <= 65536

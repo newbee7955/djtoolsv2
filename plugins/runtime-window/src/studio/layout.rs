@@ -348,37 +348,7 @@ impl Desktop {
                     .flex_col()
                     .child(content)
                     .when(self.busy && self.desk.busy_visible, |v| {
-                        let banner = kit::busy_banner(notice.clone(), self.desk.busy_percent);
-                        v.child(
-                            div()
-                                .absolute()
-                                .top(kit::space(1.5))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .px_4()
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(banner)
-                                        .when(self.desk.cancellable, |r| {
-                                            r.child(
-                                                kit::control(
-                                                    "cancel-op-top",
-                                                    "停止",
-                                                    kit::Kind::Button,
-                                                )
-                                                .on_click(cx.listener(|s, _, _, cx| {
-                                                    let _ = s.tx.send(Client::Cancel);
-                                                    s.notice = "正在取消…".into();
-                                                    cx.notify();
-                                                })),
-                                            )
-                                        }),
-                                ),
-                        )
+                        v.child(kit::progress_bar(self.desk.busy_percent))
                     }),
             )
             .child(
@@ -400,7 +370,9 @@ impl Desktop {
                             ),
                         )
                     })
-                    .child(hint(format!("配置   {}", self.desk.shelf.profile))),
+                    .when(!self.busy, |bar| {
+                        bar.child(hint(format!("配置   {}", self.desk.shelf.profile)).line_clamp(1))
+                    }),
             )
     }
 }

@@ -59,15 +59,37 @@ def main():
             "shared6",
             "workspace7",
             "shared8",
-            "../stable9",
+            "../default",
             "a/b",
         ):
             check("--profile", old_id, "--init", accepted=False)
+        check("--profile", "stable9", "--init")
+        check("--profile", "stable9", "--disable", "dev-toys")
+        prior = profiles / "stable9"
+        marker = prior / "documents" / "canary.md"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_bytes(b"prior two.x")
+        previous = snapshot([prior])
         check("--init")
         check("--verify")
-        index = profiles / "stable9/native-v1/apps.json"
+        assert (
+            snapshot([prior]) == previous
+            and not (profiles / "default/documents/canary.md").exists()
+        )
+        index = profiles / "default/native-v1/apps.json"
         installed = json.loads(index.read_bytes())
-        assert len(installed) == 16
+        assert len(installed) == 16 and installed["dev-toys"]["enabled"]
+        assert not json.loads((prior / "native-v1/apps.json").read_bytes())["dev-toys"][
+            "enabled"
+        ]
+        check("--profile", "stable9", "--init")
+        check("--profile", "stable9", "--verify")
+        assert marker.read_bytes() == b"prior two.x"
+        assert not json.loads((prior / "native-v1/apps.json").read_bytes())["dev-toys"][
+            "enabled"
+        ]
+        check("--init")
+        assert json.loads(index.read_bytes()) == installed
         expected = {p.name for p in (core.parent / "plugins").glob("*.djn")}
         assert {
             f"{app}-{slot['current']['version']}.djn" for app, slot in installed.items()
@@ -78,6 +100,7 @@ def main():
             check("--check-ui", app)
         assert before == snapshot(old)
         assert {p.name for p in profiles.iterdir()} == {
+            "default",
             "stable9",
             "plugins5",
             "phase2",
@@ -86,7 +109,7 @@ def main():
             "shared8",
         }
         print(
-            "Default stable9, 16 packages, 16 UI checks, blocked old profiles, unchanged fixtures PASS"
+            "Default profile (default), 16 packages, 16 UI checks, blocked old profiles, unchanged fixtures PASS"
         )
 
 

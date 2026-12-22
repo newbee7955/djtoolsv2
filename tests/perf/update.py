@@ -78,7 +78,15 @@ def test(core, pack, key):
                 "--",
                 "--ignored",
             ],
-            env=dict(os.environ, DJ_TEST_UPDATE_ROOT=str(root)),
+            # This test launches the controller through Cargo, outside dj-core.
+            # Supply the same version and path a packaged host would pass, even
+            # when testing a ZIP different from the current checkout.
+            env=dict(
+                os.environ,
+                DJ_TEST_UPDATE_ROOT=str(root),
+                DOUJIAO_HOST=str(core),
+                DOUJIAO_HOST_VERSION=release.decode("ascii"),
+            ),
             check=True,
         )
         staged = root / "staged"

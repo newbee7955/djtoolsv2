@@ -182,9 +182,12 @@ impl Desktop {
                 ),
             )
             .child(hint(format!(
-                "独立配置  {}    ·    数据和插件不与 1.x 共享",
+                r"数据目录  %LOCALAPPDATA%\Doujiao2\profiles\{}",
                 self.desk.shelf.profile
             )))
+            .when(self.desk.shelf.profile == "default", |page| {
+                page.child(hint("以前使用 stable9？请退出并备份原配置，再运行 dj-core.exe --profile stable9。原插件可能随包升级，两套资料不会合并。"))
+            })
     }
     fn shortcuts(&self, cx: &mut Ctx) -> Div {
         let options = self.desk.options;
@@ -551,10 +554,7 @@ impl Desktop {
                         .flex_none()
                         .child(label(GROUPS[section.group()].0))
                         .child(kit::glyph("arrow-right", kit::tokens().muted, 15.))
-                        .child(title(section.name()))
-                        .child(div().flex_1())
-                        .child(badge("当前配置"))
-                        .child(hint(self.desk.shelf.profile.clone())),
+                        .child(title(section.name())),
                 )
                 .when(section == Theme, |d| d.child(self.theme_bar(cx)))
                 .child(body),

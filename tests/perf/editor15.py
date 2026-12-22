@@ -28,7 +28,7 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.8)
     assert json.loads((root / "native-v1/apps.json").read_bytes())["markdown-editor"][
         "current"
-    ]["version"] in ("2.9.2", "2.10.0")
+    ]["version"] in ("2.9.2", "2.10.0", "2.10.1")
     docs = root / "documents"
     (docs / "a-notes").mkdir()
     (docs / "a-notes" / "my-first-file.md").write_text("test", encoding="utf8")

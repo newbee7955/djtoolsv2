@@ -15,7 +15,7 @@ try {
     if ($LASTEXITCODE) { throw 'Test UI build failed' }
     $env:RUSTC_WORKSPACE_WRAPPER=$oldWrapper
     $kit=(Get-FileHash ./target/release/dj_gpui_v1.dll).Hash
-    if ($kit -ne (Get-FileHash "$basePath/runtime/2.2.1/dj_gpui_v1.dll").Hash) {throw 'Test runtime mismatch'}
+    if ($kit -ne (Get-FileHash "$basePath/runtime/2.2.2/dj_gpui_v1.dll").Hash) {throw 'Test runtime mismatch'}
     Copy-Item ./target/release/view.dll -Destination "$dest/view.dll"
     Copy-Item -LiteralPath "$basePath/runtime" -Destination "$dest/runtime" -Recurse
     Copy-Item -LiteralPath "$basePath/dj-services.exe","$basePath/SHA256SUMS.txt","$basePath/SHA256SUMS.sig","$basePath/dj-core.exe" -Destination $dest
@@ -26,7 +26,11 @@ try {
     $env:LOCALAPPDATA="$dest/test-data"
     & "$basePath/dj-core.exe" --batch --profile perf-extract --init | Out-Null
     if ($LASTEXITCODE) {throw 'Fixture verification failed'}
-    $v=if (Test-Path -LiteralPath "$basePath/plugins/image-editor-2.7.2.djn") {'2.7.2'} else {'2.7.0'}
+    $images = @(Get-ChildItem -LiteralPath "$basePath/plugins" -File -Filter 'image-editor-*.djn')
+    if ($images.Count -ne 1 -or $images[0].BaseName -notmatch '^image-editor-([0-9]+[.][0-9]+[.][0-9]+)$') {
+        throw 'Expected one versioned image editor package'
+    }
+    $v = $Matches[1]
     $app="$dest/test-data/Doujiao2/profiles/perf-extract/native-v1/apps/image-editor/$v/app.exe"
     if (!(Test-Path -LiteralPath $app)) { throw 'Image editor controller missing' }
     & ./target/host/release/dj-pack.exe ./build/local.key ./build/app-image-editor-$v.json $app "$dest/plugins/image-editor-$v.djn" "$dest/view.dll"

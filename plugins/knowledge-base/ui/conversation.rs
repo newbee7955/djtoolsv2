@@ -69,12 +69,16 @@ impl Desktop {
             }
         };
         if targets.is_empty() {
+            self.desk.filters_panel.expanded = false;
             self.request(req, Some(Page::Ask), cx)
         } else {
             self.confirm(
                 format!("是否允许本次提问访问以下服务？\n\n{}", targets.join("\n\n")),
                 cx,
-                move |s, _, cx| s.request(req, Some(Page::Ask), cx),
+                move |s, _, cx| {
+                    s.desk.filters_panel.expanded = false;
+                    s.request(req, Some(Page::Ask), cx)
+                },
             )
         }
     }
@@ -287,6 +291,10 @@ impl Desktop {
     pub(super) fn chat(&self, cx: &mut Ctx) -> impl IntoElement {
         let d = &self.desk;
         let t = kit::tokens();
+        let compact = d.records_panel.compact;
+        let show_menu =
+            !compact || d.records_panel.show_chats || d.filters_panel.renaming_chat.is_some();
+        let expanded = d.filters_panel.expanded;
         let mut list = col()
             .id("threads")
             .flex_1()
@@ -420,11 +428,15 @@ impl Desktop {
                 .items_center()
                 .justify_center()
                 .flex_1()
-                .gap_3()
-                .child(kb_empty(
-                    "仅引用已发布且可用的资料。先收录、审核并发布，再输入问题。",
-                    self.busy,
-                ))
+                .min_h_0()
+                .gap_2()
+                .when(compact, |v| v.child(hint("先收录并发布资料，再输入问题。")))
+                .when(!compact, |v| {
+                    v.child(kb_empty(
+                        "仅引用已发布且可用的资料。先收录、审核并发布，再输入问题。",
+                        self.busy,
+                    ))
+                })
                 .child(btn(
                     cx,
                     "review",
@@ -437,15 +449,49 @@ impl Desktop {
                 ))
         };
         let header = page_header(
-            row().gap_2().child(title("AI 问答")).when(
-                d.lib.chat.as_ref().is_some_and(|c| c.turns.len() > 3),
-                |el| {
-                    el.child(small(cx, "latest", "回到最新", false, |s, _, cx| {
-                        s.desk.filters_panel.lists.latest();
-                        cx.notify()
-                    }))
-                },
-            ),
+            row()
+                .gap_2()
+                .when(compact, |v| {
+                    v.child(ghost_tool(
+                        cx,
+                        "chat-rail",
+                        if show_menu { "collapse" } else { "expand" },
+                        "对话",
+                        if show_menu {
+                            "收起最近对话"
+                        } else {
+                            "显示最近对话"
+                        },
+                        |s, _, cx| {
+                            s.desk.records_panel.show_chats = !s.desk.records_panel.show_chats;
+                            cx.notify();
+                        },
+                    ))
+                })
+                .when(!compact || !show_menu, |v| v.child(title("AI 问答")))
+                .when(compact && !show_menu, |v| {
+                    v.child(small(
+                        cx,
+                        "compact-new-chat",
+                        "新对话",
+                        false,
+                        |s, _, cx| {
+                            s.desk.lib.chat = None;
+                            s.desk.chat_id = None;
+                            s.desk.filters_panel.renaming_chat = None;
+                            cx.notify();
+                        },
+                    ))
+                })
+                .when(
+                    d.lib.chat.as_ref().is_some_and(|c| c.turns.len() > 3),
+                    |el| {
+                        el.child(small(cx, "latest", "回到最新", false, |s, _, cx| {
+                            s.desk.filters_panel.lists.latest();
+                            cx.notify()
+                        }))
+                    },
+                ),
             kit::toolbar()
                 .child(segmented(
                     cx,
@@ -465,92 +511,128 @@ impl Desktop {
                     |s, w, cx| s.open_ai(0, w, cx),
                 )),
         );
-        div().flex().flex_1().min_h_0().w_full().child(menu).child(
-            stack()
-                .p_5()
-                .gap(kit::space(1.5))
-                .child(header)
+        let main = if expanded {
+            // Use the conversation area for filtering. The composer stays mounted below it.
+            col()
+                .id("ask-filter-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .child(self.filters_view(cx))
+                .into_any_element()
+        } else {
+            col()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
                 .child(self.filters_view(cx))
                 .child(transcript)
-                .when(!d.partial.is_empty(), |v| {
-                    v.child(
-                        card()
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(show_menu, |v| v.child(menu))
+            .child(
+                stack()
+                    .min_h_0()
+                    .min_w_0()
+                    .p(if compact { kit::space(1.) } else { px(20.) })
+                    .gap(kit::space(if compact { 0.75 } else { 1.5 }))
+                    .child(header)
+                    .child(main)
+                    .when(!d.partial.is_empty(), |v| {
+                        v.child(card().flex_none().w_full().max_w(px(880.)).mx_auto().child(
+                            label(d.partial.clone()).line_clamp(if d.records_panel.short {
+                                2
+                            } else {
+                                6
+                            }),
+                        ))
+                    })
+                    .child(
+                        col()
                             .flex_none()
                             .w_full()
                             .max_w(px(880.))
                             .mx_auto()
-                            .child(label(d.partial.clone()).line_clamp(6)),
-                    )
-                })
-                .child(
-                    col()
-                        .flex_none()
-                        .w_full()
-                        .max_w(px(880.))
-                        .mx_auto()
-                        .gap_1()
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .flex_none()
-                                .w_full()
-                                .gap_2()
-                                .child(div().flex_1().min_w(px(160.)).child(self.field("ask")))
-                                .child(btn(cx, "ask", "提问 ↵", true, |s, _, cx| s.ask(cx))),
-                        )
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .w_full()
-                                .justify_between()
-                                .gap_2()
-                                .child(hint(if d.external {
-                                    d.ai.chat("ask")
-                                        .map(|p| {
-                                            format!(
-                                                "{} · {}（发送前会确认目标地址）",
-                                                p.name, p.model
-                                            )
+                            .gap_1()
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .flex_none()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w(px(160.)).child(self.field("ask")))
+                                    .child(btn(cx, "ask", "提问 ↵", true, |s, _, cx| {
+                                        s.ask(cx)
+                                    })),
+                            )
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .w_full()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        hint(if d.external {
+                                            d.ai.chat("ask")
+                                                .map(|p| {
+                                                    format!(
+                                                        "{} · {}（发送前会确认目标地址）",
+                                                        p.name, p.model
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    "尚未分配问答模型，请先配置 AI 服务。"
+                                                        .to_string()
+                                                })
+                                        } else if d.options.semantic {
+                                            format!("原文摘录 · 混合检索使用 {}", self.vector_label())
+                                        } else {
+                                            "在本机检索并摘录原文，点击引用可核对来源。".to_string()
                                         })
-                                        .unwrap_or_else(|| {
-                                            "尚未分配问答模型，请先配置 AI 服务。".to_string()
-                                        })
-                                } else if d.options.semantic {
-                                    format!("原文摘录 · 混合检索使用 {}", self.vector_label())
-                                } else {
-                                    "在本机检索并摘录原文，点击引用可核对来源。".to_string()
-                                }))
-                                .child(
-                                    row()
-                                        .gap_1()
-                                        .child(small(
-                                            cx,
-                                            "ask-private",
-                                            if d.external {
-                                                "本机模型含私密"
-                                            } else {
-                                                "摘录含私密"
-                                            },
-                                            false,
-                                            |s, _, cx| s.ask_mode(true, false, cx),
-                                        ))
-                                        .when(
-                                            d.external
-                                                && d.lib.chat.as_ref().is_some_and(|t| t.id > 0),
-                                            |r| {
-                                                r.child(small(
-                                                    cx,
-                                                    "rewrite",
-                                                    "改写追问",
-                                                    false,
-                                                    |s, _, cx| s.ask_mode(false, true, cx),
-                                                ))
-                                            },
-                                        ),
-                                ),
-                        ),
-                ),
-        )
+                                        .flex_1()
+                                        .min_w_0()
+                                        .line_clamp(2),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap_1()
+                                            .child(small(
+                                                cx,
+                                                "ask-private",
+                                                if d.external {
+                                                    "本机模型含私密"
+                                                } else {
+                                                    "摘录含私密"
+                                                },
+                                                false,
+                                                |s, _, cx| s.ask_mode(true, false, cx),
+                                            ))
+                                            .when(
+                                                d.external
+                                                    && d.lib
+                                                        .chat
+                                                        .as_ref()
+                                                        .is_some_and(|t| t.id > 0),
+                                                |r| {
+                                                    r.child(small(
+                                                        cx,
+                                                        "rewrite",
+                                                        "改写追问",
+                                                        false,
+                                                        |s, _, cx| s.ask_mode(false, true, cx),
+                                                    ))
+                                                },
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
     }
 }
 

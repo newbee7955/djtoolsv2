@@ -80,6 +80,7 @@ impl View {
                         && matches(&item.index, &self.query)
                         && (self.popup
                             || item.movable()
+                            || matches!(item.command, Target::Install(..))
                             || matches!(item.command, Target::Action(..)))
                 })
                 .collect();
@@ -134,6 +135,12 @@ impl View {
                     append(Some(i), "", false)
                 }
             }
+        } else if !items.iter().any(Item::movable)
+            && items
+                .iter()
+                .any(|i| matches!(i.command, Target::Install(_)))
+        {
+            append(None, "安装后，插件会显示在这里", false);
         } else {
             for (pinned, list, label) in [
                 (true, &prefs.pinned, "常用置顶"),

@@ -14,8 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-mod people;
 mod anchors;
+mod people;
+mod scan;
 #[cfg(test)]
 mod people_tests;
 
@@ -37,6 +38,8 @@ pub struct PhotoMetaRow {
     pub media_type: String,
     pub size_bytes: u64,
     pub modified_at: i64,
+    pub modified_nanos: u32,
+    pub metadata_ready: bool,
     pub exif: PhotoExif,
     pub place_name: String,
 }
@@ -102,6 +105,11 @@ impl AlbumDb {
                 UNIQUE(source_id, rel_key)
             );
             CREATE INDEX IF NOT EXISTS idx_photos_source_day ON photos(source_id, deleted_at, taken_at DESC);
+            CREATE TABLE IF NOT EXISTS photo_scan_state (
+                photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+                nanos INTEGER NOT NULL, ready INTEGER NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS people (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
@@ -325,176 +333,42 @@ impl AlbumDb {
         fp: Option<&ImageFingerprint>,
         thumb_rel: Option<&str>,
     ) -> Result<i64> {
-        let taken = exif.taken_at.unwrap_or(modified_at);
-        let date_day = Utc
-            .timestamp_opt(taken, 0)
-            .single()
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "未知日期".into());
-        let smart_json = fp
-            .map(|f| serde_json::to_string(&f.smart_tags).unwrap_or_else(|_| "[]".into()))
-            .unwrap_or_else(|| "[]".into());
-        let color_sig = fp.map(|f| encode_sig(&f.color_sig)).unwrap_or_default();
-        let dom_color = fp.map(|f| f.dominant_color.as_str()).unwrap_or("");
-        let dhash = fp.map(|f| f.dhash as i64).unwrap_or(0);
-        let blur = fp.map(|f| f.blur_score).unwrap_or(0.0);
-        let is_shot = i64::from(fp.is_some_and(|f| f.is_screenshot));
-        let visual_indexed = i64::from(fp.is_some());
-        let thumb = thumb_rel.unwrap_or("");
-
-        self.conn.execute(
-            r#"
-            INSERT INTO photos(
-                source_id, rel_key, file_name, media_type, size_bytes, modified_at, taken_at, date_day,
-                width, height, orientation, make, model, lens, f_number, exposure, iso, focal_length,
-                lat, lng, place_name, dominant_color, dhash, color_sig, blur_score, is_screenshot,
-                smart_tags_json, visual_indexed, thumb_rel
-            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)
-            ON CONFLICT(source_id, rel_key) DO UPDATE SET
-                file_name=excluded.file_name,
-                face_scanned=CASE WHEN photos.size_bytes!=excluded.size_bytes OR photos.modified_at!=excluded.modified_at THEN 0 ELSE photos.face_scanned END,
-                size_bytes=excluded.size_bytes,
-                modified_at=excluded.modified_at,
-                taken_at=CASE WHEN excluded.taken_at>0 THEN excluded.taken_at ELSE photos.taken_at END,
-                date_day=CASE WHEN excluded.taken_at>0 THEN excluded.date_day ELSE photos.date_day END,
-                width=CASE WHEN excluded.width>0 THEN excluded.width ELSE photos.width END,
-                height=CASE WHEN excluded.height>0 THEN excluded.height ELSE photos.height END,
-                orientation=excluded.orientation,
-                make=CASE WHEN excluded.make!='' THEN excluded.make ELSE photos.make END,
-                model=CASE WHEN excluded.model!='' THEN excluded.model ELSE photos.model END,
-                lat=COALESCE(excluded.lat, photos.lat),
-                lng=COALESCE(excluded.lng, photos.lng),
-                place_name=CASE WHEN excluded.place_name!='' THEN excluded.place_name ELSE photos.place_name END,
-                dominant_color=CASE WHEN excluded.dominant_color!='' THEN excluded.dominant_color ELSE photos.dominant_color END,
-                dhash=CASE WHEN excluded.visual_indexed=1 THEN excluded.dhash ELSE photos.dhash END,
-                color_sig=CASE WHEN excluded.visual_indexed=1 THEN excluded.color_sig ELSE photos.color_sig END,
-                blur_score=CASE WHEN excluded.visual_indexed=1 THEN excluded.blur_score ELSE photos.blur_score END,
-                is_screenshot=CASE WHEN excluded.visual_indexed=1 THEN excluded.is_screenshot ELSE photos.is_screenshot END,
-                smart_tags_json=CASE WHEN excluded.visual_indexed=1 THEN excluded.smart_tags_json ELSE photos.smart_tags_json END,
-                visual_indexed=MAX(photos.visual_indexed, excluded.visual_indexed),
-                thumb_rel=CASE WHEN excluded.thumb_rel!='' THEN excluded.thumb_rel ELSE photos.thumb_rel END
-            "#,
-            params![
-                source_id, rel_key, file_name, media_type, size_bytes as i64, modified_at, taken, date_day,
-                exif.width, exif.height, exif.orientation, exif.make, exif.model, exif.lens,
-                exif.f_number, exif.exposure, exif.iso, exif.focal_length,
-                exif.lat, exif.lng, place_name, dom_color, dhash, color_sig, blur, is_shot,
-                smart_json, visual_indexed, thumb
-            ],
-        )?;
-        let id: i64 = self.conn.query_row(
-            "SELECT id FROM photos WHERE source_id=?1 AND rel_key=?2",
-            params![source_id, rel_key],
-            |r| r.get(0),
-        )?;
-        Ok(id)
-    }
-
-    pub fn existing_photo_stamps(
-        &self,
-        source_id: &str,
-    ) -> Result<std::collections::HashMap<String, (u64, i64)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT rel_key, size_bytes, modified_at FROM photos WHERE source_id=?1",
-        )?;
-        let rows = stmt
-            .query_map([source_id], |r| {
-                let key: String = r.get(0)?;
-                let size: i64 = r.get(1)?;
-                let mtime: i64 = r.get(2)?;
-                Ok((key, (size.max(0) as u64, mtime)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows.into_iter().collect())
-    }
-
-    pub fn batch_upsert_photo_metas(
-        &self,
-        source_id: &str,
-        rows: &[PhotoMetaRow],
-    ) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                r#"
-                INSERT INTO photos(
-                    source_id, rel_key, file_name, media_type, size_bytes, modified_at, taken_at, date_day,
-                    width, height, orientation, make, model, lens, f_number, exposure, iso, focal_length,
-                    lat, lng, place_name, dominant_color, dhash, color_sig, blur_score, is_screenshot,
-                    smart_tags_json, visual_indexed, thumb_rel
-                ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,'',0,'',0.0,0,'[]',0,'')
-                ON CONFLICT(source_id, rel_key) DO UPDATE SET
-                    file_name=excluded.file_name,
-                    face_scanned=CASE WHEN photos.size_bytes!=excluded.size_bytes OR photos.modified_at!=excluded.modified_at THEN 0 ELSE photos.face_scanned END,
-                    size_bytes=excluded.size_bytes,
-                    modified_at=excluded.modified_at,
-                    taken_at=CASE WHEN excluded.taken_at>0 THEN excluded.taken_at ELSE photos.taken_at END,
-                    date_day=CASE WHEN excluded.taken_at>0 THEN excluded.date_day ELSE photos.date_day END,
-                    width=CASE WHEN excluded.width>0 THEN excluded.width ELSE photos.width END,
-                    height=CASE WHEN excluded.height>0 THEN excluded.height ELSE photos.height END,
-                    orientation=CASE WHEN excluded.width>0 OR excluded.height>0 THEN excluded.orientation ELSE photos.orientation END,
-                    make=CASE WHEN excluded.make!='' THEN excluded.make ELSE photos.make END,
-                    model=CASE WHEN excluded.model!='' THEN excluded.model ELSE photos.model END,
-                    lat=COALESCE(excluded.lat, photos.lat),
-                    lng=COALESCE(excluded.lng, photos.lng),
-                    place_name=CASE WHEN excluded.place_name!='' THEN excluded.place_name ELSE photos.place_name END
-                "#,
-            )?;
-            for row in rows {
-                let exif = &row.exif;
-                let taken = exif.taken_at.unwrap_or(row.modified_at);
-                let date_day = Utc
-                    .timestamp_opt(taken, 0)
-                    .single()
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| "未知日期".into());
-                stmt.execute(params![
-                    source_id,
-                    row.rel_key,
-                    row.file_name,
-                    row.media_type,
-                    row.size_bytes as i64,
-                    row.modified_at,
-                    taken,
-                    date_day,
-                    exif.width,
-                    exif.height,
-                    exif.orientation,
-                    exif.make,
-                    exif.model,
-                    exif.lens,
-                    exif.f_number,
-                    exif.exposure,
-                    exif.iso,
-                    exif.focal_length,
-                    exif.lat,
-                    exif.lng,
-                    row.place_name,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn prune_missing_keys(&self, source_id: &str, live_keys: &[String]) -> Result<usize> {
-        let existing: Vec<(i64, String)> = self
+        let tx = self
             .conn
-            .prepare("SELECT id, rel_key FROM photos WHERE source_id=?1")?
-            .query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let set: std::collections::HashSet<&str> = live_keys.iter().map(String::as_str).collect();
-        let mut removed = 0usize;
-        for (id, key) in existing {
-            if !set.contains(key.as_str()) {
-                self.conn.execute("DELETE FROM photos WHERE id=?1", [id])?;
-                removed += 1;
-            }
+            .is_autocommit()
+            .then(|| {
+                rusqlite::Transaction::new_unchecked(
+                    &self.conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+            })
+            .transpose()?;
+        let id = self.write_photo(
+            source_id,
+            &PhotoMetaRow {
+                rel_key: rel_key.into(),
+                file_name: file_name.into(),
+                media_type: media_type.into(),
+                size_bytes,
+                modified_at,
+                modified_nanos: 0,
+                metadata_ready: true,
+                exif: exif.clone(),
+                place_name: place_name.into(),
+            },
+        )?;
+        if fp.is_some() || thumb_rel.is_some() {
+            let current: String =
+                self.conn
+                    .query_row("SELECT thumb_rel FROM photos WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })?;
+            self.set_photo_thumb_and_fp(id, thumb_rel.unwrap_or(&current), fp)?;
         }
-        Ok(removed)
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(id)
     }
 
     pub fn set_photo_thumb_and_fp(

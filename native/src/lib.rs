@@ -13,7 +13,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"DJNATV01";
 const MAX_SIZE: u64 = 160 << 20;
 const MAX_META: usize = 65536;
-pub const PROFILE: &str = "stable9";
+pub const PROFILE: &str = "default";
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct QuickAction {
@@ -410,6 +410,14 @@ impl Store {
     pub fn initialized(&self) -> bool {
         self.index().is_file()
     }
+    /// Mark a fresh on-demand profile without installing or enabling any plugins.
+    pub fn init_empty(&self) -> Result<()> {
+        let _guard = self.lock()?;
+        if !self.initialized() {
+            self.commit(&Index::new())?;
+        }
+        Ok(())
+    }
     pub fn list(&self) -> Result<Index> {
         let mut bytes = vec![];
         match File::open(self.index()) {
@@ -610,6 +618,7 @@ impl Runtime {
         Ok(min)
     }
 }
+pub mod catalog;
 mod release;
 pub use release::{release_file, sign_release, verify_release};
 pub const GPUI_DLL: &str = "dj_gpui_v1.dll";

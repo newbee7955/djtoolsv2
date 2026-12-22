@@ -437,6 +437,9 @@ impl Model {
             ..Default::default()
         };
         let action = self.action();
+        if matches!(action, "format-json" | "yaml-to-json") {
+            ed.extra_choices = Some(("缩进".into(), vec!["2".into(), "4".into(), "tab".into()]));
+        }
         ed.live = matches!(action, "color" | "qr-code" | "checksum")
             || is_stream_hash(action)
             || action.starts_with("hmac-")

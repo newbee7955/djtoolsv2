@@ -15,6 +15,12 @@ thread_local! { static TOKENS: Cell<Tokens> = Cell::new(Tokens::default()); }
 pub fn tokens() -> Tokens {
     TOKENS.get()
 }
+/// Use the actual plugin pane, including when popped out or moved to another display.
+pub fn compact_pane(size: gpui::Size<Pixels>) -> bool {
+    let extra = (tokens().font_size - 14).max(0) as f32;
+    size.width < px(910. + 38. * extra) || size.height < px(520. + 14. * extra)
+}
+
 pub fn radius() -> Pixels {
     px(tokens().radius as f32)
 }
@@ -1150,7 +1156,21 @@ pub fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{font, height, px, readable, tokens, Tokens, TOKENS};
+    use super::{compact_pane, font, height, px, readable, tokens, Tokens, TOKENS};
+    #[test]
+    fn compact_pane_respects_window_and_type_scale() {
+        let old = tokens();
+        assert!(compact_pane(gpui::size(px(736.), px(447.))));
+        assert!(!compact_pane(gpui::size(px(1196.), px(779.))));
+        TOKENS.set(Tokens {
+            font_size: 18,
+            ..old
+        });
+        assert!(compact_pane(gpui::size(px(960.), px(680.))));
+        assert!(!compact_pane(gpui::size(px(1196.), px(779.))));
+        TOKENS.set(old);
+    }
+
     #[test]
     fn density_and_text_have_lower_bounds() {
         let saved = tokens();

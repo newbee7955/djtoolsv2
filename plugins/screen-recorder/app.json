@@ -2,7 +2,7 @@
   "api": 3,
   "id": "screen-recorder",
   "title": "屏幕录制与 GIF",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "框选区域或指定显示器，录成 MP4 或 GIF。支持系统声音、麦克风混音和屏幕批注。",
   "order": 16,
   "background": false,

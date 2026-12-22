@@ -955,9 +955,7 @@ impl Desktop {
             return;
         }
         self.notice = message;
-        if percent.is_some() {
-            self.desk.busy_percent = percent;
-        }
+        self.desk.busy_percent = percent;
         self.desk.busy_visible = true;
         cx.notify();
     }

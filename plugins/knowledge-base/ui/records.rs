@@ -32,6 +32,10 @@ pub(crate) struct Panel {
     keep: bool,
     date_filter: bool,
     hide_rail: bool,
+    pub(super) compact: bool,
+    pub(super) short: bool,
+    pub(super) show_chats: bool,
+    compact_rail: bool,
     private: bool,
     show_maintenance: bool,
     collapsed_groups: [bool; 3],
@@ -89,10 +93,21 @@ impl Panel {
             keep: false,
             date_filter: false,
             hide_rail: false,
+            compact: false,
+            short: false,
+            show_chats: false,
+            compact_rail: false,
             private: false,
             show_maintenance: false,
             collapsed_groups: [false; 3],
             rename: None,
+        }
+    }
+    fn rail_hidden(&self) -> bool {
+        if self.compact {
+            !self.compact_rail
+        } else {
+            self.hide_rail
         }
     }
     fn val(&self, id: &str, cx: &App) -> String {
@@ -284,7 +299,7 @@ impl Desktop {
     fn record_header(&self, cx: &mut Ctx) -> Div {
         let v = &self.desk.records;
         let timeline = self.desk.page == Page::Timeline;
-        let hidden = self.desk.records_panel.hide_rail;
+        let hidden = self.desk.records_panel.rail_hidden();
         let loaded = v.rows.len() + v.events.len();
         let count_text = if loaded < v.total {
             format!("已加载 {loaded} / {} 项", v.total)
@@ -304,7 +319,13 @@ impl Desktop {
                     "收起目录"
                 },
                 |s, _, cx| {
-                    s.desk.records_panel.hide_rail = !s.desk.records_panel.hide_rail;
+                    let panel = &mut s.desk.records_panel;
+                    if panel.compact {
+                        panel.compact_rail = !panel.compact_rail;
+                    } else {
+                        panel.hide_rail = !panel.hide_rail;
+                    }
+
                     cx.notify();
                 },
             ))
@@ -404,9 +425,12 @@ impl Desktop {
         let mut tools = col()
             .flex_none()
             .w_full()
-            .gap(kit::space(1.25))
+            .gap(kit::space(if p.compact { 0.65 } else { 1.25 }))
             .child(self.record_header(cx))
-            .child(self.record_search(cx));
+            .when(
+                !p.compact || p.section == Section::List || p.chosen.is_empty(),
+                |el| el.child(self.record_search(cx)),
+            );
         if let Some((is_cat, from, n)) = &p.rename {
             tools = tools.child(self.record_rename(*is_cat, from, *n, cx))
         }
@@ -512,11 +536,37 @@ impl Desktop {
             self.kb_rows(Feed::Records)
                 .render(loaded + 1, cx, Self::record_cell)
         };
+        // A scroll container reserves its full maximum height even with only one row.
+        // Keep the common list and compact review toolbar at their natural height.
+        let long_panel = p.date_filter
+            || p.rename.is_some()
+            || v.anchor.is_some()
+            || v.suggestion.is_some()
+            || v.assessment.is_some()
+            || (p.compact && !p.rail_hidden())
+            || (p.section != Section::List && !(p.compact && p.section == Section::Manage));
+        let tools = if long_panel {
+            col()
+                .id("records-tools-scroll")
+                .w_full()
+                .flex_none()
+                .min_h_0()
+                .max_h(relative(if p.section == Section::List {
+                    0.61
+                } else {
+                    0.72
+                }))
+                .overflow_y_scrollbar()
+                .child(tools)
+                .into_any_element()
+        } else {
+            tools.into_any_element()
+        };
         let content = stack()
             .min_w_0()
             .min_h_0()
-            .p_5()
-            .gap(kit::space(1.5))
+            .p(if p.compact { kit::space(1.) } else { px(20.) })
+            .gap(kit::space(if p.compact { 0.75 } else { 1.5 }))
             .child(tools)
             .child(body);
         div()
@@ -525,7 +575,7 @@ impl Desktop {
             .min_h_0()
             .min_w_0()
             .w_full()
-            .when(!p.hide_rail, |el| el.child(self.record_rail(cx)))
+            .when(!p.rail_hidden(), |el| el.child(self.record_rail(cx)))
             .child(content)
             .into_any_element()
     }

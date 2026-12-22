@@ -58,7 +58,7 @@ try {
     $hostHash = (Get-FileHash $core).Hash
     # Only this temporary copy is mutated. A missing or altered engine must not trigger a controller.
     $standalone="$sandbox/isolated"
-    $runtime="$standalone/runtime/2.2.1"
+    $runtime="$standalone/runtime/2.2.2"
     New-Item -Path $runtime -ItemType Directory | Out-Null
     $chosen=(Get-ChildItem -LiteralPath "$Base/plugins" -Filter 'file-workspace-*.djn'|Select-Object -First 1).FullName
     $testExe="$standalone/dj-core.exe"
@@ -67,10 +67,10 @@ try {
     $core=$testExe
     try {
         Assert-DoujiaoRejected --install $chosen
-        Copy-Item -LiteralPath "$Base/runtime/2.2.1/ui.sig" -Destination "$runtime/ui.sig"
+        Copy-Item -LiteralPath "$Base/runtime/2.2.2/ui.sig" -Destination "$runtime/ui.sig"
         Set-Content -LiteralPath "$runtime/dj-ui.exe" -Value "Invalid" -Encoding ascii
         Assert-DoujiaoRejected --install $chosen
-        Copy-Item -Path "$Base/runtime/2.2.1/*" -Destination $runtime -Force
+        Copy-Item -Path "$Base/runtime/2.2.2/*" -Destination $runtime -Force
         Set-Content -LiteralPath "$runtime/dj_gpui_v1.dll" -Value "Invalid" -Encoding ascii
         Assert-DoujiaoRejected --install $chosen
         if (Test-Path -LiteralPath "$sandbox/Doujiao2/profiles/$profile/native-v1/apps.json"){throw 'Bad renderer did not block install'}
@@ -110,7 +110,7 @@ try {
     $kbHash = (Get-FileHash $kb).Hash
     $marker = Join-Path $root 'uninstall-keep.txt'
     Set-Content -LiteralPath $marker -Value 'retain'
-    $engine=Join-Path $Base 'runtime/2.2.1/dj-ui.exe'
+    $engine=Join-Path $Base 'runtime/2.2.2/dj-ui.exe'
     $runtimeHash=(Get-FileHash -LiteralPath $engine).Hash
     foreach ($id in 'dev-toys','file-workspace','knowledge-base','markdown-editor','settings','video-downloader','samba-manager','time-album','clipboard-history','lan-transfer','image-editor','drop-shelf','remote-assist','video-analyzer','object-storage','screen-recorder') {
         $prior=(Get-DoujiaoInstalled)[$id].current.version

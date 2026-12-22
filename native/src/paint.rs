@@ -129,6 +129,9 @@ struct Scene {
     resources: std::collections::BTreeMap<String, resources::Usage>,
     profile: String,
     waiting: bool,
+    transfer: bool,
+    progress: Option<(String, u8)>,
+    online: bool,
     offset: usize,
     count: usize,
     step: i32,
@@ -382,6 +385,8 @@ impl Ink {
                 Filter::All => "从文件安装签名的 .djn 插件包",
                 Filter::Running => "当前没有正在运行的插件",
                 Filter::Disabled => "当前没有已停用的插件",
+                Filter::Installed => "尚未安装插件，请从全部插件中选择",
+                Filter::Updates => "当前目录没有可用更新",
             };
             self.text(
                 caption,
@@ -410,6 +415,14 @@ impl Ink {
                 t.panel,
                 t.radius + 1,
             );
+            if let Some((_, percent)) = s.progress.as_ref().filter(|(id, _)| *id == row.app.id) {
+                let mut bar = rect(left, card.bottom - p(10), room.max(0), p(4));
+                self.pill(bar, t.surface_subtle(), 2);
+                if *percent > 0 {
+                    bar.right = left + room.max(0) * i32::from(*percent) / 100;
+                    self.pill(bar, t.accent, 2);
+                }
+            }
             let mark = rect(card.left + p(14), y - p(20), p(40), p(40));
             self.pill(
                 mark,
@@ -426,7 +439,15 @@ impl Ink {
                 &row.app.icon,
                 if row.enabled { t.on_selected } else { t.muted },
             );
-            let (state, bg, fg) = if !row.installed {
+            let download;
+            let (state, bg, fg) = if let Some(o) = &row.remote {
+                download = if row.installed {
+                    format!("可升级至 {}", o.app.version)
+                } else {
+                    format!("{:.1} MiB", o.size as f64 / 1048576.)
+                };
+                (download.as_str(), t.selected, t.on_selected)
+            } else if !row.installed {
                 ("未安装", t.surface_subtle(), t.muted)
             } else if !row.enabled {
                 ("已停用", t.surface_subtle(), t.muted)
@@ -456,7 +477,11 @@ impl Ink {
             self.text(
                 &row.app.title,
                 rect(left, y0 - line / 2, name_width + p(2), line),
-                if row.enabled { t.text } else { t.muted },
+                if row.enabled || row.remote.is_some() {
+                    t.text
+                } else {
+                    t.muted
+                },
                 16,
                 true,
                 false,
@@ -492,22 +517,31 @@ impl Ink {
                 );
             }
         }
-        self.text(
-            &format!("配置  {}", s.profile),
-            rect(x + w - p(150), r.bottom - p(45), p(150), p(36)),
-            t.muted,
-            12,
-            false,
-            true,
-        );
-        let note = if !s.resources.is_empty() && s.note == tip() {
+        if !s.transfer {
+            self.text(
+                &format!("配置  {}", s.profile),
+                rect(x + w - p(150), r.bottom - p(45), p(150), p(36)),
+                t.muted,
+                12,
+                false,
+                true,
+            );
+        }
+        let note = if s.online && s.note == tip() {
+            "在左侧搜索插件，或选择多个插件一起安装。"
+        } else if !s.resources.is_empty() && s.note == tip() {
             "资源快照包含窗口和控制器的私有提交量。休眠仅释放缓存和空闲计算进程。"
         } else {
             &s.note
         };
         self.text(
             &note,
-            rect(x, r.bottom - p(45), w - p(160), p(36)),
+            rect(
+                x,
+                r.bottom - p(45),
+                w - p(if s.transfer { 182 } else { 160 }),
+                p(36),
+            ),
             if s.waiting { t.accent } else { t.muted },
             13,
             false,
@@ -541,7 +575,7 @@ pub unsafe fn draw(w: HWND, item: &DRAWITEMSTRUCT) {
     let hot = tabs::HOT.get() == item.hwndItem;
     let pressed = item.itemState & ODS_SELECTED != 0 || tabs::FRAME_BUTTON.get() == item.hwndItem;
     let is_tab = (TAB..ROW).contains(&id);
-    let filter = (FILTER_ALL..=FILTER_DISABLED).contains(&id);
+    let filter = (FILTER_ALL..=FILTER_UPDATES).contains(&id);
     let menu = id >= ROW && id % 10 == ROW_MENU;
     let chrome = is_tab || matches!(id, POP | RETURN | EARLIER | LATER | MORE);
     let mut buf = [0; 180];
@@ -565,7 +599,8 @@ pub unsafe fn draw(w: HWND, item: &DRAWITEMSTRUCT) {
         } else {
             false
         };
-        let primary = matches!(id, LOCAL | RETRY | ACCEPT)
+        let primary = matches!(id, BATCH | RETRY | ACCEPT)
+            || (id == LOCAL && !s.online)
             || id >= ROW
                 && (id % 10 == OPEN
                     || id % 10 == STATE
@@ -884,7 +919,14 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
             Default::default()
         },
         profile: ui.host.profile.clone(),
-        waiting: ui.job.is_some(),
+        waiting: ui.job.is_some() || ui.market.busy(),
+        transfer: ui.market.busy() || ui.market.queued() > 0,
+        progress: ui
+            .market
+            .queue
+            .front()
+            .map(|o| (o.app.id.clone(), ui.market.percent)),
+        online: ui.market.enabled,
         top,
         ..Default::default()
     };
@@ -978,13 +1020,18 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
         let left = rail + p(24);
         let right = width - p(28);
         let usable = right - left;
-        let wide = usable >= p(690 + (t.font_size - 14).max(0) * 24);
+        let online = ui.market.enabled;
+        let wide = usable >= p((if online { 1060 } else { 805 }) + (t.font_size - 14).max(0) * 40);
         let actions_y = top + p(16);
         let button_height = p(t.row_height - 6);
         let install_width = p(116 + (t.font_size - 14).max(0) * 6);
         put(
             LOCAL,
-            "从文件安装",
+            if online {
+                "离线安装"
+            } else {
+                "从文件安装"
+            },
             rect(
                 right - install_width,
                 actions_y,
@@ -992,16 +1039,76 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
                 button_height,
             ),
         );
-        put(
-            REFRESH,
-            "刷新",
-            rect(
-                right - install_width - p(78),
-                actions_y,
-                p(68),
-                button_height,
-            ),
-        );
+        if !online {
+            put(
+                REFRESH,
+                "刷新",
+                rect(
+                    right - install_width - p(78),
+                    actions_y,
+                    p(68),
+                    button_height,
+                ),
+            );
+        }
+        let actions_end = right - install_width - p(10);
+        let action_w = p(106 + (t.font_size - 14).max(0) * 5);
+        if online {
+            put(
+                SYNC,
+                if ui.market.syncing() {
+                    "同步中…"
+                } else {
+                    "同步目录"
+                },
+                rect(actions_end - action_w, actions_y, action_w, button_height),
+            );
+            let x = actions_end - 2 * action_w - p(10);
+            if !ui.market.picked.is_empty() {
+                put(
+                    BATCH,
+                    &format!("安装 ({})", ui.market.picked.len()),
+                    rect(x, actions_y, action_w, button_height),
+                );
+            } else {
+                let count = ui.market.queued() + usize::from(ui.market.installing.is_some());
+                let name = if count > 0 {
+                    format!("下载 ({count})")
+                } else {
+                    "下载管理".to_owned()
+                };
+                put(QUEUE, &name, rect(x, actions_y, action_w, button_height));
+            }
+            if scene.transfer {
+                let h = p(32);
+                let y = height - p(43);
+                if !ui.market.syncing() && ui.market.installing.is_none() && ui.market.queued() > 0
+                {
+                    let label = if !ui.market.paused {
+                        "暂停"
+                    } else if ui.market.failure.is_some() {
+                        "重试"
+                    } else {
+                        "继续"
+                    };
+                    put(PAUSE, label, rect(right - p(154), y, p(72), h));
+                }
+                if ui.market.installing.is_none() || ui.market.queued() > 0 {
+                    put(STOP_DOWNLOAD, "取消", rect(right - p(72), y, p(72), h));
+                }
+            }
+        } else {
+            put(
+                SYNC,
+                "在线目录",
+                rect(
+                    actions_end - p(78) - action_w,
+                    actions_y,
+                    action_w,
+                    button_height,
+                ),
+            );
+        }
         let mut filtered = Vec::with_capacity(ui.rows.len());
         let mut running = 0;
         let mut disabled = 0;
@@ -1023,19 +1130,37 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
         scene.filter = ui.filter;
         scene.match_count = filtered.len();
         let fx = if wide { left + p(138) } else { left };
-        let fy = if wide { actions_y } else { actions_y + p(44) };
+        let fy = if wide {
+            actions_y
+        } else {
+            actions_y + button_height + p(10)
+        };
         let mut next = fx + p(3);
-        let span = p(104 + (t.font_size - 14).max(0) * 6).min((right - fx - p(8)) / 3);
-        for (k, (title, total)) in [
-            ("全部", ui.rows.len()),
-            ("运行中", running),
-            ("已停用", disabled),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let mut filters = vec![(FILTER_ALL, "全部", ui.rows.len())];
+        if online {
+            filters.push((
+                FILTER_INSTALLED,
+                "已安装",
+                ui.rows.iter().filter(|r| r.installed).count(),
+            ));
+            filters.push((
+                FILTER_UPDATES,
+                "可更新",
+                ui.rows
+                    .iter()
+                    .filter(|r| Filter::Updates.includes(r, false))
+                    .count(),
+            ));
+        }
+        filters.extend([
+            (FILTER_RUNNING, "运行中", running),
+            (FILTER_DISABLED, "已停用", disabled),
+        ]);
+        let span =
+            p(104 + (t.font_size - 14).max(0) * 6).min((right - fx - p(20)) / filters.len() as i32);
+        for (cmd, title, total) in filters {
             put(
-                FILTER_ALL + k,
+                cmd,
                 &format!("{title} {total}"),
                 rect(next, fy + p(3), span, button_height - p(6)),
             );
@@ -1062,7 +1187,40 @@ pub unsafe fn layout(ui: &mut Manager, focus: bool) {
                 x -= p(7);
             };
             add(ROW_MENU, "更多操作", 36);
-            if row.available.is_some() {
+            if row.remote.is_some() && ui.market.pending(&row.app.id) {
+                let label = if ui
+                    .market
+                    .installing
+                    .as_ref()
+                    .is_some_and(|o| o.app.id == row.app.id)
+                {
+                    "安装中".into()
+                } else if ui
+                    .market
+                    .queue
+                    .front()
+                    .is_some_and(|o| o.app.id == row.app.id)
+                {
+                    if ui.market.paused {
+                        if ui.market.failure.is_some() {
+                            "待重试".into()
+                        } else {
+                            "已暂停".into()
+                        }
+                    } else {
+                        format!("下载 {}%", ui.market.percent)
+                    }
+                } else {
+                    "等待中".into()
+                };
+                add(ADD, &label, 104);
+            } else if row.remote.is_some() {
+                add(ADD, if row.installed { "升级" } else { "安装" }, 64);
+                if !dj_native::system_plugin(&row.app.id) {
+                    let picked = ui.market.selected(&row.app.id);
+                    add(PICK, if picked { "已选" } else { "选择" }, 64);
+                }
+            } else if row.available.is_some() {
                 add(ADD, if row.installed { "升级" } else { "安装" }, 64);
             }
             if row.enabled {

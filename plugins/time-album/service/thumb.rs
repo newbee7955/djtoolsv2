@@ -142,6 +142,7 @@ pub(crate) fn ensure_thumb(
         anyhow::bail!("视频项目不生成静态照片缩略图");
     }
 
+    let stamp = db.thumbnail_stamp(&source_id, photo_id)?;
     let (bytes, _) = load_photo_bytes(db, s3_cfg, proxy, &source_id, &rel_key)?;
     let ex = exif::extract_from_bytes(&bytes, &rel_key);
     let dyn_img = decode(&bytes)?;
@@ -155,8 +156,10 @@ pub(crate) fn ensure_thumb(
     let jpeg = fingerprint::make_thumbnail_jpeg(&oriented, 360)?;
 
     let rel_thumb = format!("thumbs/{photo_id}.jpg");
-    std::fs::write(root.join("time-album").join(&rel_thumb), &jpeg)?;
-    db.set_photo_thumb_and_fp(photo_id, &rel_thumb, Some(&fp))?;
+    db.save_if_current(&source_id, &stamp, || {
+        std::fs::write(root.join("time-album").join(&rel_thumb), &jpeg)?;
+        db.set_photo_thumb_and_fp(photo_id, &rel_thumb, Some(&fp))
+    })?;
     Ok(encode_b64(&jpeg))
 }
 

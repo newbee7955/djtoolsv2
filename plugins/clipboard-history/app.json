@@ -2,7 +2,7 @@
   "api": 3,
   "id": "clipboard-history",
   "title": "剪贴板历史",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "记录新复制的文字和图片，支持检索、置顶、回写、暂停和知识收录。",
   "order": 9,
   "background": true,

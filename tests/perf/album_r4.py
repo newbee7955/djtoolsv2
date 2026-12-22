@@ -44,7 +44,7 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.75)
     slots = json.loads((root / "native-v1/apps.json").read_bytes())
     print("album", slots["time-album"]["current"]["version"], flush=True)
-    assert slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0")
+    assert slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0", "2.10.1")
     path = seed(root)
     samples = root.parents[2] / "album-samples"
     with closing(sqlite3.connect(path)) as db:
@@ -145,7 +145,16 @@ def scenario(start, job, root, profile, win, core, screens):
                     strip = frame.crop((left, 60, right, 90)).convert("RGB")
                     return sum(n for n, px in strip.getcolors(35000) if max(px) < 162)
 
-                if ink(15, 352) > 50 and ink(frame.width - 145, frame.width - 15) < 8:
+                # A completed job has one dismiss button. A running job also has
+                # pause/resume to its left. Older builds have no dismiss button.
+                stable = slots["time-album"]["current"]["version"].startswith("2.10.")
+                controls = ink(frame.width - 145, frame.width - 62)
+                dismiss = ink(frame.width - 60, frame.width - 15)
+                if (
+                    ink(15, 352) > 50
+                    and controls < 8
+                    and (dismiss > 10 if stable else dismiss < 8)
+                ):
                     frame.save(screens / "legacy-ready.png")
                     return True
                 frame.save(screens / "legacy-wait.png")

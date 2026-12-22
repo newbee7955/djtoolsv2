@@ -18,7 +18,10 @@ def unpack_manifest(data, plugin, version, gpui):
     manifest = json.loads(data[76:offset])
     app = manifest["app"]
     assert app["id"] == plugin and app["version"] == version
-    assert app["runtime"]["api"] == 2 and app["runtime"]["min"] == "2.2.0"
+    minimum = (
+        "2.2.2" if plugin == "dev-toys" and version in ("2.10.1", "2.10.2") else "2.2.0"
+    )
+    assert app["runtime"]["api"] == 2 and app["runtime"]["min"] == minimum
     assert app["icon"] == plugin and app["keywords"]
     assets = {}
     for item in manifest["items"]:
@@ -154,7 +157,7 @@ def validate(
             "SHA256SUMS.txt",
         }
         expected.update(f"plugins/{plugin}-{version(plugin)}.djn" for plugin in plugins)
-        runtime = "runtime/2.2.1/" if stable else "runtime/2.2.0/"
+        runtime = "runtime/2.2.2/" if stable else "runtime/2.2.0/"
         (std_name,) = [
             Path(f).name
             for f in arc.namelist()

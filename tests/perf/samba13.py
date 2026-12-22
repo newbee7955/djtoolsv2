@@ -31,7 +31,7 @@ def scenario(start, job, root, profile, win, core, screens):
         state = json.loads((root / "native-v1/apps.json").read_bytes())
         version = state["samba-manager"]["current"]["version"]
         print("Samba version", version, flush=True)
-        assert version in {"2.8.2", "2.9.0", "2.9.1", "2.9.2", "2.10.0"}
+        assert version in {"2.8.2", "2.9.0", "2.9.1", "2.9.2", "2.10.0", "2.10.1"}
         from media282 import fixture_media
 
         fixture_media(root, profile, options.media)
@@ -217,7 +217,7 @@ def scenario(start, job, root, profile, win, core, screens):
                 snap("samba-search")
                 red, blue, yellow = count_colors("samba-search")
                 assert red < 100 and blue < 100 and yellow > 1000, (red, blue, yellow)
-                if version in ("2.9.2", "2.10.0"):
+                if version in ("2.9.2", "2.10.0", "2.10.1"):
 
                     def esc():
                         for msg, flag in ((0x100, 1), (0x101, 0xC0000001)):

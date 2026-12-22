@@ -1035,6 +1035,11 @@ impl Desktop {
             _ => self.navigate(Page::KnowledgeSettings, w, cx),
         }
     }
+    pub(crate) fn knowledge_layout(&mut self, size: gpui::Size<Pixels>) {
+        let panel = &mut self.desk.records_panel;
+        panel.compact = kit::compact_pane(size);
+        panel.short = size.height < px(560.);
+    }
     pub(super) fn library_view(&self, cx: &mut Ctx) -> AnyElement {
         let d = &self.desk;
         let current = match d.page {
@@ -1095,6 +1100,37 @@ impl Desktop {
                 move |s, w, cx| s.knowledge_tab(i, w, cx),
             ));
         }
+        if d.records_panel.compact {
+            let owner = cx.weak_entity();
+            let more = [
+                capture_label,
+                "AI 会话".into(),
+                "数据来源".into(),
+                "知识库设置".into(),
+            ];
+            let label = if current >= 4 {
+                more[current - 4].clone()
+            } else {
+                "更多".to_string()
+            };
+            tabs = tabs.child(div().flex_1()).child(kit::dropdown(
+                "kb-tabs-more",
+                label,
+                move |mut menu, _, _| {
+                    for (j, name) in more.iter().enumerate() {
+                        let weak = owner.clone();
+                        menu = menu.item(kit::menu_item(name.clone(), move |_, w, cx| {
+                            let _ = weak.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.knowledge_tab(j + 4, w, cx)
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                },
+            ));
+        } else {
         tabs = tabs.child(compact_divider());
         for (i, icon, t) in [
             (4usize, "upload", capture_label),
@@ -1118,6 +1154,7 @@ impl Desktop {
             current == 7,
             |s, w, cx| s.knowledge_tab(7, w, cx),
         ));
+        }
         let content = match d.page {
             Page::Compose => self.compose_view(cx).into_any_element(),
             Page::Article => self.article_view(cx).into_any_element(),

@@ -111,6 +111,9 @@ pub struct Editor {
     pub swatch: Option<u32>,
     pub hint: String,
     pub extra: String,
+    /// Optional short parameter with two to four choices. Older renderers use the plain extra field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_choices: Option<(String, Vec<String>)>,
     pub reset: Option<(String, String)>,
     pub result: Option<String>,
     pub commands: Vec<Button>,
@@ -207,6 +210,17 @@ mod tests {
         };
         assert!(!m.supported());
     }
+    #[test]
+    fn optional_editor_choices_preserve_plain_parameters() {
+        let legacy = serde_json::to_value(Editor::default()).unwrap();
+        assert!(legacy.get("extra_choices").is_none());
+        let mut rich = legacy.clone();
+        rich["extra_choices"] = serde_json::json!(["缩进", ["2", "4", "tab"]]);
+        let decoded: Editor = serde_json::from_value(rich.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), rich);
+        assert!(serde_json::from_value::<Editor>(legacy).is_ok());
+    }
+
     #[test]
     fn editor_ink_is_backward_compatible() {
         let mut editor = Editor::default();

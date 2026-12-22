@@ -763,7 +763,7 @@ impl Service {
             }
             Op::AlbumModelVerify(id) => {
                 crate::progress::report(&format!("正在校验相册模型「{id}」SHA-256…"));
-                let st = dj_album_models::verify(&self.root, &id)?;
+                let st = dj_album_models::verify_with(&self.root, &id, crate::progress::check)?;
                 self.status.notice = if st.ready {
                     format!("相册模型「{}」SHA-256 校验通过", st.name)
                 } else {
@@ -778,17 +778,79 @@ impl Service {
                 crate::progress::report("正在从压缩包导入并校验相册模型…");
                 let file = Path::new(&path);
                 let _pins = crate::session::pinned_local(file, true)?;
-                let imported = dj_album_models::import_zip(&self.root, file)?;
+                let imported =
+                    dj_album_models::import_zip_with(&self.root, file, crate::progress::check)?;
                 self.status.notice = format!("已从压缩包导入并校验 {} 个模型文件", imported.len());
             }
             Op::AlbumModelImportDir(dir_path) => {
                 crate::progress::report("正在从目录导入并校验相册模型…");
                 let dir = Path::new(&dir_path);
                 let _pins = platform::pin_dir(dir)?;
-                let imported = dj_album_models::import_dir(&self.root, dir)?;
+                let imported =
+                    dj_album_models::import_dir_with(&self.root, dir, crate::progress::check)?;
                 self.status.notice = format!("已从目录导入并校验 {} 个模型文件", imported.len());
             }
         }
         Ok(self.view())
     }
+}
+
+#[cfg(all(test, feature = "settings"))]
+#[test]
+fn review_cancelled_model_actions() -> Result<()> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    std::fs::create_dir_all(&root)?;
+    let mut prefs = Service::open(&root)?;
+    let dir = tmp.path().join("empty-dir");
+    std::fs::create_dir_all(&dir)?;
+    let archive = tmp.path().join("empty.zip");
+    zip::ZipWriter::new(std::fs::File::create(&archive)?).finish()?;
+    let mut reader = Command::new(
+        std::path::PathBuf::from(std::env::var("SystemRoot")?).join("System32/more.com"),
+    )
+    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()?;
+    let pipe = Arc::new(Mutex::new(reader.stdin.take().unwrap()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let guard = crate::progress::Guard::start(&pipe, &stop, false);
+    stop.store(true, Ordering::Release);
+    assert!(crate::progress::check().is_err());
+    let mut cancelled = 0;
+    for (name, op) in [
+        ("verify", Op::AlbumModelVerify("vision".into())),
+        (
+            "directory",
+            Op::AlbumModelImportDir(dir.to_string_lossy().into_owned()),
+        ),
+        (
+            "archive",
+            Op::AlbumModelImportZip(archive.to_string_lossy().into_owned()),
+        ),
+    ] {
+        let result = match prefs.handle(op) {
+            Ok(view) => format!("ok: {}", view.notice),
+            Err(e) => format!("err: {e}"),
+        };
+        println!("cancelled=true {name} -> {result}");
+        if result.contains("操作已取消") {
+            cancelled += 1;
+        }
+    }
+    drop(guard);
+    drop(pipe);
+    reader.wait()?;
+    assert_eq!(cancelled, 3);
+    Ok(())
 }

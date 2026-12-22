@@ -2,7 +2,7 @@
   "api": 3,
   "id": "remote-assist",
   "title": "远程协助",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "从安卓或电脑请求协助，核对来访设备、权限与共享屏幕。电脑间可按会话发送消息和文件。",
   "order": 13,
   "background": false,

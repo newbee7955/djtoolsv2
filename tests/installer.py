@@ -99,7 +99,7 @@ def check_link(link, target):
     check(actual.samefile(target), f"Shortcut target mismatch: {actual} vs {target}")
 
 
-def exercise(root, installer, previous, archive, link_name):
+def exercise(root, installer, previous, archive, link_name, switch=None):
     env = dict(
         os.environ,
         LOCALAPPDATA=str(root / "Local"),
@@ -229,11 +229,19 @@ def exercise(root, installer, previous, archive, link_name):
         installed = {
             f"{key}-{slot['current']['version']}.djn" for key, slot in index.items()
         }
-        check(
-            len(index) == 16 and installed == packages,
-            "Unexpected installed plugin index",
-        )
-        print("Verified installed host and all 16 bundled plugin versions", flush=True)
+        if "-Online-win-x64" in archive.stem:
+            check(not packages, "Unexpected plugin in online installation")
+            if not previous:
+                check(not index, "Online --init installed a plugin")
+            print("Verified online host, zero bundled plugins", flush=True)
+        else:
+            check(
+                len(index) == 16 and installed == packages,
+                "Unexpected installed plugin index",
+            )
+            print(
+                "Verified installed host and all 16 bundled plugin versions", flush=True
+            )
         if previous:
             setup(previous, reject=True)
             print("Downgrade refused", flush=True)
@@ -243,6 +251,26 @@ def exercise(root, installer, previous, archive, link_name):
         check_link(programs, core)
         check_link(desktop, core)
         print("Repair and shortcut targets OK", flush=True)
+        if switch:
+            other_setup, other_zip = switch
+            for exe, source in [(other_setup, other_zip), (installer, archive)]:
+                setup(exe)
+                matches_archive(app, source)
+                host("--self-test")
+                host("--init")
+                host("--verify")
+                now = json.loads((profile_dir / "native-v1/apps.json").read_bytes())
+                check(
+                    set(now) == set(index) | {"settings"},
+                    "Edition switch changed plugin choices",
+                )
+                check(
+                    canary.read_bytes() == b"retain user data", "Profile lost on switch"
+                )
+            print(
+                "Both edition switches preserved choices and retired old payloads",
+                flush=True,
+            )
         uninstall()
         check(
             marker.read_bytes() == b"unowned"

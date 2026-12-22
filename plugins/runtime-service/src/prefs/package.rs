@@ -58,13 +58,24 @@ fn inspect(
         ensure!(entry.size() <= MAX - total, "便携包解压后超过 512 MiB");
         total += entry.size();
     }
+    let online = entries.contains_key("plugins.json") || entries.contains_key("plugins.sig");
+    let packages = entries
+        .keys()
+        .any(|s| s.starts_with("plugins/") && s.ends_with(".djn"));
+    if online {
+        ensure!(
+            !packages
+                && entries.contains_key("plugins.json")
+                && entries.contains_key("plugins.sig")
+                && entries.contains_key("SHA256SUMS.sig"),
+            "在线包必须包含完整签名目录且不混入离线插件"
+        );
+    }
     ensure!(
         ["version.txt", "dj-core.exe"]
             .iter()
             .all(|s| entries.contains_key(*s))
-            && entries
-                .keys()
-                .any(|s| s.starts_with("plugins/") && s.ends_with(".djn")),
+            && (online || packages),
         "缺少豆角 2.x 版本文件、应用或离线插件"
     );
     let manifest = entries
@@ -87,9 +98,10 @@ fn inspect(
         if let Some(dst) = stage {
             ensure!(
                 entries.contains_key("dj-services.exe")
-                    && entries
-                        .keys()
-                        .any(|n| n.starts_with("plugins/settings-") && n.ends_with(".djn"))
+                    && (online
+                        || entries
+                            .keys()
+                            .any(|n| n.starts_with("plugins/settings-") && n.ends_with(".djn")))
                     && entries
                         .keys()
                         .any(|n| n.starts_with("runtime/") && n.ends_with("/ui.sig")),
@@ -104,6 +116,8 @@ fn inspect(
         ensure!(stage.is_none(), "旧版或未签名便携包只能检查，不能安装");
         false
     };
+    let mut catalog = Vec::new();
+    let mut signature = Vec::new();
     let mut version = None;
     let mut buffer = [0; 65536];
     let lines: Vec<&str> = checksums.trim_start_matches('\u{feff}').lines().collect();
@@ -113,21 +127,16 @@ fn inspect(
         crate::progress::check()?;
         let (hash, name) = line.split_once("  ").context("校验清单格式无效")?;
         let name = name.replace('\\', "/");
-        if last_report.elapsed().as_millis() >= 200 || idx + 1 == total_files {
-            last_report = std::time::Instant::now();
-            let pct = (((idx + 1) * 100) / total_files).min(99) as u8;
-            crate::progress::report_progress(
-                format!("正在校验便携包文件（{}/{total_files}）…", idx + 1),
-                pct,
-            );
-        }
         let index = entries
             .remove(&name)
             .context("校验清单含重复或缺失的文件")?;
         let mut entry = archive.by_index(index)?;
         let length = entry.size();
         ensure!(
-            length > 0 && (name != "version.txt" || length <= 128),
+            length > 0
+                && (name != "version.txt" || length <= 128)
+                && (name != "plugins.json" || length <= dj_native::catalog::LIMIT as u64)
+                && (name != "plugins.sig" || length == 64),
             "版本文件或包内容异常"
         );
         let mut output = if let Some(dst) = stage {
@@ -137,7 +146,7 @@ fn inspect(
                     && parts.iter().all(|s| !s.ends_with('.'))
                     && match parts.as_slice() {
                         ["dj-core.exe" | "dj-services.exe" | "README.md" | "version.txt"
-                        | "dependencies.txt"] => true,
+                        | "plugins.json" | "plugins.sig" | "dependencies.txt"] => true,
                         ["plugins", id] => id.ends_with(".djn"),
                         ["runtime", v, id] =>
                             Version::parse(v).is_ok()
@@ -157,6 +166,7 @@ fn inspect(
         let mut count = 0;
         let mut text = Vec::new();
         loop {
+            crate::progress::check()?;
             let n = entry.read(&mut buffer).context("便携包内容损坏")?;
             if n == 0 {
                 break;
@@ -169,12 +179,29 @@ fn inspect(
             digest.update(&buffer[..n]);
             if name == "version.txt" {
                 text.extend_from_slice(&buffer[..n]);
+            } else if name == "plugins.json" {
+                catalog.extend_from_slice(&buffer[..n]);
+            } else if name == "plugins.sig" {
+                signature.extend_from_slice(&buffer[..n]);
             }
         }
         ensure!(
             count == length && hex::encode(digest.finalize()).eq_ignore_ascii_case(hash),
             "SHA-256 校验失败，便携包内容已变化"
         );
+        if last_report.elapsed().as_millis() >= 200 || idx + 1 == total_files {
+            last_report = std::time::Instant::now();
+            let done = (idx + 1) * 100 / total_files;
+            let pct = if expected.is_some() {
+                80 + done / 5
+            } else {
+                done
+            };
+            crate::progress::report_progress(
+                format!("已校验便携包文件 {}/{total_files}", idx + 1),
+                pct.min(99) as u8,
+            );
+        }
         if name == "version.txt" {
             let value = std::str::from_utf8(&text).context("版本文件无法识别")?;
             version = Some(
@@ -185,6 +212,12 @@ fn inspect(
     }
     ensure!(entries.is_empty(), "存在未列入校验清单的文件");
     let version = version.context("版本文件缺失")?;
+    if online {
+        let index = dj_native::catalog::decode(&catalog, &signature, &dj_native::public_key()?)?;
+        index
+            .find(dj_native::SETTINGS)?
+            .compatible(&version.to_string())?;
+    }
     ensure!(version.major == 2, "仅支持豆角 2.x 便携包");
     if let Some(expected) = expected {
         ensure!(

@@ -67,6 +67,7 @@ pub(super) fn matches(index: &str, query: &str) -> bool {
 pub(super) enum Target {
     Home,
     Open(usize),
+    Install(usize),
     Action(usize, usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -102,7 +103,9 @@ pub(super) fn snapshot(ui: &Manager) -> Vec<Item> {
     let active = ui.selected.as_ref().or(ui.space.active.as_ref());
     for (i, r) in ui.rows.iter().enumerate() {
         let a = &r.app;
-        let status = if !r.installed || !r.enabled {
+        let status = if !r.installed && r.remote.is_some() {
+            Status::Closed
+        } else if !r.installed || !r.enabled {
             Status::Disabled
         } else if let Some(op) = ui.opening.iter().find(|op| op.id == a.id) {
             if op.error.is_some() {
@@ -131,19 +134,27 @@ pub(super) fn snapshot(ui: &Manager) -> Vec<Item> {
         .to_lowercase();
         let item = Item {
             id: a.id.clone(),
-            title: a.title.clone(),
+            title: if !r.installed && r.remote.is_some() {
+                format!("安装 {}", a.title)
+            } else {
+                a.title.clone()
+            },
             icon: if a.icon.is_empty() {
                 "plugin".into()
             } else {
                 a.icon.clone()
             },
-            command: Target::Open(i),
+            command: if !r.installed && r.remote.is_some() {
+                Target::Install(i)
+            } else {
+                Target::Open(i)
+            },
             status,
             active: active == Some(&a.id),
             index,
         };
         items.push(item.clone());
-        if item.enabled() {
+        if r.installed && item.enabled() {
             for (j, action) in a.actions.iter().enumerate() {
                 items.push(Item {
                     title: format!("{}  ·  {}", a.title, action.title),

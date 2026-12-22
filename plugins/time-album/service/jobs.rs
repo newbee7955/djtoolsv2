@@ -27,7 +27,7 @@ pub(crate) enum JobKind {
     ScanLocal {
         dir: PathBuf,
         name: String,
-        is_new: bool,
+        add: bool,
     },
     ScanS3 {
         name: String,
@@ -44,6 +44,7 @@ pub(crate) enum JobKind {
 
 impl Service {
     pub fn cancel_job(&mut self) {
+        self.pending_local = None;
         self.active_job_id.fetch_add(1, Ordering::AcqRel);
         self.job_cancel.store(true, Ordering::Release);
         self.job_pause.store(false, Ordering::Release);
@@ -129,12 +130,12 @@ impl Service {
 
         let handle = thread::spawn(move || {
             let res = match kind {
-                JobKind::ScanLocal { dir, name, is_new } => run_scan_local_job(
+                JobKind::ScanLocal { dir, name, add } => run_scan_local_job(
                     &root,
                     &source_id,
                     &dir,
                     &name,
-                    is_new,
+                    add,
                     &offline_cache,
                     source_gen,
                     &gen_ref,
@@ -191,6 +192,7 @@ impl Service {
                         if !wait_if_paused(source_gen, &gen_ref, &cancel, &pause) {
                             return Ok(format!("GPS 补读已中止，新增 {filled} 张"));
                         }
+                        let stamp = db.visual_stamp(&source_id, id)?;
                         if let Ok(buf) = super::actions::read_head_bytes(
                             &db,
                             s3_cfg.as_ref(),
@@ -202,7 +204,9 @@ impl Service {
                             if let (Some(lat), Some(lng)) = (ex.lat, ex.lng) {
                                 let place =
                                     dj_time_album::geo::nearest_place(lat, lng).unwrap_or_default();
-                                db.update_photo_gps(id, lat, lng, &place)?;
+                                db.save_if_current(&source_id, &stamp, || {
+                                    db.update_photo_gps(id, lat, lng, &place)
+                                })?;
                                 filled += 1;
                             }
                         }
@@ -367,7 +371,7 @@ fn run_scan_local_job(
     source_id: &str,
     dir: &Path,
     name: &str,
-    is_new: bool,
+    add: bool,
     offline_cache: &Arc<Mutex<std::collections::HashMap<String, bool>>>,
     source_gen: u64,
     gen_ref: &AtomicU64,
@@ -395,43 +399,53 @@ fn run_scan_local_job(
         },
     );
     if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
-        if is_new {
-            let _ = db.remove_source(source_id);
-        }
         return Ok("扫描已取消".into());
     }
-    if let Err(err) = dj_workspace::external(dir, root).and_then(|_| {
+    // Slow I/O can finish after the user has cancelled or chosen another source.
+    let validation = dj_workspace::external(dir, root).and_then(|_| {
         ensure!(dir.is_dir(), "所选本地相册目录不存在或当前不可访问");
         Ok(())
-    }) {
-        if is_new {
-            let _ = db.remove_source(source_id);
-            Service::emit(pipe, Event::SearchReady(source_gen));
-        } else {
+    });
+    if !wait_if_paused(source_gen, gen_ref, cancel, pause)
+        || active_job_id.load(Ordering::Acquire) != job_id
+    {
+        return Ok("扫描已取消".into());
+    }
+    if let Err(err) = validation {
+        if db.list_sources()?.iter().any(|s| s.id == source_id) {
             offline_cache
                 .lock()
                 .unwrap()
                 .insert(source_id.to_owned(), true);
-            let _ = db.mark_source_scanned(source_id, &err.to_string());
-            Service::emit(pipe, Event::SearchReady(source_gen));
+            db.mark_source_scanned(source_id, &err.to_string())?;
         }
+        Service::emit(pipe, Event::SearchReady(source_gen));
         return Err(err);
+    }
+    if add {
+        db.upsert_source(
+            source_id,
+            dj_studio::album::SourceKind::Local,
+            name,
+            &dir.to_string_lossy(),
+        )?;
+        Service::emit(pipe, Event::SearchReady(source_gen));
     }
     offline_cache
         .lock()
         .unwrap()
         .insert(source_id.to_owned(), false);
 
-    let stamps = db.existing_photo_stamps(source_id).unwrap_or_default();
+    db.begin_scan()?;
+    let mut failed_reads = 0usize;
     let mut slow_storage = remote_drive;
     let mut stack = vec![dir.to_path_buf()];
     let mut complete = true;
     let mut cancelled = false;
-    let mut keys = Vec::new();
     let mut count = 0usize;
     let mut skipped_unchanged = 0usize;
     let mut batch: Vec<PhotoMetaRow> = Vec::new();
-    let mut need_exif: Vec<(String, String, bool, u64, i64, PathBuf)> = Vec::new();
+    let mut deferred = 0usize;
     let mut last_report = Instant::now() - Duration::from_secs(1);
     let mut last_flush = Instant::now();
     let mut last_refresh = Instant::now();
@@ -492,54 +506,43 @@ fn run_scan_local_job(
                 continue;
             };
             let size = meta.len();
-            let mtime = meta
+            let modified = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            keys.push(rel_key.clone());
+                .unwrap_or_default();
+            let mtime = modified.as_secs() as i64;
+            let nanos = modified.subsec_nanos();
             count += 1;
-
-            if stamps.get(&rel_key).copied() == Some((size, mtime)) {
+            if db.scan_seen(source_id, &rel_key, size, mtime, nanos)? {
                 skipped_unchanged += 1;
-            } else if slow_storage {
-                batch.push(PhotoMetaRow {
-                    rel_key: rel_key.clone(),
-                    file_name: file_name.clone(),
-                    media_type: if is_img { "image" } else { "video" }.into(),
-                    size_bytes: size,
-                    modified_at: mtime,
-                    exif: Default::default(),
-                    place_name: String::new(),
-                });
-                need_exif.push((rel_key, file_name, is_img, size, mtime, p));
             } else {
-                let t_io = Instant::now();
-                let mut head = vec![0u8; 65536];
-                let n = File::open(&p)
-                    .and_then(|mut f| f.read(&mut head))
-                    .unwrap_or(0);
-                if t_io.elapsed().as_millis() > 40 {
-                    slow_storage = true;
-                }
-                head.truncate(n);
-                let ex = exif::extract_from_bytes(&head, &file_name);
-                let place_name = match (ex.lat, ex.lng) {
-                    (Some(lat), Some(lng)) => geo::nearest_place(lat, lng).unwrap_or_default(),
-                    _ => String::new(),
-                };
-                batch.push(PhotoMetaRow {
+                let mut row = PhotoMetaRow {
                     rel_key,
                     file_name,
                     media_type: if is_img { "image" } else { "video" }.into(),
                     size_bytes: size,
                     modified_at: mtime,
-                    exif: ex,
-                    place_name,
-                });
+                    modified_nanos: nanos,
+                    metadata_ready: false,
+                    exif: Default::default(),
+                    place_name: String::new(),
+                };
+                if slow_storage {
+                    db.defer_read(&row.rel_key)?;
+                    deferred += 1;
+                } else {
+                    let start = Instant::now();
+                    read_local_meta(&mut row, &p);
+                    slow_storage = start.elapsed().as_millis() > 40;
+                    failed_reads += usize::from(!row.metadata_ready);
+                }
+                batch.push(row);
             }
-
+            if cancel.load(Ordering::Acquire) || gen_ref.load(Ordering::Acquire) != source_gen {
+                cancelled = true;
+                break;
+            }
             if batch.len() >= 40 || (!batch.is_empty() && last_flush.elapsed().as_millis() >= 800) {
                 db.batch_upsert_photo_metas(source_id, &batch)?;
                 batch.clear();
@@ -564,86 +567,56 @@ fn run_scan_local_job(
                     format!("正在扫描「{name}」{mode} · 已发现 {count} 个媒体文件"),
                 );
             }
-            if count >= 8000 {
-                complete = false;
-                stack.clear();
-                break;
-            }
         }
         if cancelled {
             break;
         }
     }
 
+    if cancelled || !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+        return Ok(format!("已取消扫描「{name}」，已发现 {count} 个文件"));
+    }
     if !batch.is_empty() {
         db.batch_upsert_photo_metas(source_id, &batch)?;
         batch.clear();
-        emitted_once = true;
         Service::emit(pipe, Event::SearchReady(source_gen));
     }
 
-    if !cancelled && gen_ref.load(Ordering::Acquire) == source_gen {
-        if complete {
-            db.prune_missing_keys(source_id, &keys)?;
+    // A bounded second pass reads only placeholders from this connection's inventory.
+    let mut done = 0;
+    let mut after = 0;
+    while done < deferred {
+        let chunk = db.deferred_reads(source_id, after)?;
+        if chunk.is_empty() {
+            break;
         }
-        db.mark_source_scanned(source_id, "")?;
-    } else if cancelled {
-        return Ok(format!(
-            "已取消扫描「{name}」，已保留先期发现的 {count} 个文件"
-        ));
-    }
-
-    if slow_storage && !need_exif.is_empty() {
-        if !emitted_once {
-            Service::emit(pipe, Event::SearchReady(source_gen));
-        }
-        let total = need_exif.len();
-        let mut exif_batch: Vec<PhotoMetaRow> = Vec::new();
-        let mut exif_done = 0usize;
-        last_flush = Instant::now();
-        last_refresh = Instant::now();
-        for (rel_key, file_name, is_img, size, mtime, p) in need_exif {
+        for (id, mut row) in chunk {
             if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
-                if !exif_batch.is_empty() {
-                    let _ = db.batch_upsert_photo_metas(source_id, &exif_batch);
-                }
-                Service::emit(pipe, Event::SearchReady(source_gen));
                 return Ok(format!(
-                    "已列出 {count} 个文件（EXIF 补读已暂停于 {exif_done}/{total}）"
+                    "已取消补读拍摄信息（{done}/{deferred}），下次扫描将继续"
                 ));
             }
-            let mut head = vec![0u8; 65536];
-            let n = File::open(&p)
-                .and_then(|mut f| f.read(&mut head))
-                .unwrap_or(0);
-            head.truncate(n);
-            let ex = exif::extract_from_bytes(&head, &file_name);
-            let place_name = match (ex.lat, ex.lng) {
-                (Some(lat), Some(lng)) => geo::nearest_place(lat, lng).unwrap_or_default(),
-                _ => String::new(),
-            };
-            exif_batch.push(PhotoMetaRow {
-                rel_key,
-                file_name,
-                media_type: if is_img { "image" } else { "video" }.into(),
-                size_bytes: size,
-                modified_at: mtime,
-                exif: ex,
-                place_name,
-            });
-            exif_done += 1;
-            if exif_batch.len() >= 20
-                || (!exif_batch.is_empty() && last_flush.elapsed().as_millis() >= 800)
-            {
-                db.batch_upsert_photo_metas(source_id, &exif_batch)?;
-                exif_batch.clear();
+            after = id;
+            let path = dir.join(&row.rel_key);
+            read_local_meta(&mut row, &path);
+            if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+                return Ok(format!(
+                    "已取消补读拍摄信息（{done}/{deferred}），下次扫描将继续"
+                ));
+            }
+            failed_reads += usize::from(!row.metadata_ready);
+            done += 1;
+            batch.push(row);
+            if batch.len() >= 20 || last_flush.elapsed().as_millis() >= 800 {
+                db.batch_upsert_photo_metas(source_id, &batch)?;
+                batch.clear();
                 last_flush = Instant::now();
-                if last_refresh.elapsed().as_millis() >= 2000 {
+                if last_refresh.elapsed().as_secs() >= 2 {
                     last_refresh = Instant::now();
                     Service::emit(pipe, Event::SearchReady(source_gen));
                 }
             }
-            if last_report.elapsed().as_millis() >= 200 || exif_done == total {
+            if last_report.elapsed().as_millis() >= 200 || done == deferred {
                 last_report = Instant::now();
                 update_prog(
                     job_id,
@@ -651,23 +624,69 @@ fn run_scan_local_job(
                     prog_arc,
                     pipe,
                     "scan",
-                    exif_done,
-                    total,
-                    format!("正在补读「{name}」拍摄信息 {exif_done}/{total}…"),
+                    done,
+                    deferred,
+                    format!("正在补读「{name}」拍摄信息 {done}/{deferred}…"),
                 );
             }
         }
-        if !exif_batch.is_empty() {
-            db.batch_upsert_photo_metas(source_id, &exif_batch)?;
+    }
+    if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+        return Ok("扫描已取消".into());
+    }
+    if !batch.is_empty() {
+        db.batch_upsert_photo_metas(source_id, &batch)?;
+    }
+    if complete && done == deferred {
+        db.prune_unseen(source_id)?;
+    } else {
+        let msg = format!(
+            "「{name}」仅扫描部分目录，已发现 {count} 个媒体文件。请检查访问权限后刷新扫描"
+        );
+        db.mark_source_scanned(source_id, &msg)?;
+        Service::emit(pipe, Event::SearchReady(source_gen));
+        return Ok(msg);
+    }
+    let result = finish_scan(&db, source_id, name, count, skipped_unchanged, failed_reads);
+    Service::emit(pipe, Event::SearchReady(source_gen));
+    result
+}
+
+fn read_local_meta(row: &mut PhotoMetaRow, path: &Path) {
+    let mut head = Vec::new();
+    if File::open(path)
+        .and_then(|f| f.take(65536).read_to_end(&mut head))
+        .is_ok()
+    {
+        row.metadata_ready = true;
+        row.exif = exif::extract_from_bytes(&head, &row.file_name);
+        if let (Some(lat), Some(lng)) = (row.exif.lat, row.exif.lng) {
+            row.place_name = geo::nearest_place(lat, lng).unwrap_or_default();
         }
     }
+}
 
-    Service::emit(pipe, Event::SearchReady(source_gen));
-    Ok(if skipped_unchanged > 0 {
-        format!("「{name}」扫描完成：共 {count} 个媒体文件（跳过未变动 {skipped_unchanged} 个）")
-    } else {
-        format!("「{name}」扫描完成：共 {count} 个媒体文件")
-    })
+fn finish_scan(
+    db: &AlbumDb,
+    sid: &str,
+    name: &str,
+    count: usize,
+    skipped: usize,
+    failed: usize,
+) -> Result<String> {
+    if failed > 0 {
+        let msg = format!(
+            "「{name}」已列出 {count} 个文件，{failed} 个文件读取失败。请解除占用后刷新扫描"
+        );
+        db.mark_source_scanned(sid, &msg)?;
+        return Ok(msg);
+    }
+    db.mark_source_scanned(sid, "")?;
+    let mut msg = format!("「{name}」扫描完成：共 {count} 个媒体文件");
+    if skipped > 0 {
+        msg.push_str(&format!("（跳过未变动 {skipped} 个）"));
+    }
+    Ok(msg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -688,9 +707,10 @@ fn run_scan_s3_job(
 ) -> Result<String> {
     let cfg = s3_cfg.ok_or_else(|| anyhow::anyhow!("对应的对象存储连接配置不存在"))?;
     let db = AlbumDb::open(root)?;
-    let stamps = db.existing_photo_stamps(source_id).unwrap_or_default();
+    db.begin_scan()?;
+    let mut failed_reads = 0usize;
     let mut cursor: Option<String> = None;
-    let mut keys = Vec::new();
+    let mut tokens = std::collections::HashSet::new();
     let mut count = 0usize;
     let mut skipped_unchanged = 0usize;
     let mut cancelled = false;
@@ -732,19 +752,21 @@ fn run_scan_s3_job(
             if !is_img && !is_vid {
                 continue;
             }
-            keys.push(obj.key.clone());
             count += 1;
-            if stamps.get(&obj.key).copied() == Some((obj.size, obj.last_modified)) {
+            if db.scan_seen(source_id, &obj.key, obj.size, obj.last_modified, 0)? {
                 skipped_unchanged += 1;
             } else {
                 let file_name = obj.key.rsplit('/').next().unwrap_or(&obj.key).to_string();
-                let ex = if is_img {
-                    s3::get_object_range(cfg, proxy, &obj.key, 0, 131071)
-                        .map(|b| exif::extract_from_bytes(&b, &file_name))
-                        .unwrap_or_default()
+                let head = if is_img {
+                    s3::get_object_range(cfg, proxy, &obj.key, 0, 131071).ok()
                 } else {
-                    Default::default()
+                    None
                 };
+                let metadata_ready = !is_img || head.is_some();
+                failed_reads += usize::from(!metadata_ready);
+                let ex = head
+                    .map(|b| exif::extract_from_bytes(&b, &file_name))
+                    .unwrap_or_default();
                 let place_name = match (ex.lat, ex.lng) {
                     (Some(lat), Some(lng)) => geo::nearest_place(lat, lng).unwrap_or_default(),
                     _ => String::new(),
@@ -755,9 +777,15 @@ fn run_scan_s3_job(
                     media_type: if is_img { "image" } else { "video" }.into(),
                     size_bytes: obj.size,
                     modified_at: obj.last_modified,
+                    modified_nanos: 0,
+                    metadata_ready,
                     exif: ex,
                     place_name,
                 });
+            }
+            if cancel.load(Ordering::Acquire) || gen_ref.load(Ordering::Acquire) != source_gen {
+                cancelled = true;
+                break;
             }
             if batch.len() >= 20 || (!batch.is_empty() && last_flush.elapsed().as_millis() >= 800) {
                 db.batch_upsert_photo_metas(source_id, &batch)?;
@@ -782,38 +810,29 @@ fn run_scan_s3_job(
                     format!("正在扫描对象存储「{name}」· 已发现 {count} 个媒体"),
                 );
             }
-            if count >= 4000 {
-                break;
-            }
         }
         if cancelled {
             break;
         }
         cursor = page.next_token;
-        if cursor.is_none() || count >= 4000 {
-            break;
+        let Some(token) = cursor.as_ref() else { break };
+        if !tokens.insert(token.clone()) {
+            db.mark_source_scanned(source_id, "对象存储返回重复的分页标记")?;
+            anyhow::bail!("对象存储返回重复的分页标记，保留原有资料，请重试");
         }
+    }
+    if cancelled || !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+        return Ok(format!(
+            "已取消扫描对象存储「{name}」，已发现 {count} 个媒体"
+        ));
     }
     if !batch.is_empty() {
         db.batch_upsert_photo_metas(source_id, &batch)?;
-        Service::emit(pipe, Event::SearchReady(source_gen));
     }
-    if !cancelled && gen_ref.load(Ordering::Acquire) == source_gen {
-        if count < 4000 && cursor.is_none() {
-            db.prune_missing_keys(source_id, &keys)?;
-        }
-        db.mark_source_scanned(source_id, "")?;
-    } else if cancelled {
-        return Ok(format!(
-            "已取消扫描对象存储「{name}」，已保留先期发现的 {count} 个媒体"
-        ));
-    }
+    db.prune_unseen(source_id)?;
+    let result = finish_scan(&db, source_id, name, count, skipped_unchanged, failed_reads);
     Service::emit(pipe, Event::SearchReady(source_gen));
-    Ok(if skipped_unchanged > 0 {
-        format!("对象存储「{name}」扫描完成：共 {count} 个媒体（跳过未变动 {skipped_unchanged} 个）")
-    } else {
-        format!("对象存储「{name}」扫描完成：共 {count} 个媒体")
-    })
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,6 +983,7 @@ fn run_face_job(
             break;
         }
         failures += 1;
+        let stamp = db.visual_stamp(source_id, id)?;
         if let Ok((bytes, _)) = load_photo_bytes(&db, s3_cfg, proxy, source_id, &key) {
             let ex = exif::extract_from_bytes(&bytes, &key);
             if let Ok(dyn_img) = super::thumb::decode(&bytes) {
@@ -978,7 +998,12 @@ fn run_face_job(
                 };
                 failures -= 1;
                 found_faces += detected.len();
-                db.record_detected_faces(source_id, id, &detected)?;
+                if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+                    return Ok(format!("人脸扫描已取消（已扫描 {done}/{total}）"));
+                }
+                db.save_if_current(source_id, &stamp, || {
+                    db.record_detected_faces(source_id, id, &detected)
+                })?;
             }
         }
         done += 1;
@@ -1041,19 +1066,22 @@ fn run_ocr_job(
         if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
             return Ok(format!("照片 OCR 识别已中止（已完成 {done}/{total}）"));
         }
+        let stamp = db.visual_stamp(source_id, item.id)?;
         if let Ok((bytes, _)) = load_photo_bytes(&db, s3_cfg, proxy, source_id, &item.rel_key) {
             if let Ok(text) = crate::ai_tools::ocr::recognize_bytes(&bytes, None) {
                 if !text.trim().is_empty() {
                     matched += 1;
                 }
-                let _ = db.set_photo_ocr(
-                    item.id,
-                    if text.trim().is_empty() {
-                        " "
-                    } else {
-                        text.trim()
-                    },
-                );
+                db.save_if_current(source_id, &stamp, || {
+                    db.set_photo_ocr(
+                        item.id,
+                        if text.trim().is_empty() {
+                            " "
+                        } else {
+                            text.trim()
+                        },
+                    )
+                })?;
             }
         }
         done += 1;

@@ -5,6 +5,7 @@ ZIPs. Do not distribute either temporary installer.
 """
 
 import argparse
+from importlib import import_module
 import secrets
 import shutil
 import subprocess
@@ -16,10 +17,19 @@ import installer
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "tools/installer"))
-import build as setup
+setup = import_module("build")
 
 
-def exercise(current, digest, iscc, previous=None, prior_digest=None, screens=None):
+def exercise(
+    current,
+    digest,
+    iscc,
+    previous=None,
+    prior_digest=None,
+    screens=None,
+    switch=None,
+    switch_hash=None,
+):
     compiler = setup.compiler(iscc)
     nonce = secrets.token_hex(8)
     identity = "Doujiao2.Test." + nonce
@@ -62,9 +72,18 @@ def exercise(current, digest, iscc, previous=None, prior_digest=None, screens=No
                 copy = root / previous.name
                 shutil.copyfile(previous, copy)
                 old = compile_zip(copy, prior_digest, "2.0.0-preview.14")
-            new = compile_zip(
-                current, digest, (SOURCE / "release-version.txt").read_text("ascii")
-            )
+            version = (SOURCE / "release-version.txt").read_text("ascii")
+            new = compile_zip(current, digest, version)
+            alternate = None
+            if switch:
+                if not switch_hash or ("-Online-" in current.name) == (
+                    "-Online-" in switch.name
+                ):
+                    raise ValueError(
+                        "Supply the opposite edition and its trusted ZIP SHA-256"
+                    )
+                src = switch.resolve(strict=True)
+                alternate = (compile_zip(src, switch_hash, version), src)
 
         if screens:
             subprocess.run(
@@ -83,7 +102,7 @@ def exercise(current, digest, iscc, previous=None, prior_digest=None, screens=No
         key = installer.APP_KEY.replace("Doujiao2.Desktop", identity)
         assert identity in key
         with patch.object(installer, "APP_KEY", key):
-            installer.exercise(root, new, old, current, name + ".lnk")
+            installer.exercise(root, new, old, current, name + ".lnk", alternate)
         assert installer.registration() == original
 
 
@@ -97,6 +116,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--previous-r4", type=Path)
     parser.add_argument("--previous-sha256")
+    parser.add_argument("--switch-zip", type=Path)
+    parser.add_argument("--switch-sha256")
     args = parser.parse_args()
     exercise(
         args.archive.resolve(strict=True),
@@ -105,4 +126,6 @@ if __name__ == "__main__":
         args.previous_r4,
         args.previous_sha256,
         args.screens,
+        args.switch_zip,
+        args.switch_sha256,
     )

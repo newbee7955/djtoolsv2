@@ -420,7 +420,9 @@ pub fn list_objects_page(
         .map(|s| s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let next_token = if truncated {
-        extract_tag(&xml, "NextContinuationToken")
+        let token = extract_tag(&xml, "NextContinuationToken").filter(|s| !s.is_empty());
+        ensure!(token.is_some(), "对象列表不完整，缺少分页标记");
+        token
     } else {
         None
     };

@@ -46,6 +46,16 @@ const ROW_INFO: usize = 8;
 const FILTER_ALL: usize = 30;
 const FILTER_RUNNING: usize = 31;
 const FILTER_DISABLED: usize = 32;
+const FILTER_INSTALLED: usize = 33;
+const FILTER_UPDATES: usize = 34;
+const SYNC: usize = 35;
+const BATCH: usize = 36;
+const PAUSE: usize = 37;
+const STOP_DOWNLOAD: usize = 38;
+const QUEUE: usize = 39;
+const PICK: usize = 9;
+#[path = "market.rs"]
+mod market;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -53,6 +63,8 @@ enum Filter {
     All,
     Running,
     Disabled,
+    Installed,
+    Updates,
 }
 impl Filter {
     fn command(self) -> usize {
@@ -60,6 +72,8 @@ impl Filter {
             Self::All => FILTER_ALL,
             Self::Running => FILTER_RUNNING,
             Self::Disabled => FILTER_DISABLED,
+            Self::Installed => FILTER_INSTALLED,
+            Self::Updates => FILTER_UPDATES,
         }
     }
     fn includes(self, row: &Row, running: bool) -> bool {
@@ -67,6 +81,8 @@ impl Filter {
             Self::All => true,
             Self::Running => row.installed && row.enabled && running,
             Self::Disabled => row.installed && !row.enabled,
+            Self::Installed => row.installed,
+            Self::Updates => row.installed && (row.available.is_some() || row.remote.is_some()),
         }
     }
 }
@@ -187,6 +203,7 @@ unsafe fn tray(w: HWND, op: u32) {
 struct Row {
     app: App,
     available: Option<(App, PathBuf)>,
+    remote: Option<dj_native::catalog::Offer>,
     installed: bool,
     enabled: bool,
     previous: Option<String>,
@@ -390,6 +407,7 @@ struct Manager {
     controls: Vec<usize>,
     page: usize,
     filter: Filter,
+    market: market::Market,
     resources: resources::Resources,
     note: String,
     launches: Vec<(Option<Launch>, std::thread::JoinHandle<Result<()>>)>,
@@ -457,6 +475,7 @@ impl Manager {
                     enabled: s.enabled,
                     previous: s.previous.map(|p| p.version),
                     available: None,
+                    remote: None,
                 },
             );
         }
@@ -467,6 +486,7 @@ impl Manager {
                 enabled: false,
                 previous: None,
                 available: None,
+                remote: None,
             });
             if !r.installed
                 || semver::Version::parse(&r.app.version)? < semver::Version::parse(&a.version)?
@@ -474,6 +494,7 @@ impl Manager {
                 r.available = Some((a, p));
             }
         }
+        self.merge_offers(&mut rows)?;
         self.rows = rows.into_values().collect();
         self.rows.sort_by_key(|r| r.app.order);
         // A previous manifest may not declare its icon. The ID can select a
@@ -754,18 +775,31 @@ impl Manager {
             };
             if let Some(answer) = answer {
                 self.job = None;
+                let installed = self.market.installing.take();
+                if let (Some(offer), Err(error)) = (&installed, &answer) {
+                    self.note = format!("{} · {error}", offer.app.title);
+                    self.market.failure = Some(self.note.clone());
+                    self.market.paused = true;
+                    self.market.queue.push_front(offer.clone());
+                    self.refresh()?;
+                    return Ok(());
+                }
                 if answer? {
                     unsafe {
                         DestroyWindow(self.w);
                     }
                     return Ok(());
                 }
-                self.note = "操作完成，其他插件保持运行。".into();
+                self.note = installed.map_or_else(
+                    || "操作完成，其他插件保持运行。".into(),
+                    |o| format!("{} {} 安装完成", o.app.title, o.app.version),
+                );
                 self.refresh()?;
                 self.start_services(None);
                 return Ok(());
             }
         }
+        self.step_market()?;
         rebuild |= self.progress();
         if self.changed != self.stamp() {
             self.refresh()?;
@@ -813,6 +847,12 @@ impl Manager {
             COLLAPSE => unsafe { rail::toggle(self.w) },
             CANCEL | RETRY | DETAILS | EARLIER | LATER | MORE => self.tab_command(cmd)?,
 
+            SYNC | BATCH | PAUSE | STOP_DOWNLOAD => self.control_download(cmd)?,
+            QUEUE => self.show_queue(),
+            QUIT if self.market.busy() => {
+                self.market.quitting = true;
+                self.control_download(STOP_DOWNLOAD)?;
+            }
             QUIT => self.job(|host| {
                 for id in host.store.list()?.keys() {
                     host.stop(id)?;
@@ -821,12 +861,14 @@ impl Manager {
                 Ok(true)
             })?,
             REFRESH => self.refresh()?,
-            FILTER_ALL | FILTER_RUNNING | FILTER_DISABLED
+            FILTER_ALL | FILTER_RUNNING | FILTER_DISABLED | FILTER_INSTALLED | FILTER_UPDATES
                 if self.selected.is_none() && self.space.active.is_none() =>
             {
                 self.filter = match cmd {
                     FILTER_RUNNING => Filter::Running,
                     FILTER_DISABLED => Filter::Disabled,
+                    FILTER_INSTALLED => Filter::Installed,
+                    FILTER_UPDATES => Filter::Updates,
                     _ => Filter::All,
                 };
                 self.page = 0;
@@ -883,6 +925,10 @@ impl Manager {
                 };
                 let id = row.app.id.clone();
                 let title = row.app.title.clone();
+                if cmd % 10 == PICK {
+                    self.choose_offer(&row);
+                    return Ok(());
+                }
                 if cmd % 10 == ROW_MENU {
                     return self.row_menu(i, &row);
                 }
@@ -925,6 +971,16 @@ impl Manager {
                     self.layout(false);
                     return Ok(());
                 }
+                if cmd % 10 == ADD {
+                    if let Some(offer) = row.remote {
+                        if self.market.pending(&id) {
+                            self.show_queue();
+                            return Ok(());
+                        }
+                        return self.add_offers(vec![offer]);
+                    }
+                }
+                ensure!(!self.market.pending(&id), "请先完成或取消此插件的下载任务");
                 let op = match cmd % 10 {
                     ADD => {
                         let (a, path) = row.available.context("没有可用版本")?;
@@ -1083,6 +1139,7 @@ pub fn run(
         SetTimer(w, 11, 250, None);
         let mut ui = Manager {
             w,
+            market: market::Market::new(host.is_online()),
             host: Arc::new(host),
             rows: vec![],
             space: Workspace::default(),
@@ -1126,6 +1183,9 @@ pub fn run(
         // Background dispatch is separate from foreground navigation.
         if !ui.launches.iter().any(|(tag, _)| tag.is_none()) {
             ui.start_services(None);
+        }
+        if ui.host.is_online() {
+            ui.sync_market()?;
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

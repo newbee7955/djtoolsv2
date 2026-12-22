@@ -93,7 +93,7 @@ def scenario(start, job, root, profile, win, core, screens):
     samba13.options = SimpleNamespace(
         upgrade=None,
         fixture=Path("target/release/examples/fixture13.exe"),
-        media=Path("build/media-tools/ffmpeg.exe"),
+        media=args.media,
     )
     done = False
 
@@ -171,6 +171,12 @@ if __name__ == "__main__":
     parser.add_argument("core", type=Path)
     parser.add_argument("--screens", type=Path, required=True)
     parser.add_argument("--cycles", type=int, choices=range(1, 11))
+    parser.add_argument(
+        "--media",
+        type=Path,
+        default=Path("build/media-tools/ffmpeg.exe"),
+        help="test ffmpeg.exe for the isolated Samba fixture",
+    )
     args = parser.parse_args()
     screens = args.screens.resolve()
     screens.mkdir(exist_ok=True, parents=True)

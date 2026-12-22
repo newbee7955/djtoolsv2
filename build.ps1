@@ -7,11 +7,22 @@ param(
     [switch]$UpgradeSample,
     [switch]$StageOnly,
     [switch]$Installer,
+    [switch]$Online,
+    [string]$PluginTag,
+    [string]$PreviousCatalog,
+    [string]$ReusePackages,
     [string]$OutputDirectory = "$PSScriptRoot/dist"
 )
 $ErrorActionPreference = 'Stop'
 if ($Installer -and ($StageOnly -or $Plugin -ne 'all')) {
     throw '-Installer needs a complete release ZIP. Use it with -Plugin all and without -StageOnly.'
+}
+if (($Online -and ($StageOnly -or $Plugin -ne 'all')) -or (($PluginTag -or $PreviousCatalog) -and !$Online)) {
+    throw '-Online requires a full release, -PluginTag and -PreviousCatalog require -Online.'
+}
+if ($ReusePackages) {
+    if (!$Online -or $UpgradeSample) { throw '-ReusePackages requires -Online without -UpgradeSample.' }
+    $ReusePackages = (Resolve-Path -LiteralPath $ReusePackages).Path
 }
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $version = (Get-Content -LiteralPath "$PSScriptRoot/release-version.txt" -Raw).Trim()
@@ -90,7 +101,7 @@ try {
         Copy-Item -LiteralPath $core -Destination "$dest/dj-core-$version.exe" -Force
         if ($Plugin -eq 'host') { Write-Host "Host  $dest/dj-core-$version.exe"; return }
     }
-    $runtime='runtime/2.2.1'
+    $runtime='runtime/2.2.2'
     $wrapper=Join-Path $PSScriptRoot 'build/ui-rustc.exe'
     $kit="$target/release/dj_gpui_v1.dll"
     if ($Plugin -notin 'file-workspace','dev-toys') {
@@ -108,10 +119,10 @@ try {
         $stdlib=$std[0].Name
         New-Item -ItemType Directory -Force -Path "$base/$runtime" | Out-Null
         Copy-Item -LiteralPath "$target/release/dj-ui.exe",$kit,$std[0].FullName -Destination "$base/$runtime" -Force
-        Invoke-DoujiaoTool $pack @("$PSScriptRoot/build/local.key",'--runtime',"$base/$runtime",'2.2.1') | Out-Null
+        Invoke-DoujiaoTool $pack @("$PSScriptRoot/build/local.key",'--runtime',"$base/$runtime",'2.2.2') | Out-Null
         if ($Plugin -eq 'runtime') { Write-Host "Runtime $base/$runtime"; return }
     }
-    if ($Plugin -in 'all','knowledge-base','markdown-editor','dev-toys') {
+    if (!$ReusePackages -and $Plugin -in 'all','knowledge-base','markdown-editor','dev-toys') {
         Invoke-DoujiaoCargo run --release --locked -q -p xtask '--' workers $Plugin
     }
     $files = @()
@@ -131,6 +142,13 @@ try {
         $meta = "$PSScriptRoot/plugins/$id/app.json"
         $data = Get-Content -Encoding UTF8 $meta -Raw | ConvertFrom-Json
         if ($data.id -ne $id) { throw "ID mismatch for $id" }
+        if ($ReusePackages) {
+            $leaf = "$id-$($data.version).djn"
+            Copy-Item -LiteralPath "$ReusePackages/$leaf" -Destination "$signed/$leaf" -Force
+            Copy-Item -LiteralPath "$signed/$leaf" -Destination "$base/plugins/$leaf" -Force
+            $files += "plugins/$leaf"
+            continue
+        }
         $parts = @()
         $versions = switch ($mode) { 'knowledge' {'2.0.1'} 'markdown' {'2.0.0'} 'tools' {'2.0.0';'2.0.1'} }
         foreach ($v in $versions) {
@@ -223,8 +241,21 @@ try {
     Move-Item -LiteralPath $tmp -Destination "$export.zip" -Force
     $archiveHash = Get-FileHash -LiteralPath "$export.zip" -Algorithm SHA256
     $archiveHash
+    if ($Online) {
+        if (!$PluginTag) { $PluginTag = "plugins-$version" }
+        $options = @('--base',$base,'--output',$dest,'--pack',$pack,'--tag',$PluginTag)
+        if ($PreviousCatalog) { $options += @('--previous',$PreviousCatalog) }
+        & py -3 -X utf8 -B tools/plugin_release.py @options
+        if ($LASTEXITCODE -ne 0) { throw 'Online packaging failed.' }
+        if ($Installer) {
+            $onlineZip = "$dest/$appName-Online-win-x64.zip"
+            $onlineHash = (Get-FileHash -LiteralPath $onlineZip).Hash
+            & py -3 -X utf8 -B tools/installer/build.py $onlineZip --sha256 $onlineHash --output $dest
+            if ($LASTEXITCODE -ne 0) { throw 'Online installer compilation failed.' }
+        }
+    }
     if ($Installer) {
-        & python -X utf8 -B tools/installer/build.py "$export.zip" --sha256 $archiveHash.Hash --output $dest
+        & py -3 -X utf8 -B tools/installer/build.py "$export.zip" --sha256 $archiveHash.Hash --output $dest
         if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed. The ZIP is still available.' }
     }
 } finally {

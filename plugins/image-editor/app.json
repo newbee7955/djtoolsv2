@@ -2,7 +2,7 @@
   "api": 3,
   "id": "image-editor",
   "title": "图片编辑器",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "框选时直接标注、打码、贴图和复制，支持粘贴、裁剪与本地图库。",
   "order": 11,
   "background": false,

@@ -1,6 +1,42 @@
 use super::*;
 
+fn applicable(card: &kb::Card, action: A) -> bool {
+    if card.trashed || card.archived {
+        return matches!(action, A::Restore) || (card.archived && matches!(action, A::Trash));
+    }
+    match action {
+        A::Publish => card.review && !card.private,
+        A::Withdraw | A::Reject => card.review,
+        A::Submit => !card.review && card.published != Some(card.version),
+        A::Pause => card.published.is_some() && !card.paused,
+        A::Resume => card.published.is_some() && card.paused && !card.private,
+        A::Favorite(v) => card.favorite != v,
+        A::Private(v) => card.private != v,
+        A::Restore => false,
+        A::Archive | A::Trash => true,
+    }
+}
+
 impl Desktop {
+    fn batch_action(&mut self, selected: Vec<Revision>, action: A, name: &str, cx: &mut Ctx) {
+        if self.busy || self.desk.records_panel.keys() != selected {
+            return;
+        }
+        let warning = match action {
+            A::Publish | A::Resume | A::Private(false) => "有效发布版可用于检索、导出和问答。",
+            A::Trash | A::Archive | A::Pause | A::Private(true) => "相关问答引用和索引将停用。",
+            A::Reject => "如有旧发布版则退回旧版本，否则退为草稿。",
+            _ => "全部资料均符合要求才会执行。",
+        };
+        let n = selected.len();
+        self.record_confirm(
+            selected,
+            Edit::Act(action),
+            format!("对所选 {n} 篇执行「{name}」？\n\n{warning}"),
+            cx,
+        )
+    }
+
     pub(super) fn record_confirm(
         &mut self,
         selected: Vec<Revision>,
@@ -83,7 +119,7 @@ impl Desktop {
         let v = &self.desk.records;
         let n = p.chosen.len();
         let mut line = row().flex_none().flex_wrap().w_full().gap_2();
-        if v.total > 0 {
+        if v.total > 0 && (!p.compact || n == 0) {
             let selected = p.chosen.iter().map(|c| c.0 .0).collect::<HashSet<_>>();
             let all = v
                 .rows
@@ -126,6 +162,9 @@ impl Desktop {
             ));
         }
         if n == 0 {
+            if p.compact {
+                return line;
+            }
             let tip = match v.query.mode {
                 Scope::Pending => "可手动移动分类或逐篇确认补做 AI 归类。",
                 Scope::Recent => "普通收录 24 小时内可撤销，会话与连接器请在来源页处理。",
@@ -210,14 +249,16 @@ impl Desktop {
             .map(|(i, (key, name))| format!("{} · {} v{}", i + 1, short(name, 18), key.1))
             .collect::<Vec<_>>()
             .join("     ");
-        panel = panel.child(
-            hint(if n > 3 {
-                format!("{names} 等 {n} 篇")
-            } else {
-                names.clone()
-            })
-            .line_clamp(2),
-        );
+        if !p.compact || p.section != Section::Manage {
+            panel = panel.child(
+                hint(if n > 3 {
+                    format!("{names} 等 {n} 篇")
+                } else {
+                    names.clone()
+                })
+                .line_clamp(2),
+            );
+        }
         if let Some((kind, reason)) = &self.desk.records.assessment {
             panel = panel.child(label(format!("AI 判断为{kind}。{reason}")));
         }
@@ -284,10 +325,22 @@ impl Desktop {
         match p.section {
             Section::Manage => {
                 let mut buttons = row().flex_wrap().gap_1();
-                for (i, (action, name)) in [
+                let keys = p.keys();
+                let cards: Vec<_> = keys
+                    .iter()
+                    .filter_map(|key| {
+                        self.desk
+                            .records
+                            .rows
+                            .iter()
+                            .map(|r| &r.card)
+                            .find(|c| (c.id, c.version) == *key)
+                    })
+                    .collect();
+                let actions: Vec<_> = [
                     (A::Publish, "审核发布"),
-                    (A::Withdraw, "撤回草稿"),
                     (A::Reject, "驳回修订"),
+                    (A::Withdraw, "撤回草稿"),
                     (A::Submit, "提交审核"),
                     (A::Pause, "暂停"),
                     (A::Resume, "恢复使用"),
@@ -300,36 +353,44 @@ impl Desktop {
                     (A::Restore, "恢复资料"),
                 ]
                 .into_iter()
-                .enumerate()
-                {
+                .filter(|(action, _)| {
+                    !keys.is_empty()
+                        && cards.len() == keys.len()
+                        && cards.iter().all(|c| applicable(c, *action))
+                })
+                .collect();
+                for (i, &(action, name)) in actions.iter().take(2).enumerate() {
+                    let selected = keys.clone();
                     buttons = buttons.child(small(
                         cx,
                         format!("r-batch-{i}"),
                         name,
                         i == 0,
-                        move |s, _, cx| {
-                            let warning = match action {
-                                A::Publish | A::Resume | A::Private(false) => {
-                                    "有效发布版可用于检索、导出和问答。"
-                                }
-                                A::Trash | A::Archive | A::Pause | A::Private(true) => {
-                                    "相关问答引用和索引将停用。"
-                                }
-                                A::Reject => "如有旧发布版则退回旧版本，否则退为草稿。",
-                                _ => "全部资料均符合要求才会执行。",
-                            };
-                            s.record_confirm(
-                                s.desk.records_panel.keys(),
-                                Edit::Act(action),
-                                format!("对所选 {n} 篇执行「{name}」？\n\n{warning}"),
-                                cx,
-                            );
-                        },
+                        move |s, _, cx| s.batch_action(selected.clone(), action, name, cx),
                     ));
                 }
-                panel = panel.child(buttons).child(hint(
-                    "请选择适用于全部所选资料的操作。任一版本变化或状态不符时，整批取消。",
-                ));
+                if actions.len() > 2 {
+                    let owner = cx.weak_entity();
+                    buttons = buttons.child(kit::dropdown(
+                        "r-more-state",
+                        "更多操作",
+                        move |mut menu, _, _| {
+                            for &(action, name) in &actions[2..] {
+                                let weak = owner.clone();
+                                let selected = keys.clone();
+                                menu = menu.item(kit::menu_item(name, move |_, _, cx| {
+                                    let _ = weak.update(cx, |s, cx| {
+                                        s.batch_action(selected.clone(), action, name, cx)
+                                    });
+                                }));
+                            }
+                            menu
+                        },
+                    ));
+                } else if actions.is_empty() {
+                    buttons = buttons.child(hint("没有共同可用的操作，请刷新资料或调整选择。"));
+                }
+                panel = panel.child(buttons);
             }
             Section::Organize => {
                 let mut actions = row().gap_1().flex_wrap();
@@ -446,5 +507,56 @@ impl Desktop {
             _ => {}
         }
         panel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{applicable, kb, A};
+
+    #[test]
+    fn review_actions_follow_the_current_revision_and_privacy() {
+        let mut card = kb::Card {
+            id: 1,
+            version: 1,
+            published: None,
+            title: String::new(),
+            body: String::new(),
+            summary: String::new(),
+            category: String::new(),
+            tags: vec![],
+            source: String::new(),
+            reference: String::new(),
+            review: true,
+            private: false,
+            favorite: false,
+            paused: false,
+            archived: false,
+            trashed: false,
+            updated_at: 0,
+        };
+        assert!(applicable(&card, A::Publish) && applicable(&card, A::Reject));
+        assert!(!applicable(&card, A::Submit) && !applicable(&card, A::Resume));
+        assert!(applicable(&card, A::Favorite(true)));
+        assert!(!applicable(&card, A::Favorite(false)));
+        let pending = card.clone();
+        card.private = true;
+        assert!(![&pending, &card]
+            .iter()
+            .all(|item| applicable(item, A::Publish)));
+        assert!([&pending, &card]
+            .iter()
+            .all(|item| applicable(item, A::Withdraw)));
+        card.review = false;
+        card.published = Some(1);
+        card.paused = true;
+        assert!(!applicable(&card, A::Submit) && !applicable(&card, A::Resume));
+        card.private = false;
+        assert!(applicable(&card, A::Resume));
+        card.archived = true;
+        assert!(applicable(&card, A::Restore) && applicable(&card, A::Trash));
+        card.archived = false;
+        card.trashed = true;
+        assert!(applicable(&card, A::Restore) && !applicable(&card, A::Trash));
     }
 }

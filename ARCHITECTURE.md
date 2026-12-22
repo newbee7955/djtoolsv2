@@ -1,6 +1,6 @@
 # 豆角 2.0 原生架构
 
-本页描述 Windows x64 2.0.0 的进程、配置、调用和发行边界。开发约束见 [项目规范](CONTRIBUTING.md)，交付证据见 [验收报告](tests/reports/2.0.0.md)。
+本页描述 Windows x64 2.0.2 的进程、配置、调用和发行边界。开发约束见 [项目规范](CONTRIBUTING.md)，交付证据见 [验收报告](tests/reports/2.0.2.md)。
 
 ## 架构决策记录
 
@@ -32,6 +32,12 @@
 
 [标签](native/src/tabs.rs) 按 ID 记录顺序、前台意图、未保存提示和启动阶段。验证与启动在后台执行。注册时只激活仍被选中的请求。取消后的迟到窗口走正常关闭。拖动在逻辑像素上判断阈值，弹出与收回使用同一窗口。错误详情、取消、重试均由宿主管理，文档是否可关闭由插件裁决。
 
+### ADR 004 · 通过 GitHub Releases 按需安装插件
+
+2026-12-22，2.0.2。保留 ADR 001 至 003 的进程、系统插件保护和运行时边界。在线版携带宿主、公共服务、签名运行时、签名目录和发行资料，插件包为零。完整离线版保留 16 个包。下载依赖公开的 GitHub Release 附件，无需自建插件服务。首次离线且没有本地包时，只能查看随包目录，不能使用尚未安装的功能。
+
+[宿主](native/src/market.rs)管理队列、选择和进度，沿用本地安装与回滚逻辑。每次传输由已验签的 [dj-services.exe 下载模式](plugins/runtime-service/src/bin/services/download.rs)独立执行，按配置读取代理后退出，不改变常驻公共服务的生命周期。宿主不链接 HTTP、代理或解压库。交付及撤回流程见[发布规范](CONTRIBUTING.md#在线插件发行)。
+
 ## 从程序到界面
 
 用户看到一个主窗口。Win32 宿主管理导航、标签、独立外框、托盘与插件生命周期。每个插件独立签名、安装、升级。十六个插件复用同一套渲染程序和动态库。打开一个界面时启动单独的渲染进程，保留各自的线程、显存和输入状态。窗口弹出时只改变视图的父窗口。
@@ -45,7 +51,7 @@ dj-core.exe
 └─ API 3 控制器 app.exe                  知识库、Markdown 编辑器、应用设置、视频下载器、Samba 文件管理、时光相册
    └─ dj-ui.exe --native-view-v1          加载本插件已签名的 view.dll
 
-以上两种方式均由 runtime/2.2.1/ 提供
+以上两种方式均由 runtime/2.2.2/ 提供
   dj-ui.exe + dj_gpui_v1.dll + std-<工具链标识>.dll + ui.sig
 ```
 
@@ -68,22 +74,22 @@ dj-core.exe
 
 | 插件 | 包版本 | 启动 | 功能所有者 |
 | --- | --- | --- | --- |
-| [知识库](plugins/knowledge-base/) | 2.10.0 | API 3，允许后台 | 本地资料、收录、审核、搜索、问答、引用和资源管理器入口 |
-| [文件工作区](plugins/file-workspace/ui/surface.rs) | 2.10.0 | API 2，按需 | 文件操作、草稿、目录和回收站 |
-| [Markdown 编辑器](plugins/markdown-editor/) | 2.10.0 | API 3，按需 | 编写、预览、导出和编辑状态 |
-| [开发者工具](plugins/dev-toys/ui/surface.rs) | 2.10.0 | API 2，按需 | 工具清单、参数、转换、结果和导出 |
-| [应用设置](plugins/settings/) | 2.10.0 | API 3，系统插件，按需 | 偏好、全局模型与场景、工具授权、系统集成、更新与备份入口 |
-| [视频下载器](plugins/video-downloader/) | 2.10.0 | API 3，按需 | 抖音/B站解析、作者搜索与主页滚动续载、清晰度、FFmpeg 混流、下载队列（[核心库](crates/video-downloader/)） |
-| [Samba 文件管理](plugins/samba-manager/) | 2.10.0 | API 3，按需 | SMB2/NTLMv2 客户端、连接管理、目录浏览、缩略图、流式传输、预览与范围流（[核心库](crates/smb2/)） |
-| [时光相册](plugins/time-album/) | 2.10.0 | API 3，按需 | 本地与 S3/OSS/COS/MinIO/R2 只读相册、右侧悬浮时间轴、独立旅行分组、放映、EXIF、离线足迹与可选在线底图、以图搜图与重复整理、InsightFace 人物分组及视频检索（[核心库](crates/time-album/)） |
-| [剪贴板历史](plugins/clipboard-history/) | 2.10.0 | API 3，按需后台 | 由插件处理复制通知、暂停、过期清理与 DPAPI 加密。默认不监听，未开启且无需清理时退出后台控制器 |
-| [局域网快传](plugins/lan-transfer/) | 2.10.0 | API 3，按需 | 用户选网卡启动 HTTP 服务，配对、设备、共享、上传和消息由插件管理 |
-| [图片编辑器](plugins/image-editor/) | 2.10.0 | API 3，按需 | 截图浮层和快捷键由编辑器按需启用，普通画布由控制器维护，二者复用标注绘制 |
-| [文件暂存岛](plugins/drop-shelf/) | 2.10.0 | API 3，按需 | 同一界面进程中的工作台和边缘浮窗共用清单。Windows OLE 拖放仅允许复制。引用和独立副本的删除语义分离 |
-| [远程协助](plugins/remote-assist/) | 2.10.0 | API 3，按需 | 用户上线后启动信令线程。共享端按屏幕授权、独立可见提示及租约状态启停采集与输入。 |
-| [AI 视频分析](plugins/video-analyzer/) | 2.10.0 | API 3，按需 | 本地字幕、语音、抽帧和分镜，确认后使用配置的模型。报告通过知识库提案入口收录。 |
-| [对象存储管理](plugins/object-storage/) | 2.10.0 | API 3，按需 | 独立连接和任务，流式分块上传及受限预览，凭据使用当前配置的 DPAPI 存储。 |
-| [屏幕录制与 GIF](plugins/screen-recorder/) | 2.10.0 | API 3，按需 | 显示器与区域，批注、音频、编码和临时成品随录制任务释放。 |
+| [知识库](plugins/knowledge-base/) | 2.10.1 | API 3，允许后台 | 本地资料、收录、审核、搜索、问答、引用和资源管理器入口 |
+| [文件工作区](plugins/file-workspace/ui/surface.rs) | 2.10.1 | API 2，按需 | 文件操作、草稿、目录和回收站 |
+| [Markdown 编辑器](plugins/markdown-editor/) | 2.10.1 | API 3，按需 | 编写、预览、导出和编辑状态 |
+| [开发者工具](plugins/dev-toys/ui/surface.rs) | 2.10.1 | API 2，按需 | 工具清单、参数、转换、结果和导出 |
+| [应用设置](plugins/settings/) | 2.10.1 | API 3，系统插件，按需 | 偏好、全局模型与场景、工具授权、系统集成、更新与备份入口 |
+| [视频下载器](plugins/video-downloader/) | 2.10.1 | API 3，按需 | 抖音/B站解析、作者搜索与主页滚动续载、清晰度、FFmpeg 混流、下载队列（[核心库](crates/video-downloader/)） |
+| [Samba 文件管理](plugins/samba-manager/) | 2.10.1 | API 3，按需 | SMB2/NTLMv2 客户端、连接管理、目录浏览、缩略图、流式传输、预览与范围流（[核心库](crates/smb2/)） |
+| [时光相册](plugins/time-album/) | 2.10.1 | API 3，按需 | 本地与 S3/OSS/COS/MinIO/R2 只读相册、右侧悬浮时间轴、独立旅行分组、放映、EXIF、离线足迹与可选在线底图、以图搜图与重复整理、InsightFace 人物分组及视频检索（[核心库](crates/time-album/)） |
+| [剪贴板历史](plugins/clipboard-history/) | 2.10.1 | API 3，按需后台 | 由插件处理复制通知、暂停、过期清理与 DPAPI 加密。默认不监听，未开启且无需清理时退出后台控制器 |
+| [局域网快传](plugins/lan-transfer/) | 2.10.1 | API 3，按需 | 用户选网卡启动 HTTP 服务，配对、设备、共享、上传和消息由插件管理 |
+| [图片编辑器](plugins/image-editor/) | 2.10.1 | API 3，按需 | 截图浮层和快捷键由编辑器按需启用，普通画布由控制器维护，二者复用标注绘制 |
+| [文件暂存岛](plugins/drop-shelf/) | 2.10.1 | API 3，按需 | 同一界面进程中的工作台和边缘浮窗共用清单。Windows OLE 拖放仅允许复制。引用和独立副本的删除语义分离 |
+| [远程协助](plugins/remote-assist/) | 2.10.1 | API 3，按需 | 用户上线后启动信令线程。共享端按屏幕授权、独立可见提示及租约状态启停采集与输入。 |
+| [AI 视频分析](plugins/video-analyzer/) | 2.10.1 | API 3，按需 | 本地字幕、语音、抽帧和分镜，确认后使用配置的模型。报告通过知识库提案入口收录。 |
+| [对象存储管理](plugins/object-storage/) | 2.10.1 | API 3，按需 | 独立连接和任务，流式分块上传及受限预览，凭据使用当前配置的 DPAPI 存储。 |
+| [屏幕录制与 GIF](plugins/screen-recorder/) | 2.10.1 | API 3，按需 | 显示器与区域，批注、音频、编码和临时成品随录制任务释放。 |
 
 ### 媒体与联网插件边界
 
@@ -134,7 +140,7 @@ dj-core.exe
 
 ## 共享运行时
 
-- 锁定 GPUI 0.3.0、GPUI Kit 1.0.0，本包运行时 2.2.1，运行时主版本 2，插件最低要求 2.2.0。控制器独立编译，无 GPUI 依赖。渲染程序和十四个原生视图动态链接同一份 GPUI 和标准库。`ui.sig` 覆盖程序版本、长度与文件摘要、GPUI 摘要及 Rust 标准库文件名、长度和摘要，目录不接受额外 DLL。
+- 锁定 GPUI 0.3.0、GPUI Kit 1.0.0，本包运行时 2.2.2，运行时主版本 2，开发者工具因新增可选参数控件要求 2.2.2，其余插件最低要求 2.2.0。控制器独立编译，无 GPUI 依赖。渲染程序和十四个原生视图动态链接同一份 GPUI 和标准库。`ui.sig` 覆盖程序版本、长度与文件摘要、GPUI 摘要及 Rust 标准库文件名、长度和摘要，目录不接受额外 DLL。
 - 宿主查找满足最低要求和主版本的最高版本，校验签名和原生模块的 `runtime.abi`。当前原生模块精确匹配编译时使用的 GPUI 动态库摘要。版本单独发布时应保留原 SDK。若最高版本不匹配会明确拒绝，避免运行错配的 Rust 模块。
 
 ### 通用控件路径
@@ -181,11 +187,11 @@ dj-core.exe
 解压目录/
   dj-core.exe、dj-services.exe
   plugins/<id>-<版本>.djn
-  runtime/2.2.1/dj-ui.exe + dj_gpui_v1.dll + std-<标识>.dll + ui.sig
+  runtime/2.2.2/dj-ui.exe + dj_gpui_v1.dll + std-<标识>.dll + ui.sig
   README.md、version.txt、dependencies.txt
   SHA256SUMS.txt、SHA256SUMS.sig
 
-%LOCALAPPDATA%\Doujiao2\profiles\stable9/
+%LOCALAPPDATA%\Doujiao2\profiles\default/
   native-v1/apps.json                         当前版本、上个版本、启用状态
   native-v1/apps/<id>/<版本>/                 app.exe、index.sig、可选 view.dll 和 bundled/
   worker-cache/<id>/<摘要>/                   受限模块缓存
@@ -196,11 +202,11 @@ dj-core.exe
   documents/、workspace-v2/                   默认文件和工作区状态
 ```
 
-2.0.0 沿用 Preview 9 的 `stable9`，不导入 1.x 和更早的预览版目录。配置名拒绝 `phase2`、`plugins5`、`shared6`、`workspace7`、`shared8` 及非法路径。存储与安装路径分离。文件保存以同目录临时文件写入并同步，草稿索引用普通原子替换，正在编辑的文档按已打开的文件身份校验后替换。Windows 临时拒绝重命名或报告共享冲突时，最多额外尝试五次，每次重新核对被编辑文件。遇到文件身份变化立即终止。卸载插件保留业务数据。
+2.0.2 默认使用 `%LOCALAPPDATA%\Doujiao2\profiles\default`，不导入 1.x 及更早历史测试目录。配置名拒绝 `phase2`、`plugins5`、`shared6`、`workspace7`、`shared8` 及非法路径。存储与安装路径分离。文件保存以同目录临时文件写入并同步，草稿索引用普通原子替换，正在编辑的文档按已打开的文件身份校验后替换。Windows 临时拒绝重命名或报告共享冲突时，最多额外尝试五次，每次重新核对被编辑文件。遇到文件身份变化立即终止。卸载插件保留业务数据。
 
 ## 系统插件与配置迁移
 
-[应用设置清单](plugins/settings/app.json)使用 `settings`、API 3 和 `background: false`。系统身份由宿主的 [system_plugin](native/src/lib.rs) 判定，独立于清单的后台标志和索引的启用状态。随包提供的其他十一个插件遵循普通插件规则。
+[应用设置清单](plugins/settings/app.json)使用 `settings`、API 3 和 `background: false`。系统身份由宿主的 [system_plugin](native/src/lib.rs) 判定，独立于清单的后台标志和索引的启用状态。其他十五个插件遵循普通插件规则。
 
 | 操作 | 应用设置 | 普通插件 |
 | --- | --- | --- |
@@ -208,21 +214,32 @@ dj-core.exe
 | 停用和卸载 | [插件中心](native/src/paint.rs)隐藏按钮，[命令处理](native/src/center.rs)、[宿主入口](native/src/bin/dj-core.rs)和 [Store](native/src/lib.rs) 拒绝操作 | 允许停用、启用和卸载，保留用户数据 |
 | 升级和回滚 | 允许独立换版，公共服务随整包发布 | 允许独立换版，保留上一个版本 |
 
-[初始化](native/src/bin/dj-core.rs)时，若尚无安装索引，宿主检查运行时并安装发行目录中的可用签名包。已有安装索引时，恢复被停用的应用设置，缺失时从随包签名目录补装。已卸载的普通插件不补装，已停用的普通插件升级后仍停用。
+离线版[初始化](native/src/bin/dj-core.rs)时，若尚无安装索引，宿主检查运行时并安装发行目录中的可用签名包。已有安装索引时，恢复被停用的应用设置，缺失时从随包签名目录补装。已卸载的普通插件不补装，已停用的普通插件升级后仍停用。
 
 完整包使用 `release-version.txt`。宿主在启动插件和独立服务时传递自身版本，设置页与在线、离线更新使用同一版本。插件升级不改变宿主版本。旧宿主仅提供可执行文件路径时，读取其配套 version.txt，结果按进程缓存。签名校验与更新目录保护不依赖显示用的插件版本。
 
-2.0.0 按配置检查已安装版本和前一版本。随包的 16 个插件均为 2.10.0。宿主将已安装的 2.4.x 至 2.9.x 插件升级至签名包中的对应版本，并保留普通插件的停用状态。前一版本更高时保留用户回滚。每个配置用 native-v1/bundles-2.6 和 native-v1/bundles-2.8 分别记录两批新增插件，成功导入后写标志。之后卸载的普通插件不会再次补装。系统设置单独执行恢复和强制启用。
+2.0.2 完整包按配置检查已安装版本和前一版本。应用设置为 2.10.2，其余 15 个插件为 2.10.1。宿主将符合升级条件的旧版插件升级至签名包中的对应版本，并保留普通插件的停用状态。前一版本更高时保留用户回滚。每个配置用 native-v1/bundles-2.6 和 native-v1/bundles-2.8 分别记录两批新增插件，成功导入后写标志。之后卸载的普通插件不会再次补装。系统设置单独执行恢复和强制启用。
+
+### 相册扫描和数据兼容
+
+相册插件在目录可用后登记来源。扫描连接用临时表记录已见文件及待补读项，仅完整遍历成功后清理未见项。每批写入在同一事务中处理文件变化、自动派生数据失效和扫描状态。新增的 photo_scan_state 通过照片 ID 关联，记录修改时间的小数部分、读取是否成功和变更序号。旧库首次扫描补齐状态，旧插件仍能读取原有表。回滚程序不会恢复被删除的历史数据，升级前应备份配置。异步写回缩略图、检索向量及识别结果时检查文件版本。
 
 ## 安装与升级
 
 ### Windows 安装版与 ZIP
 
-[安装包构建器](tools/installer/build.py) 以完整 ZIP 及独立取得的 SHA-256 为输入，核对版本、发行清单、文件布局和逐文件摘要，在临时目录运行宿主自检。仅将核对过的文件清单交给 [Inno Setup](tools/installer/setup.iss)。安装程序不重新签署或改写宿主、插件和运行时。系统安装工具不进入宿主依赖图。
+[安装包构建器](tools/installer/build.py) 以在线版或完整离线版 ZIP 及独立取得的 SHA-256 为输入，核对版本、发行清单、文件布局和逐文件摘要，在临时目录运行宿主自检。仅将核对过的文件清单交给 [Inno Setup](tools/installer/setup.iss)。安装程序不重新签署或改写宿主、插件和运行时。系统安装工具不进入宿主依赖图。
 
 安装版按用户登记 `Doujiao2.Desktop`，默认安装位置为 `%LOCALAPPDATA%\Programs\Doujiao2`，卸载程序置于程序目录下的 `uninstall`。独立的配置目录与免安装版共享。升级沿用安装路径，按宿主版本、预览序号和包修订号比较新旧，允许同版修复。旧插件分发包与旧运行时文件只有在上次登记的清单摘要匹配、原文件内容未变且新版清单已移除该包或整个运行时版本时才回收。旧运行时目录仅在清空后移除。
 
 安装程序不强制退出进程。卸载只移除自身登记的文件和快捷方式，按实际目标路径核对开机启动、知识库右键菜单归属，保留用户配置及插件安装索引。安装版的原位升级使用新版 Setup。已有 ZIP 更新逻辑仍在包旁创建独立目录，不替换安装版入口。
+
+### 在线目录与下载
+
+1. 在线版 `--init` 只做本地初始化。新配置创建空索引并标记已处理历史捆绑导入，切换版本时保留选择。正常启动后在后台请求 `https://github.com/newbee7955/djtools-plugins/releases/latest/download/plugins.json` 和同目录 `plugins.sig`。设置缺失时自动排队，普通插件只在用户确认后下载。离线版须主动点击“在线目录”才同步。
+2. [目录](native/src/catalog.rs)以独立用途标识进行 Ed25519 验签。条目包含签名插件清单、标签、最低宿主版本、ZIP 长度和 SHA-256。仅接受新序号或内容相同的同序号目录。按配置原子替换 `native-v1/plugin-center/catalog.v1`，每次读取重新验签。失败时保留有效缓存或随包目录。
+3. 路径由固定源拼接 `download/<tag>/<id>-<version>.zip`。只允许同源或 GitHub 指定附件域名跳转。按摘要命名 `.part`，校验续传范围，返回 200 时从头接收。核对长度、摘要、唯一文件名、解压大小、包签名、清单和运行时后再进入安装。取消仅针对当前下载和队列，安装中的原子切换会完成。
+4. 目录和压缩包分别限 512 KiB 与 256 MiB。在线分发无法保证 GitHub 可达，保留本地 `.djn` 和完整离线版。设置插件缺失时仍可同步、重试或从文件安装。
 
 ### 独立插件
 
@@ -240,4 +257,4 @@ dj-core.exe
 
 ## 变更与验收
 
-新增插件看[开发步骤](CONTRIBUTING.md#增加或升级插件)，涉及公共配置、授权和服务协议时按[验证矩阵](CONTRIBUTING.md#验证矩阵)选择检查。当前版本的实测结果和未验证项见 [正式版验收记录](tests/reports/2.0.0.md)。历史测量见 [Preview 8 与 Preview 9 对比](tests/reports/S9-performance.md)。
+新增插件看[开发步骤](CONTRIBUTING.md#增加或升级插件)，涉及公共配置、授权和服务协议时按[验证矩阵](CONTRIBUTING.md#验证矩阵)选择检查。当前版本的实测结果和未验证项见 [本地回归记录](tests/reports/2.0.2.md)。历史测量见 [Preview 8 与 Preview 9 对比](tests/reports/S9-performance.md)。

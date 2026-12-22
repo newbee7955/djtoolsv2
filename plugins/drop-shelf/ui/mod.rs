@@ -275,7 +275,7 @@ impl Desktop {
                     )),
             );
         }
-        let mut add = row()
+        let add = row()
             .flex_wrap()
             .child(btn(cx, "pick", "选择文件", true, |s, _, cx| {
                 s.stash_pick(cx)
@@ -287,26 +287,28 @@ impl Desktop {
                 s.stash_paste(cx)
             }))
             .child(div().flex_1())
-            .child(label("新加入的文件"));
-        for (copy, name) in [(true, "独立副本"), (false, "引用原路径")] {
-            add = add.child(small(
-                cx,
-                format!("copy-{copy}"),
-                name,
-                v.copy == copy,
-                move |s, _, cx| {
-                    let v = &s.desk.stash;
-                    s.stash_dispatch(
-                        Action::Preferences {
-                            copy,
-                            delay: v.delay,
-                            hotkey: v.hotkey.clone(),
-                        },
+            .child(
+                row()
+                    .flex_none()
+                    .child(label("新加入的文件"))
+                    .child(segmented(
                         cx,
-                    )
-                },
-            ));
-        }
+                        "stash-copy",
+                        ["独立副本", "引用原路径"],
+                        usize::from(!v.copy),
+                        |s, option, _, cx| {
+                            let v = &s.desk.stash;
+                            s.stash_dispatch(
+                                Action::Preferences {
+                                    copy: option == 0,
+                                    delay: v.delay,
+                                    hotkey: v.hotkey.clone(),
+                                },
+                                cx,
+                            )
+                        },
+                    )),
+            );
         page=page.child(card().p_3().gap_2().flex_none().child(add)
             .child(row().child(div().flex_1().child(kit::input(&p.note))).child(btn(cx,"note","暂存文字",false,|s,_,cx|{
                 let text=s.desk.stash_panel.note.read(cx).value().to_string();

@@ -12,6 +12,26 @@ fn main() -> Result<()> {
         "dj-pack <private.key> <app.json> <app.exe> <out.djn> [worker.djp worker.djp.sig …]"
     );
     let key = SigningKey::from_bytes(fs::read(&args[0])?.as_slice().try_into()?);
+    if args[1].as_os_str() == "--catalog" {
+        let bytes = fs::read(&args[2])?;
+        fs::write(&args[3], dj_native::catalog::sign(&bytes, &key)?)?;
+        return Ok(());
+    }
+    if args[1].as_os_str() == "--verify-catalog" {
+        dj_native::catalog::decode(
+            &fs::read(&args[2])?,
+            &fs::read(&args[3])?,
+            &key.verifying_key(),
+        )?;
+        return Ok(());
+    }
+    if args[1].as_os_str() == "--verify-plugin" {
+        let temp = tempfile::tempdir()?;
+        let store = dj_native::Store::new(temp.path().into(), key.verifying_key());
+        let app = store.install(&args[2])?;
+        fs::write(&args[3], serde_json::to_vec(&app)?)?;
+        return Ok(());
+    }
     if args[1].as_os_str() == "--release" {
         return dj_native::sign_release(&args[2], &args[3], &key);
     }

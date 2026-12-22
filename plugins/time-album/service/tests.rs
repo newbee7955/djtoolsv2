@@ -2,7 +2,10 @@ use super::*;
 use dj_studio::album::{Op, S3ProfileDraft, S3Provider};
 use image::{DynamicImage, ImageBuffer, Rgb};
 
-fn wait_scan_done(svc: &Service, prefs: &crate::prefs::Service) -> anyhow::Result<dj_studio::album::View> {
+fn wait_scan_done(
+    svc: &mut Service,
+    prefs: &crate::prefs::Service,
+) -> anyhow::Result<dj_studio::album::View> {
     let start = std::time::Instant::now();
     loop {
         let running = svc
@@ -15,7 +18,7 @@ fn wait_scan_done(svc: &Service, prefs: &crate::prefs::Service) -> anyhow::Resul
             return svc.view(prefs);
         }
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(15),
+            start.elapsed() < std::time::Duration::from_secs(60),
             "scan timed out: {:?}",
             svc.job_progress.lock().unwrap().as_ref().map(|j| &j.message)
         );
@@ -44,7 +47,7 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
         &prefs,
     )?;
     assert!(initial.job.as_ref().is_some_and(|j| j.kind == "scan"));
-    let view = wait_scan_done(&svc, &prefs)?;
+    let view = wait_scan_done(&mut svc, &prefs)?;
     assert_eq!(view.total_photos, 1);
     let pid = view.sections[0].photos[0].id;
 
@@ -86,6 +89,10 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
     // Trash & restore
     let v5 = svc.handle(Op::TrashPhotos(vec![pid]), &mut ai, &prefs)?;
     assert_eq!(v5.total_photos, 0);
+    // The trash grid still needs a thumbnail for a photo that has never been viewed.
+    let db = AlbumDb::open(&root)?;
+    assert!(db.visual_stamp(view.active_source_id.as_deref().unwrap(), pid).is_err());
+    assert!(!thumb::ensure_thumb(&root, &db, None, None, pid)?.is_empty());
     let v6 = svc.handle(Op::RestorePhotos(vec![pid]), &mut ai, &prefs)?;
     assert_eq!(v6.total_photos, 1);
 
@@ -130,7 +137,7 @@ fn background_local_scan_reports_progress_skips_unchanged_and_cancels() -> anyho
         &prefs,
     )?;
     assert!(v0.job.as_ref().is_some_and(|j| j.kind == "scan"));
-    let v1 = wait_scan_done(&svc, &prefs)?;
+    let v1 = wait_scan_done(&mut svc, &prefs)?;
     assert_eq!(v1.total_photos, 3);
 
     // Rescan should skip unchanged files and report count.
@@ -141,7 +148,7 @@ fn background_local_scan_reports_progress_skips_unchanged_and_cancels() -> anyho
         &mut ai,
         &prefs,
     )?;
-    let v2 = wait_scan_done(&svc, &prefs)?;
+    let v2 = wait_scan_done(&mut svc, &prefs)?;
     assert_eq!(v2.total_photos, 3);
     assert!(v2
         .job
@@ -170,7 +177,7 @@ fn invalid_local_source_cleans_up_empty_entry() -> anyhow::Result<()> {
         &mut ai,
         &prefs,
     )?;
-    let done = wait_scan_done(&svc, &prefs)?;
+    let done = wait_scan_done(&mut svc, &prefs)?;
     assert!(done.sources.is_empty());
     assert!(done.active_source_id.is_none());
     assert!(done
@@ -276,7 +283,7 @@ fn retrieval_roundtrip() -> anyhow::Result<()> {
         &mut ai,
         &prefs,
     )?;
-    let view = wait_scan_done(&svc, &prefs)?;
+    let view = wait_scan_done(&mut svc, &prefs)?;
     assert_eq!(view.total_photos, 5);
     let sid = view.active_source_id.unwrap();
     let source_gen = view.source_gen;
@@ -359,5 +366,342 @@ fn retrieval_roundtrip() -> anyhow::Result<()> {
     svc.handle(image(), &mut ai, &prefs)?;
     matching(&svc, "02.png", false);
     svc.stop();
+    Ok(())
+}
+
+#[test]
+fn readd_unavailable_source_retains_annotations() -> anyhow::Result<()> {
+    unavailable_source(true)
+}
+
+fn unavailable_source(readd: bool) -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("album-src");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 32, Rgb([40, 120, 220])));
+    img.save(src.join("fixture.png"))?;
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    let add = || Op::AddLocalSource(src.to_string_lossy().to_string());
+    svc.handle(add(), &mut ai, &prefs)?;
+    let initial = wait_scan_done(&mut svc, &prefs)?;
+    let pid = initial.sections[0].photos[0].id;
+    svc.handle(
+        Op::AddCustomTag {
+            photo_id: pid,
+            tag: "review".into(),
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    svc.handle(
+        Op::CreatePerson {
+            name: "TEST".into(),
+            birthday: "".into(),
+            is_family: false,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let db = rusqlite::Connection::open(root.join("time-album/album.db"))?;
+    let state = || {
+        db.query_row("SELECT (SELECT COUNT(*) FROM sources), (SELECT COUNT(*) FROM photos WHERE custom_tags_json LIKE '%review%'), (SELECT COUNT(*) FROM people)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))
+    };
+    let before = state()?;
+    assert_eq!(before, (1, 1, 1));
+    std::fs::rename(&src, tmp.path().join("offline"))?;
+    let op = if readd {
+        add()
+    } else {
+        Op::RescanActive {
+            source_gen: initial.source_gen,
+        }
+    };
+    svc.handle(op, &mut ai, &prefs)?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    assert!(v.sources[0].offline_cached);
+    assert!(tmp.path().join("offline/fixture.png").is_file());
+    let after = state()?;
+    assert_eq!(after, before);
+    Ok(())
+}
+#[test]
+fn unreadable_photo_recovers_on_rescan() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("album-src");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let path = src.join("fixture.png");
+    DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 32, Rgb([40, 120, 220]))).save(&path)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)?;
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalSource(src.to_string_lossy().to_string()),
+        &mut ai,
+        &prefs,
+    )?;
+    let initial = wait_scan_done(&mut svc, &prefs)?;
+    let db = rusqlite::Connection::open(root.join("time-album/album.db"))?;
+    let state = || {
+        db.query_row("SELECT width,height FROM photos", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+    };
+    let before = state()?;
+    assert_eq!(before, (0, 0));
+    drop(lock);
+    assert_eq!(image::image_dimensions(&path)?, (64, 32));
+    svc.handle(
+        Op::RescanActive {
+            source_gen: initial.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    let after = state()?;
+    assert!(v.job.is_some_and(|j| j.message.contains("扫描完成")));
+    assert_eq!(after, (64, 32));
+    Ok(())
+}
+#[test]
+fn large_album_scans_all_files_on_first_and_second_scan() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(2, 2, Rgb([40, 120, 220])));
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)?;
+    for i in 0..8001 {
+        std::fs::write(src.join(format!("{i:05}.png")), png.get_ref())?;
+    }
+    svc.handle(
+        Op::AddLocalSource(src.to_string_lossy().to_string()),
+        &mut ai,
+        &prefs,
+    )?;
+    let initial = wait_scan_done(&mut svc, &prefs)?;
+    let db = rusqlite::Connection::open(root.join("time-album/album.db"))?;
+    let count = || db.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get::<_, i64>(0));
+    assert_eq!(count()?, 8001);
+    svc.handle(
+        Op::RescanActive {
+            source_gen: initial.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    assert!(v.job.unwrap().message.contains("跳过未变动 8001 个"));
+    assert_eq!(count()?, 8001);
+    Ok(())
+}
+#[test]
+fn refresh_unavailable_source_retains_annotations() -> anyhow::Result<()> {
+    unavailable_source(false)
+}
+
+#[test]
+fn source_after_failed_add() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalSource(src.to_string_lossy().to_string()),
+        &mut ai,
+        &prefs,
+    )?;
+    let first = wait_scan_done(&mut svc, &prefs)?;
+    assert_eq!(first.active_source_id, svc.active_source_id);
+    assert_eq!(first.active_source_id, Service::new(&root).active_source_id);
+    svc.handle(
+        Op::AddLocalSource(tmp.path().join("missing").to_string_lossy().to_string()),
+        &mut ai,
+        &prefs,
+    )?;
+    let _ = wait_scan_done(&mut svc, &prefs)?;
+    let v = svc.handle(Op::Refresh, &mut ai, &prefs)?;
+    assert!(v.active_source_id.is_some() && v.active_source_id == first.active_source_id);
+    assert_eq!(v.active_source_id, svc.active_source_id);
+    assert_eq!(v.active_source_id, Service::new(&root).active_source_id);
+    let r = svc.handle(
+        Op::RescanActive {
+            source_gen: v.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    );
+    r?;
+    wait_scan_done(&mut svc, &prefs)?;
+    Ok(())
+}
+#[test]
+fn replace_photo_invalidates_old_caption_and_location() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let path = src.join("same.png");
+    DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 32, Rgb([245, 100, 12]))).save(&path)?;
+    let old_size = path.metadata()?.len();
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalSource(src.to_string_lossy().to_string()),
+        &mut ai,
+        &prefs,
+    )?;
+    let first = wait_scan_done(&mut svc, &prefs)?;
+    let id = first.sections[0].photos[0].id;
+    let db = AlbumDb::open(&root)?;
+    db.add_custom_tag(id, "保留手工标签")?;
+    db.update_photo_gps(id, 10., 20., "OLD_PLACE")?;
+    db.set_photo_caption_tags(id, "OLD_CAPTION", &["OLD_TAG".to_string()])?;
+    db.set_photo_ocr(id, "OLD_OCR")?;
+    let sid = first.active_source_id.as_deref().unwrap();
+    let stamp = db.visual_stamp(sid, id)?;
+    db.save_if_current(sid, &stamp, || db.record_detected_faces(sid, id, &[]))?;
+    let person = db.create_person(sid, "手动标记", "", false, true)?;
+    db.assign_photo_to_person(sid, id, person)?;
+    assert_eq!(db.geo_rows(sid)?.len(), 1);
+    assert_eq!(db.search_visual_text(sid, "OLD_OCR", &[], "")?.len(), 1);
+    DynamicImage::ImageRgb8(ImageBuffer::from_pixel(200, 180, Rgb([50, 5, 90]))).save(&path)?;
+    assert_ne!(path.metadata()?.len(), old_size);
+    svc.handle(
+        Op::RescanActive {
+            source_gen: first.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    let p = &v.sections[0].photos[0];
+    let sql = rusqlite::Connection::open(root.join("time-album/album.db"))?;
+    let width: i64 = sql.query_row("SELECT width FROM photos", [], |r| r.get(0))?;
+    assert_eq!(width, 200);
+    assert!(db.geo_rows(sid)?.is_empty());
+    assert!(db.search_visual_text(sid, "OLD_OCR", &[], "")?.is_empty());
+    assert!(db.save_if_current(sid, &stamp, || db.record_detected_faces(sid, id, &[])).is_err());
+    assert_eq!(sql.query_row("SELECT face_scanned FROM photos", [], |r| r.get::<_,i64>(0))?,0);
+    assert_eq!(sql.query_row("SELECT count(*) FROM faces WHERE person_id=?1 AND is_manual=1", [person], |r| r.get::<_,i64>(0))?,1);
+    assert!(p.custom_tags.iter().any(|tag| tag == "保留手工标签"));
+    assert!(
+        p.ai_caption.is_empty()
+            && p.place_name.is_empty()
+            && p.ocr_text.is_empty()
+            && !p.smart_tags.contains(&"OLD_TAG".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_scan_follows_all_pages() -> anyhow::Result<()> {
+    use dj_time_album::mock_s3::{MockS3Server, MockS3State};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let server = MockS3Server::start(MockS3State {
+        buckets: vec!["photos".into()],
+        objects: (0..4001)
+            .map(|i| (("photos".into(), format!("clip-{i}.mp4")), vec![1]))
+            .collect(),
+        ..Default::default()
+    })?;
+    let prefs = crate::prefs::Service::open(root)?;
+    let mut ai = crate::ai::Service::open(root)?;
+    let mut svc = Service::new(root);
+    let view = svc.handle(
+        Op::SaveS3Profile(S3ProfileDraft {
+            id: None,
+            name: "本地测试".into(),
+            provider: S3Provider::Minio,
+            endpoint: server.endpoint.clone(),
+            region: "us-east-1".into(),
+            bucket: "photos".into(),
+            prefix: String::new(),
+            access_key: Some("fixture".into()),
+            secret_key: Some("fixture".into()),
+            path_style: true,
+        }),
+        &mut ai,
+        &prefs,
+    )?;
+    svc.handle(
+        Op::ConnectS3Source(view.s3_profiles[0].id.clone()),
+        &mut ai,
+        &prefs,
+    )?;
+    let view = wait_scan_done(&mut svc, &prefs)?;
+    assert_eq!(view.total_photos, 4001, "{:?}", view.job);
+    Ok(())
+}
+
+#[test]
+fn same_size_replacement_within_one_second() -> anyhow::Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&src)?;
+    let file = src.join("same.bmp");
+    let save = |color, ms: u64| -> anyhow::Result<()> {
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb(color))).save(&file)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(UNIX_EPOCH + Duration::from_millis(1750000000000 + ms))?;
+        Ok(())
+    };
+    save([0, 22, 44], 100)?;
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalSource(src.to_string_lossy().into_owned()),
+        &mut ai,
+        &prefs,
+    )?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    let id = v.sections[0].photos[0].id;
+    let db = AlbumDb::open(&root)?;
+    let sid = v.active_source_id.unwrap();
+    let stamp = db.visual_stamp(&sid, id)?;
+    db.set_photo_ocr(id, "old text")?;
+    save([100, 50, 80], 900)?;
+    svc.handle(
+        Op::RescanActive {
+            source_gen: v.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    let v = wait_scan_done(&mut svc, &prefs)?;
+    assert!(v.sections[0].photos[0].ocr_text.is_empty());
+    assert!(db
+        .save_if_current(&sid, &stamp, || db.set_photo_ocr(id, "late result"))
+        .is_err());
+    assert!(!db.save_vector(&sid, &stamp, &[1.; 768])?);
     Ok(())
 }

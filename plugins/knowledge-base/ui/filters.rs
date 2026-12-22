@@ -10,7 +10,7 @@ pub(crate) struct Panel {
     pub(super) focal: Option<(i64, i64, String)>,
     pub(super) sequence: u64,
     pub(super) renaming_chat: Option<i64>,
-    expanded: bool,
+    pub(super) expanded: bool,
     directory: bool,
     source: &'static str,
     agent: &'static str,

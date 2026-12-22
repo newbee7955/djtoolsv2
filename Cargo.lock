@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "dj-ui"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",

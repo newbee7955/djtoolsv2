@@ -1,0 +1,37 @@
+name: Publish a signed plugin draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Plugin draft tag
+        type: string
+        required: true
+      confirmation:
+        description: Release confirmation printed by the local signing tool
+        type: string
+        required: true
+      previous:
+        description: Previous latest tag (empty only for the first release)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    environment: plugin-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check signed release bytes and promote the draft
+        env:
+          GH_TOKEN: ${{ secrets.DJ_PLUGIN_RELEASE_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          PREVIOUS: ${{ inputs.previous }}
+        run: python3 -B tools/confirm_plugins.py "$TAG" "$CONFIRMATION" --previous "$PREVIOUS" --publish-draft

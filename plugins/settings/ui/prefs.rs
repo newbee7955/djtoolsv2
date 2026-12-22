@@ -401,34 +401,6 @@ impl Desktop {
                         .child(hint(format!("ID: {}", m.id))),
                 )
                 .child(label(m.description.clone()));
-            if is_active {
-                card_box = card_box.child(
-                    col()
-                        .flex_none()
-                        .gap_1()
-                        .p_2()
-                        .rounded(kit::radius())
-                        .bg(rgb(kit::tokens().selected))
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(label(self.notice.clone()).flex_1().line_clamp(2))
-                                .child(
-                                    kit::control(
-                                        format!("am-cancel-{i}"),
-                                        "停止",
-                                        kit::Kind::Button,
-                                    )
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        let _ = s.tx.send(Client::Cancel);
-                                        s.notice = "正在取消…".into();
-                                        cx.notify();
-                                    })),
-                                ),
-                        )
-                        .child(kit::progress_bar(active_pct)),
-                );
-            }
             if !m.error.is_empty() {
                 card_box = card_box.child(hint(format!("状态提示：{}", m.error)));
             }

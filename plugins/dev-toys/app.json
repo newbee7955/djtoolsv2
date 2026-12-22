@@ -2,13 +2,13 @@
   "api": 2,
   "id": "dev-toys",
   "title": "开发者工具",
-  "version": "2.10.0",
+  "version": "2.10.1",
   "summary": "编码转换、文本处理、格式化、哈希和二维码。计算任务在独立沙箱内执行。",
   "order": 4,
   "background": false,
   "runtime": {
     "api": 2,
-    "min": "2.2.0"
+    "min": "2.2.2"
   },
   "icon": "dev-toys",
   "keywords": [

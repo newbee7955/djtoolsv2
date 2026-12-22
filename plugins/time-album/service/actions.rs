@@ -19,6 +19,7 @@ pub(crate) fn dispatch(
 ) -> Result<View> {
     let db = AlbumDb::open(&svc.root)?;
     let proxy = prefs.proxy()?;
+    settle_local(svc, &db)?;
 
     match op {
         Op::Refresh => {
@@ -51,24 +52,24 @@ pub(crate) fn dispatch(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("本地相册")
                 .to_string();
-            db.upsert_source(&id, SourceKind::Local, &name, &dir.to_string_lossy())?;
-            switch_active(svc, &db, &id);
-            svc.source_offline
-                .lock()
-                .unwrap()
-                .insert(id.clone(), false);
-            let cur_gen = svc.source_gen.load(Ordering::Acquire);
+            if db.list_sources()?.iter().any(|s| s.id == id) {
+                switch_active(svc, &db, &id);
+            } else {
+                svc.cancel_job();
+                svc.source_gen.fetch_add(1, Ordering::AcqRel);
+                svc.pending_local = Some(id.clone());
+            }
             svc.spawn_job(
                 JobKind::ScanLocal {
-                    dir: dir.to_path_buf(),
+                    dir: dir.to_owned(),
                     name: name.clone(),
-                    is_new: true,
+                    add: true,
                 },
-                cur_gen,
+                svc.source_gen.load(Ordering::Acquire),
                 id,
                 prefs,
             )?;
-            svc.notice = format!("已添加「{name}」，正在后台扫描媒体文件…");
+            svc.notice = format!("正在检查并扫描「{name}」…");
         }
         Op::RemoveSource(id) => {
             if svc.active_source_id.as_deref() == Some(&id) {
@@ -122,12 +123,17 @@ pub(crate) fn dispatch(
                 SourceKind::Local => JobKind::ScanLocal {
                     dir: Path::new(&src.location).to_path_buf(),
                     name: src.name.clone(),
-                    is_new: false,
+                    add: false,
                 },
                 SourceKind::S3 => JobKind::ScanS3 {
                     name: src.name.clone(),
                 },
             };
+            svc.cancel_media();
+            svc.clear_search();
+            svc.ocr_hits.clear();
+            svc.group_photos.clear();
+            svc.ai_answer.clear();
             svc.spawn_job(kind, source_gen, sid, prefs)?;
             svc.notice = format!("已启动「{}」后台重新扫描…", src.name);
         }
@@ -397,6 +403,7 @@ pub(crate) fn dispatch(
             );
             let cfg = svc.active_s3_for_source(&db, sid);
             crate::progress::check()?;
+            let stamp = db.visual_stamp(sid, photo_id)?;
             crate::progress::report("正在读取照片原图…");
             let (bytes, _) = super::thumb::load_photo_bytes(
                 &db,
@@ -439,7 +446,9 @@ pub(crate) fn dispatch(
             if !tags.iter().any(|t| t == "AI 已解读") {
                 tags.push("AI 已解读".into());
             }
-            db.set_photo_caption_tags(photo_id, &answer, &tags)?;
+            db.save_if_current(sid, &stamp, || {
+                db.set_photo_caption_tags(photo_id, &answer, &tags)
+            })?;
             svc.ai_answer = answer;
             svc.notice = "已完成 AI 视觉分析并保存至本地相册库".into();
         }
@@ -872,14 +881,35 @@ pub(crate) fn dispatch(
         }
     }
 
+    settle_local(svc, &db)?;
     build_view(svc, &db, prefs)
 }
 
+pub(super) fn settle_local(svc: &mut Service, db: &AlbumDb) -> Result<()> {
+    if let Some(id) = svc.pending_local.clone() {
+        // The worker commits the source before clearing its running flag. Check the flag first
+        // here so completion between these two reads cannot discard a successful selection.
+        let running = svc.is_job_running("scan");
+        if db.list_sources()?.iter().any(|s| s.id == id) {
+            svc.pending_local = None;
+            activate(svc, db, &id);
+        } else if !running {
+            svc.pending_local = None;
+        }
+    }
+    Ok(())
+}
+
 fn switch_active(svc: &mut Service, db: &AlbumDb, sid: &str) {
-    svc.cancel_media();
     svc.cancel_job();
-    svc.player.stop();
     svc.source_gen.fetch_add(1, Ordering::AcqRel);
+    activate(svc, db, sid);
+}
+
+fn activate(svc: &mut Service, db: &AlbumDb, sid: &str) {
+    svc.cancel_media();
+    svc.player.stop();
+    svc.ai_answer.clear();
     svc.active_source_id = Some(sid.to_string());
     svc.filter = PhotoFilter::default();
     svc.timeline_start = 0;

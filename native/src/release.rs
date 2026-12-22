@@ -20,7 +20,10 @@ pub fn verify_release(sums: &[u8], sig: &[u8], key: &VerifyingKey) -> Result<()>
 }
 pub fn release_file(base: &Path, name: &str, key: &VerifyingKey) -> Result<File> {
     ensure!(
-        matches!(name, "dj-services.exe" | "dj-core.exe"),
+        matches!(
+            name,
+            "dj-services.exe" | "dj-core.exe" | "plugins.json" | "plugins.sig"
+        ),
         "未知系统组件"
     );
     let mut sums = Vec::new();

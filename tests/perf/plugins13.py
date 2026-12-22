@@ -54,7 +54,9 @@ def scenario(start, job, root, profile, win, core, screens):
         installed = json.loads((root / "native-v1/apps.json").read_bytes())
         for plugin in options.only or PLUGINS:
             action = "--upgrade" if plugin in installed else "--install"
-            package = options.packages / f"{plugin}-2.10.0.djn"
+            package = options.packages / f"{plugin}-2.10.1.djn"
+            if not package.is_file():
+                package = options.packages / f"{plugin}-2.10.0.djn"
             if not package.is_file():
                 package = options.packages / f"{plugin}-2.9.3.djn"
             if not package.is_file():
@@ -85,7 +87,7 @@ def scenario(start, job, root, profile, win, core, screens):
     if not options.only:
         assert len(rows) == 16
     titles = {a["id"]: a["title"] for a in rows}
-    r4 = slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0")
+    r4 = slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0", "2.10.1")
     path = seed(root)
     now = dt.date.today()
     y = now.year - 12
@@ -195,7 +197,7 @@ def scenario(start, job, root, profile, win, core, screens):
             name == "screen-recorder"
             and options.media
             and slots[name]["current"]["version"]
-            in {"2.8.2", "2.9.0", "2.9.2", "2.10.0"}
+            in {"2.8.2", "2.9.0", "2.9.2", "2.10.0", "2.10.1"}
         ):
 
             def recorded_state(x, y, label, h=h):
@@ -232,6 +234,7 @@ def scenario(start, job, root, profile, win, core, screens):
                 "2.9.0",
                 "2.9.2",
                 "2.10.0",
+                "2.10.1",
             }
             if hier:
 

@@ -122,6 +122,8 @@ pub struct Service {
     pub(crate) root: PathBuf,
     pub(crate) source_gen: Arc<AtomicU64>,
     pub(crate) active_source_id: Option<String>,
+    // A local path is provisional until its worker validates it and publishes the source.
+    pending_local: Option<String>,
     pub(crate) s3_profiles: Vec<S3ProfileRecord>,
     pub(crate) s3_buckets: Vec<String>,
     pub(crate) s3_test_report: Option<(bool, String)>,
@@ -176,6 +178,7 @@ impl Service {
             root: root.to_path_buf(),
             source_gen: Arc::new(AtomicU64::new(1)),
             active_source_id: active,
+            pending_local: None,
             s3_profiles,
             s3_buckets: Vec::new(),
             s3_test_report: None,
@@ -357,8 +360,9 @@ impl Service {
             .map(S3ProfileRecord::to_s3_config)
     }
 
-    pub fn view(&self, prefs: &crate::prefs::Service) -> Result<View> {
+    pub fn view(&mut self, prefs: &crate::prefs::Service) -> Result<View> {
         let db = AlbumDb::open(&self.root)?;
+        actions::settle_local(self, &db)?;
         build_view(self, &db, prefs)
     }
 

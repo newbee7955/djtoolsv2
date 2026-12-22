@@ -56,7 +56,7 @@
 ## 工作区与数据
 
 - 在独立工作树开发。开始前确认当前路径、分支和已有修改。所有源码、构建脚本、锁文件、测试和产物都属于 2.0。对照 1.x 功能时只读源码，不在旧工程运行构建、迁移或安装，也不覆盖旧包。
-- 通过统一的 profile 解析函数获取数据根目录。2.0.0 沿用 Preview 9 的 `%LOCALAPPDATA%\Doujiao2\profiles\stable9`。不扫描或导入更早的预览版配置，不复用 1.x 的应用标识、系统菜单、启动项、互斥体和数据目录。更换持久化格式时写明兼容、备份和恢复方案。
+- 通过统一的 profile 解析函数获取数据根目录。2.0.2 默认使用 `%LOCALAPPDATA%\Doujiao2\profiles\default`。不扫描或导入 1.x 及更早历史测试配置，不复用 1.x 的应用标识、系统菜单、启动项、互斥体和数据目录。更换持久化格式时写明兼容、备份和恢复方案。
 - 自动化使用临时 `APPDATA` 和 `LOCALAPPDATA`、独立配置名、合成文件、可清理的进程。测试系统集成要有针对测试项的清理路径。不得用真实用户文档、密钥和数据库做可写夹具。
 - 保留其他人的改动。只交付当前任务所需文件。排除 `build/local.key`、令牌、真实内容、调试输出、构建缓存和分发二进制。签名密钥由发行方保管，不同密钥构建的包不能混装。
 
@@ -89,7 +89,7 @@
 3. 接入控制器或窗口和服务的 feature、入口及依赖，核对 [构建脚本](build.ps1) 的 `ValidateSet`、`$modes`、构建目标和配套 worker。如果有受限模块，补齐 `tools/xtask`、打包版本和签名。同步内置清单、测试枚举、数量断言和文档。新安装的插件无需向宿主添加业务分支。
 4. 在接收端重新校验来源、动作、参数、权限和数据路径。用有时效的链接传递跨插件请求，避免把正文或密钥放在命令行。插件不存在、未启用、协议不兼容或签名无效应明确报错。
 5. 更新时增加版本号，用同一发行密钥签名。禁止覆盖同版本的不同内容。保持旧版本可读的数据格式或提供迁移与恢复路径。回滚只切换程序版本。对运行中的目标、其他插件和后台任务分别验证。
-6. `-UpgradeSample` 在各插件清单版本的补丁号上加一，为本版 2.10.0 插件生成 2.10.1 升级验收样本。样本有独立的构建标记，只能在临时配置中用于测试，不随正式版分发。
+6. `-UpgradeSample` 在各插件清单版本的补丁号上加一，为 2.10.1 插件生成 2.10.2 样本，为应用设置 2.10.2 生成 2.10.3 样本。样本有独立的构建标记，只能在临时配置中用于测试，不随正式版分发。
 
 ## 原生界面兼容性
 
@@ -131,21 +131,42 @@
 
 `CARGO_TARGET_DIR` 控制业务工作区输出，`DJ_HOST_TARGET` 控制宿主输出。增量构建不会重新生成完整 ZIP。可用 `-SkipTests` 缩短开发时的编译周期，不能据此声称完成发行验证。
 
-正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
+在线版与完整离线版回归见 [2.0.2 记录](tests/reports/2.0.2.md)，相册与界面修复见 [2.0.1 记录](tests/reports/2.0.1.md)，历史正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
+
+### 在线插件发行
+
+使用 Python 3.11+ 和同一套发行密钥。宿主与运行时的版本、ABI 和签名规则见 [ADR 004](ARCHITECTURE.md#adr-004--通过-github-releases-按需安装插件)。密钥留在本机构建目录。使用新的输出目录，保留上个版本和它的签名附件。
+
+```powershell
+# 首次同时构建离线版、在线版、两个安装程序和独立附件
+./build.ps1 -Online -Installer -OutputDirectory build/release-2.0.2
+# 后续仅更新一个插件时，先递增它的 app.json 版本。下例更新时光相册。
+./build.ps1 -Plugin time-album -OutputDirectory build/album-update
+$package = (Get-ChildItem build/album-update/2.0.2-Packages/time-album-*.djn -File).FullName
+py -3 -B tools/plugin_release.py --previous build/previous --package $package --tag plugins-album-next --output build/album-update
+```
+
+- 单插件更新前，从已发布的最新 Release 取得 `plugins.json` 和 `plugins.sig` 放入 `build/previous`。工具验签、检查版本与 ABI，生成新目录和变化的 ZIP。未变化的插件仍指向原标签，不要删除这些历史附件。完整构建可传 `-PreviousCatalog` 和唯一 `-PluginTag`。同版本内容不同或未提高目录序号时停止发行。
+- 若已有同一密钥的全套签名包，允许 `-Online -ReusePackages <目录>` 复用指定版本。构建器检查签名、清单与运行时，开发者应核对构建来源，确保代码变化的插件已单独重新构建。不可与 `-UpgradeSample` 混用。
+- 新建或使用公开的 `newbee7955/djtools-plugins` 仓库并初始化默认分支。每次用新的稳定 Release 标签，上传 `plugin-releases/<tag>/` 内的文件作为草稿附件。不要打成一份总 ZIP。客户端不含令牌，读取 `releases/latest/download/plugins.json`、同目录签名及按标签指定的单插件 ZIP。
+- 发布前按签名机器打印的 `Release confirmation` 核对附件。可用 `py -3 -B tools/confirm_plugins.py <tag> <确认摘要> --check <附件目录>` 离线检查。该值为原始目录与签名字节拼接后的 SHA-256。审核通过后将草稿标记为最新的正式 Release。
+- 可选的 [GitHub Actions 工作流](.github/workflows/plugin-release.yml)只在默认分支手动触发。代码仓库的 `plugin-release` 环境使用仅授权插件仓库内容读写的 `DJ_PLUGIN_RELEASE_TOKEN`。输入草稿标签、本地确认摘要、上次最新标签（首次留空）。自动核对草稿、旧目录、附件集合和摘要，再转正。无需向 GitHub 提供签名私钥。修复错误版本时递增目录序号和插件版本，用户可先在本机回滚。不要覆盖同标签附件。
+- 在线版支持 `--sync-plugins`、`--list-online`、`--install-online <id>`。批处理的 `--init` 不联网。网络代理沿用当前配置。需要镜像时通过进程环境变量 `DOUJIAO_PLUGIN_SOURCE` 设置 HTTPS Release 根地址，目录结构、签名不变。仅 `127.0.0.1` 可用 HTTP 测试。
+- 对新解压程序运行 `py -3 -B tests/perf/online.py <在线宿主> <附件目录> --full <离线宿主> --older <旧版开发者工具.djn> --all-plugins --screens <截图目录>`。增量回归用 `py -3 -B tests/perf/plugin_feed.py <在线宿主> <附件目录> <当前签名包目录> <旧版开发者工具.djn>`，模拟 GitHub 发布，实测新目录下载、升级和回滚。
 
 ### Windows 安装包
 
-在 Windows x64 使用 Python 3.11 以上与 Inno Setup 6.4 以上。将 `ISCC.exe` 放在 PATH 或设置环境变量 `ISCC`。完整构建可选 `./build.ps1 -Installer`，生成 ZIP 后再生成 Setup 和校验文件。安装版不接收单插件或仅暂存构建。保留历史包，发行前更新构建修订号和输出名称。
+在 Windows x64 使用 Python 3.11 以上与 Inno Setup 6.4 以上。将 `ISCC.exe` 放在 PATH 或设置环境变量 `ISCC`。完整离线构建可选 `./build.ps1 -Installer`，在线版和离线版可用 `./build.ps1 -Online -Installer` 一起生成，生成 ZIP 后再生成 Setup 和校验文件。安装版不接收单插件或仅暂存构建。保留历史包，发行前更新构建修订号和输出名称。
 
 对已发布的 ZIP 可单独运行以下命令。先给 `$trustedZipSha256` 赋值。摘要必须来自独立的可信发布记录。不要将工作区中其他插件的未发布修改合入同一修订版。
 
 ```powershell
-python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.0-win-x64.zip --sha256 $trustedZipSha256
+python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.2-win-x64.zip --sha256 $trustedZipSha256
 ```
 
 该命令不会覆盖同名安装程序。需要重复验证时用 `--output` 指定新的测试目录。发行前按[安装版验收记录](tests/reports/S14-R4-Setup.md)验证用户级安装、升级、占用保护、快捷方式、同版修复和卸载。安装程序的 Windows 代码签名与包内 Ed25519 验签分别记录。
 
-如果测试机保留真实安装，可用 `python -B tests/installer_isolated.py $zip --sha256 $trustedZipSha256 --previous-r4 $oldZip --previous-sha256 $oldSha256`。加上 `--screens build/wizard-check` 可在独立桌面检查中文向导。测试只改临时安装程序的标识、名称和默认目录，沿用签名载荷，使用独立卸载登记和快捷方式。用 `python -B tests/perf/stable_upgrade.py $previousCore $core` 单独验证配置升级、保留停用与卸载状态及主动回滚。
+如果测试机保留真实安装，可用 `python -B tests/installer_isolated.py $zip --sha256 $trustedZipSha256 --previous-r4 $oldZip --previous-sha256 $oldSha256`。测试同版本两种安装程序互换时，给在线版验收命令追加 `--switch-zip $offlineZip --switch-sha256 $offlineSha256`。加上 `--screens build/wizard-check` 可在独立桌面检查中文向导。测试只改临时安装程序的标识、名称和默认目录，沿用签名载荷，使用独立卸载登记和快捷方式。用 `python -B tests/perf/stable_upgrade.py $previousCore $core` 单独验证配置升级、保留停用与卸载状态及主动回滚。
 
 ### 选择构建范围
 
@@ -185,9 +206,9 @@ ruff format --check --no-cache tests/perf
 
 # 以下示例使用默认输出目录及 -UpgradeSample 构建的签名包。解压目标须不存在。
 py -3 -B tests/perf/archive.py dist ./build/验收解压 --stable --base-only
-$base = (Resolve-Path './build/验收解压/Doujiao2-2.0.0').Path
+$base = (Resolve-Path './build/验收解压/Doujiao2-2.0.2').Path
 $env:DJ_PORTABLE_FIXTURE = Join-Path $base 'dj-core.exe'
-$samples = (Resolve-Path './dist/2.0.0-Packages').Path
+$samples = (Resolve-Path './dist/2.0.2-Packages').Path
 ./tests/portable.ps1 -Base $base -Packages $samples
 py -3 -B tests/perf/isolation.py $env:DJ_PORTABLE_FIXTURE
 cargo test --manifest-path native/Cargo.toml --locked --target-dir target/host --test activation -- --ignored

@@ -62,7 +62,8 @@ impl AlbumDb {
         photo: i64,
         faces: &[DetectedFace],
     ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        // A version-checked write already owns the transaction around this entire update.
+        let tx = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
         ensure!(
             self.conn.execute(
                 "UPDATE photos SET face_scanned=1 WHERE source_id=?1 AND id=?2",
@@ -118,7 +119,9 @@ impl AlbumDb {
         if !faces.is_empty() {
             self.set_str(&format!("face_clean:{sid}"), "no")?;
         }
-        tx.commit()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn load_face_samples(&self, sid: &str) -> Result<Vec<FaceSample>> {

@@ -61,7 +61,9 @@ def test(previous, current):
     album = expected.get("time-album") == "2.9.3"
     assert all(
         (
-            v == "2.10.0"
+            v == "2.10.1"
+            if "2.10.1" in expected.values()
+            else v == "2.10.0"
             if "2.10.0" in expected.values()
             else v == "2.9.3"
             if album and k == "time-album"
@@ -126,6 +128,7 @@ def test(previous, current):
             "2.9.1",
             "2.9.2",
             "2.9.3",
+            "2.10.0",
         }
         call("--verify")
         for name in sorted(original):

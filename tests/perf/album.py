@@ -19,7 +19,7 @@ from tabs import box, children, parent, ping, point, shot, showing
 
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "build/pydeps"))
-from PIL import Image
+from PIL import Image  # noqa: E402
 
 
 # Six photos per date. The centre colour identifies the photo independently
@@ -28,7 +28,7 @@ def colour(i):
     return (32 + (i % 6) * 38, 32 + (i // 6) * 14, 180 - (i % 4) * 32)
 
 
-def seed(root):
+def seed(root, *, single=False):
     sandbox = root.parents[2]
     assert root.name.startswith("perf-")
     assert Path(os.environ["LOCALAPPDATA"]) == sandbox
@@ -59,7 +59,7 @@ def seed(root):
         )
         # Avoid the movable on-this-day banner above the tested controls.
         day = 10 if dt.datetime.now(dt.UTC).day != 10 else 11
-        for i in range(72):
+        for i in range(1 if single else 72):
             month = 2025 * 12 + 5 - i // 6
             date = dt.datetime(month // 12, month % 12 + 1, day, tzinfo=dt.UTC)
             name = f"sample-{i:02d}.png"
@@ -95,7 +95,14 @@ def near(image, x, y, want, tolerance=8):
 
 
 def scenario(start, job, root, profile, win, core, screens):
-    path = seed(root)
+    path = seed(root, single=args.replace_photo)
+    if args.replace_photo:
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(
+                """UPDATE photos SET ai_caption='old caption',ocr_text='old OCR',
+                   smart_tags_json='["auto"]',custom_tags_json='["manual"]'"""
+            )
+            db.commit()
     main = win()
     assert u.GetDpiForWindow(main) == 96, "pixel checks require 100% scaling"
     resize = fn(u, "SetWindowPos", B, H, H, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
@@ -160,6 +167,43 @@ def scenario(start, job, root, profile, win, core, screens):
             time.sleep(0.12)
         time.sleep(0.25)
 
+    if args.replace_photo:
+        # The same in-memory tile must refresh. Closing and reopening the tab
+        # would mask stale GPUI caches even if the database were correct.
+        def swatch(frame, rgb):
+            return any(near(frame, 90, y, rgb) for y in range(384, 650, 8))
+
+        check("replace-before", lambda im: swatch(im, colour(0)), 25)
+        location = root.parents[2] / "album-samples/sample-00.png"
+        color = (32, 158, 116)
+        Image.new("RGB", (360, 240), color).save(location)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            taken = db.execute("SELECT taken_at FROM photos").fetchone()[0]
+            os.utime(location, (taken, taken))
+            click(1145, 26)
+            expect(u.PostMessageW(view, 0x200, 0, (320 << 16) | 920))
+            wait(
+                lambda: db.execute("SELECT width FROM photos").fetchone() == (360,),
+                "rescan replacement",
+            )
+            row = db.execute(
+                """SELECT lat,lng,place_name,ocr_text,ai_caption,smart_tags_json,custom_tags_json FROM photos"""
+            ).fetchone()
+        print("replacement fields", row, flush=True)
+        check(
+            "replace-after",
+            lambda im: swatch(im, color) and not swatch(im, colour(0)),
+            8,
+        )
+        assert row[:5] == (None, None, "", "", "")
+        # A fresh thumbnail may already have generated new automatic labels.
+        assert "auto" not in json.loads(row[5])
+        assert json.loads(row[6]) == ["manual"]
+        return
+
+    # The stable packages retain continuous loading and the Preview 14 slideshow toolbar.
+    version = (core.parent / "version.txt").read_text().strip()
+    continuous = version == "2.0.0-preview.14" or "-" not in version
     check("initial", first, 25)
     wheel(320, 505, -5)
     check(
@@ -170,7 +214,7 @@ def scenario(start, job, root, profile, win, core, screens):
     )
     click(1144, 344)
     check("back-to-top", first)
-    if (core.parent / "version.txt").read_text().strip() == "2.0.0-preview.14":
+    if continuous:
         # Scrolling alone must get beyond the first 60. Check the actual last
         # image before using the month rail, then restore the same scroll anchor.
         def last_day(im):
@@ -298,9 +342,7 @@ def scenario(start, job, root, profile, win, core, screens):
     key(0x1B, 1)
     check("closed", first)
     click(
-        312
-        if (core.parent / "version.txt").read_text().strip() == "2.0.0-preview.14"
-        else 378,
+        312 if continuous else 378,
         319,
     )
     check("slide1", lambda im: displayed(im, 5))
@@ -323,6 +365,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("core", type=Path)
     parser.add_argument("--screens", type=Path, required=True)
+    parser.add_argument("--replace-photo", action="store_true")
     args = parser.parse_args()
     args.screens.mkdir(parents=True, exist_ok=True)
     # tabs.shot uses the positional output directory of the shared harness.

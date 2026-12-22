@@ -52,6 +52,8 @@ mod developer;
 #[cfg(not(feature = "tools"))]
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "knowledge")]
+        self.knowledge_layout(window.viewport_size());
         #[cfg(feature = "album")]
         self.album_layout(window.viewport_size());
         #[cfg(feature = "storage")]

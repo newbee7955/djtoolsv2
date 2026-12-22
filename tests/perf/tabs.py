@@ -342,7 +342,19 @@ def scenario(start, job, root, profile, win, core, samples):
         print("pop/return", name, flush=True)
     if u.GetDpiForWindow(view) == 96:
         assert doc.read_bytes() == before
-        time.sleep(0.4)
+
+        def editor_idle():
+            # A rejoined editor can still be restoring its draft. Its right
+            # footer shows the profile only after actions are accepted again.
+            frame = capture(handles[markdown])
+            if frame is None:
+                return False
+            w, h = frame.size
+            footer = frame.crop((w - 190, h - 29, w - 6, h - 7)).convert("L")
+            low, high = footer.getextrema()
+            return high - low > 64 and sum(footer.histogram()[:170]) > 40
+
+        wait(editor_idle, "editor still busy after docking", 10)
         shot(main, "after-join")
         point(handles[markdown], box(handles[markdown])[0] - 46, 33)
 

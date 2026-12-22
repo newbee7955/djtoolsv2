@@ -513,13 +513,13 @@ impl Desktop {
         }
         line
     }
-    fn rail(&self, cx: &Ctx) -> impl IntoElement {
+    fn rail(&self, compact: bool, cx: &Ctx) -> impl IntoElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let mut rail = col()
-            .w(px(216.))
+            .w(px(if compact { 180. } else { 216. }))
             .max_w(relative(0.31))
             .h_full()
-            .p_4()
+            .p(px(if compact { 8. } else { 16. }))
             .gap_3()
             .flex_none()
             .border_r_1()
@@ -656,7 +656,7 @@ impl Desktop {
         }
     }
 
-    fn editor(&self, e: &dj_surface::Editor, cx: &Ctx) -> impl IntoElement {
+    fn editor(&self, e: &dj_surface::Editor, compact: bool, cx: &Ctx) -> impl IntoElement {
         let mut input = col()
             .flex_1()
             .gap_2()
@@ -672,10 +672,38 @@ impl Desktop {
                     .flex_1()
                     .child(kit::textarea(&self.body).h(relative(1.))),
             );
-        if !e.extra.is_empty() {
+        if let Some((name, items)) = e
+            .extra_choices
+            .as_ref()
+            .filter(|(_, v)| (2..=4).contains(&v.len()))
+        {
+            let value = self.extra.read(cx).value();
+            let selected = items
+                .iter()
+                .position(|s| s.as_str() == value.as_ref())
+                .unwrap_or(0);
+            let choices = items.clone();
+            input = input.child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .child(label(name.clone()))
+                    .child(kit::segmented(
+                        cx,
+                        "editor-extra",
+                        items.clone(),
+                        selected,
+                        move |s, i, w, cx| {
+                            s.extra
+                                .update(cx, |f, cx| f.set_value(choices[i].clone(), w, cx));
+                            cx.notify();
+                        },
+                    )),
+            );
+        } else if !e.extra.is_empty() {
             input = input
-                .child(label(e.extra.clone()))
-                .child(kit::textarea(&self.extra).h(px(96.)));
+                .child(label(e.extra.clone()).line_clamp(2).flex_none())
+                .child(kit::textarea(&self.extra).h(px(if compact { 60. } else { 96. })));
         }
         let mut output = col().flex_1().gap_2().child(
             row()
@@ -736,11 +764,13 @@ impl Desktop {
             );
         }
         col()
-            .gap_4()
+            .gap(if compact { kit::space(0.75) } else { px(16.) })
             .flex_1()
+            .min_h_0()
             .child(
                 col()
                     .flex_1()
+                    .min_h_0()
                     .child(kit::split("surface-split", input, output)),
             )
             .child(
@@ -767,7 +797,9 @@ impl Render for Desktop {
     fn render(&mut self, _window: &mut Window, cx: &mut Ctx) -> impl IntoElement {
         #[cfg(feature = "perf")]
         self.measure(_window, cx);
+        let compact = kit::compact_pane(_window.viewport_size());
         let mut top = row()
+            .flex_wrap()
             .justify_between()
             .flex_none()
             .child(heading(self.desk.heading.clone()));
@@ -783,15 +815,31 @@ impl Render for Desktop {
                     },
                 )),
             );
+        } else if compact && self.desk.toolbar.len() > 2 {
+            let (primary, rest): (Vec<_>, Vec<_>) =
+                self.desk.toolbar.iter().cloned().partition(|b| b.primary);
+            top = top.child(row().flex_wrap().child(self.controls(&primary, cx)).when(
+                !rest.is_empty(),
+                |r| {
+                    r.child(kit::dropdown(
+                        "surface-actions",
+                        "更多操作",
+                        self.action_menu(rest, cx),
+                    ))
+                },
+            ));
         } else {
             top = top.child(self.controls(&self.desk.toolbar, cx))
         }
         let mut content = col()
             .flex_1()
-            .gap_3()
-            .p(kit::space(2.))
+            .min_w_0()
+            .gap(if compact { kit::space(0.75) } else { px(12.) })
+            .p(kit::space(if compact { 1.25 } else { 2. }))
             .child(top)
-            .child(label(self.desk.subtitle.clone()).line_clamp(2));
+            .when(!compact || self.desk.editor.is_none(), |el| {
+                el.child(label(self.desk.subtitle.clone()).line_clamp(2))
+            });
         for (field, buttons) in &self.desk.filters {
             content = content.child(
                 row()
@@ -818,7 +866,7 @@ impl Render for Desktop {
             }
         }
         if let Some(e) = &self.desk.editor {
-            content = content.child(self.editor(e, cx));
+            content = content.child(self.editor(e, compact, cx));
         } else {
             if let Some(image) = &self.image {
                 content = content.child(
@@ -864,17 +912,7 @@ impl Render for Desktop {
             .flex_col()
             .child(content)
             .when(self.busy && self.busy_visible, |v| {
-                v.child(
-                    div()
-                        .absolute()
-                        .top(kit::space(1.5))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .px_4()
-                        .child(kit::busy_banner("正在处理…", None)),
-                )
+                v.child(kit::progress_bar(None))
             });
         let body = kit::root()
             .flex()
@@ -889,7 +927,7 @@ impl Render for Desktop {
                     }
                 }
             }))
-            .child(self.rail(cx))
+            .child(self.rail(compact, cx))
             .child(col().h_full().flex_1().child(framed).child(bottom));
         self.dialog_frame(body, _window, cx)
     }
