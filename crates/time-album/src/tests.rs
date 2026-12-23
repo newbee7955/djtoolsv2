@@ -17,6 +17,80 @@ fn make_sample_image(w: u32, h: u32, rgb: [u8; 3]) -> DynamicImage {
 }
 
 #[test]
+fn video_search_matches_before_limiting_and_normalizes_existing_frames() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = AlbumDb::open(tmp.path())?;
+    db.upsert_source("a", SourceKind::Local, "A", "C:/A")?;
+    db.upsert_source("b", SourceKind::Local, "B", "C:/B")?;
+    let old = db.add_video_source("a", "Early.mp4", "early", 2.)?;
+    let long = db.add_video_source("a", "Long.mp4", "long", 500.)?;
+    let other = db.add_video_source("b", "Other.mp4", "other", 2.)?;
+    db.insert_video_frame(old, 0., "", &[], 0, "绿 · 自然/绿植", "")?;
+    for i in 0..220 {
+        db.insert_video_frame(long, i as f64 * 2., "", &[], 0, "红 · 暖色/生活", "")?;
+    }
+    for video in [long, other] {
+        db.insert_video_frame(video, 440., "", &[], 0, "蓝 · 天空/风景", "站 台\nGate 7")?;
+    }
+    let find = |s| db.search_video_frames("a", s, tmp.path());
+    for q in [
+        "天空",
+        "蓝色",
+        "蓝色的天空",
+        "蓝色天空",
+        "蓝色 风景",
+        "站台",
+        "gate7",
+    ] {
+        let hits = find(q)?;
+        assert_eq!(hits.len(), 1, "{q}");
+        assert_eq!((hits[0].video_id, hits[0].timestamp_secs), (long, 440.));
+    }
+    assert_eq!(find("EARLY")?[0].video_id, old);
+    assert_eq!(find("红色")?.len(), 48);
+    assert_eq!(find("")?.len(), 48);
+    assert!(find("红色汽车")?.is_empty());
+    assert!(find("Other")?.is_empty());
+    assert!(db
+        .ranked_video_frames("a", "蓝", tmp.path(), None, || true)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn video_vectors_require_consent_and_follow_immutable_frame_ids() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = AlbumDb::open(tmp.path())?;
+    db.upsert_source("a", SourceKind::Local, "A", "C:/A")?;
+    db.upsert_source("b", SourceKind::Local, "B", "C:/B")?;
+    let id = db.add_video_source("a", "001.mp4", "file", 4.)?;
+    let add = |time| db.insert_video_frame(id, time, "", &[], 0, "灰", "");
+    add(0.)?;
+    add(2.)?;
+    let pending = db.pending_video_frames("a", 0)?;
+    let mut v = vec![0.; 768];
+    v[0] = 1.;
+    let find = || db.ranked_video_frames("a", "一只猫", tmp.path(), Some(&v), || false);
+    assert!(!db.save_video_vector("a", pending[1].id, &v)?);
+    db.set_bool("ai_consent_enabled", true)?;
+    assert!(!db.save_video_vector("b", pending[1].id, &v)?);
+    assert!(db.save_video_vector("a", pending[1].id, &v)?);
+    assert_eq!(find()?[0].timestamp_secs, 2.);
+    assert_eq!(db.pending_video_frames("a", 0)?.len(), 1);
+    db.set_bool("ai_consent_enabled", false)?;
+    assert!(find()?.is_empty());
+    db.set_bool("ai_consent_enabled", true)?;
+    db.clear_video_frames(id)?;
+    add(0.)?;
+    assert!(!db.save_video_vector("a", pending[0].id, &v)?);
+    assert!(find()?.is_empty());
+    assert_eq!(db.video_frame_count("a")?, 1);
+    db.remove_video(id)?;
+    assert_eq!(db.video_frame_count("a")?, 0);
+    Ok(())
+}
+
+#[test]
 fn exif_orientation_and_jpeg_parser_work() {
     let img = make_sample_image(40, 20, [200, 40, 40]);
     let rotated = exif::apply_orientation(img.clone(), 6);

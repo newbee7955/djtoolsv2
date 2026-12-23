@@ -77,6 +77,8 @@ def scenario(start, job, root, profile, win, core, screens):
                 waitproc(start(action, str(package.resolve(strict=True))).hp, 60000)
                 == 0
             ), plugin
+            updated = json.loads((root / "native-v1/apps.json").read_bytes())
+            assert package.stem == f"{plugin}-" + updated[plugin]["current"]["version"]
         expect(u.PostMessageW(main, 0x111, 7, 0))
         time.sleep(0.9)
     if options.media:
@@ -91,7 +93,9 @@ def scenario(start, job, root, profile, win, core, screens):
     if not options.only:
         assert len(rows) == 16
     titles = {a["id"]: a["title"] for a in rows}
-    r4 = slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0", "2.10.1")
+    r4 = slots["time-album"]["current"]["version"] in (
+        "2.9.3", "2.10.0", "2.10.1", "2.10.2"
+    )
     path = seed(root)
     now = dt.date.today()
     y = now.year - 12

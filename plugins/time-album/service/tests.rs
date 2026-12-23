@@ -20,7 +20,11 @@ fn wait_scan_done(
         assert!(
             start.elapsed() < std::time::Duration::from_secs(60),
             "scan timed out: {:?}",
-            svc.job_progress.lock().unwrap().as_ref().map(|j| &j.message)
+            svc.job_progress
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|j| &j.message)
         );
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
@@ -91,7 +95,9 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
     assert_eq!(v5.total_photos, 0);
     // The trash grid still needs a thumbnail for a photo that has never been viewed.
     let db = AlbumDb::open(&root)?;
-    assert!(db.visual_stamp(view.active_source_id.as_deref().unwrap(), pid).is_err());
+    assert!(db
+        .visual_stamp(view.active_source_id.as_deref().unwrap(), pid)
+        .is_err());
     assert!(!thumb::ensure_thumb(&root, &db, None, None, pid)?.is_empty());
     let v6 = svc.handle(Op::RestorePhotos(vec![pid]), &mut ai, &prefs)?;
     assert_eq!(v6.total_photos, 1);
@@ -603,9 +609,22 @@ fn replace_photo_invalidates_old_caption_and_location() -> anyhow::Result<()> {
     assert_eq!(width, 200);
     assert!(db.geo_rows(sid)?.is_empty());
     assert!(db.search_visual_text(sid, "OLD_OCR", &[], "")?.is_empty());
-    assert!(db.save_if_current(sid, &stamp, || db.record_detected_faces(sid, id, &[])).is_err());
-    assert_eq!(sql.query_row("SELECT face_scanned FROM photos", [], |r| r.get::<_,i64>(0))?,0);
-    assert_eq!(sql.query_row("SELECT count(*) FROM faces WHERE person_id=?1 AND is_manual=1", [person], |r| r.get::<_,i64>(0))?,1);
+    assert!(db
+        .save_if_current(sid, &stamp, || db.record_detected_faces(sid, id, &[]))
+        .is_err());
+    assert_eq!(
+        sql.query_row("SELECT face_scanned FROM photos", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        sql.query_row(
+            "SELECT count(*) FROM faces WHERE person_id=?1 AND is_manual=1",
+            [person],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
     assert!(p.custom_tags.iter().any(|tag| tag == "保留手工标签"));
     assert!(
         p.ai_caption.is_empty()
@@ -703,5 +722,191 @@ fn same_size_replacement_within_one_second() -> anyhow::Result<()> {
         .save_if_current(&sid, &stamp, || db.set_photo_ocr(id, "late result"))
         .is_err());
     assert!(!db.save_vector(&sid, &stamp, &[1.; 768])?);
+    Ok(())
+}
+
+fn video_result(svc: &mut Service, prefs: &crate::prefs::Service) -> anyhow::Result<View> {
+    let start = std::time::Instant::now();
+    while svc.video_search.busy() {
+        ensure!(start.elapsed().as_secs() < 80, "等待视频检索超时");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    svc.view(prefs)
+}
+
+#[test]
+fn video_query_during_extraction_refreshes_and_is_scoped() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = AlbumDb::open(root)?;
+    for s in ["a", "b"] {
+        db.upsert_source(s, SourceKind::Local, s, "C:/album")?;
+    }
+    db.set_str("active_source_id", "a")?;
+    let prefs = crate::prefs::Service::open(root)?;
+    let mut ai = crate::ai::Service::open(root)?;
+    let mut svc = Service::new(root);
+    let query = || Op::SearchVideos("蓝色".into());
+    let v = svc.handle(query(), &mut ai, &prefs)?;
+    assert!(v.video_note.contains("添加本地视频"));
+    let id = db.add_video_source("a", "001.mp4", "file", 2.)?;
+    let v = svc.handle(query(), &mut ai, &prefs)?;
+    assert!(v.video_note.contains("抽取关键帧"));
+    *svc.job_progress.lock().unwrap() = Some(JobProgress {
+        kind: "video".into(),
+        running: true,
+        ..Default::default()
+    });
+    assert!(svc.handle(query(), &mut ai, &prefs)?.video_searching);
+    db.insert_video_frame(id, 0., "", &[], 0, "蓝 · 天空", "")?;
+    *svc.job_progress.lock().unwrap() = None;
+    svc.handle(Op::Refresh, &mut ai, &prefs)?;
+    let v = video_result(&mut svc, &prefs)?;
+    assert_eq!(v.video_hits.len(), 1);
+    assert!(v.video_note.contains("关键词"));
+    for q in ["蓝色", "绿色", "不存在"] {
+        svc.handle(Op::SearchVideos(q.into()), &mut ai, &prefs)?;
+    }
+    assert!(video_result(&mut svc, &prefs)?.video_hits.is_empty());
+    svc.handle(query(), &mut ai, &prefs)?;
+    svc.handle(Op::CancelVideoSearch, &mut ai, &prefs)?;
+    assert!(video_result(&mut svc, &prefs)?.video_hits.is_empty());
+    svc.handle(query(), &mut ai, &prefs)?;
+    svc.handle(Op::SelectSource("b".into()), &mut ai, &prefs)?;
+    assert!(video_result(&mut svc, &prefs)?.video_hits.is_empty());
+    assert!(svc.handle(Op::RemoveVideo(id), &mut ai, &prefs).is_err());
+    assert_eq!(db.video_frame_count("a")?, 1);
+    svc.stop();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires DJ_ALBUM_FIXTURES and DJ_ALBUM_TEST_CONTROLLER"]
+fn video_semantic_legacy_frames() -> anyhow::Result<()> {
+    let assets = PathBuf::from(std::env::var_os("DJ_ALBUM_FIXTURES").unwrap());
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let models = root.join("album-models");
+    std::fs::create_dir_all(&models)?;
+    std::fs::copy(
+        assets.join("visual.litertlm"),
+        models.join("visual.litertlm"),
+    )?;
+    let db = AlbumDb::open(root)?;
+    db.upsert_source("a", SourceKind::Local, "A", "C:/A")?;
+    let id = db.add_video_source("a", "01.mp4", "file", 8.)?;
+    let dir = root.join(format!("time-album/vframes/{id}"));
+    std::fs::create_dir_all(&dir)?;
+    for (i, file) in ["coffee.png", "rocket.jpg", "chelsea.png", "astronaut.png"]
+        .iter()
+        .enumerate()
+    {
+        let img = image::open(assets.join("samples").join(file))?;
+        let name = format!("f_{:05}.jpg", i + 1);
+        std::fs::write(
+            dir.join(&name),
+            dj_time_album::fingerprint::make_thumbnail_jpeg(&img, 360)?,
+        )?;
+        db.insert_video_frame(
+            id,
+            i as f64 * 2.,
+            &format!("vframes/{id}/{name}"),
+            &[],
+            0,
+            "",
+            "",
+        )?;
+    }
+    let prefs = crate::prefs::Service::open(root)?;
+    let mut ai = crate::ai::Service::open(root)?;
+    let mut svc = Service::new(root);
+    svc.handle(Op::ToggleAiConsent(true), &mut ai, &prefs)?;
+    for (q, time) in [
+        ("一只猫", 4.),
+        ("一杯咖啡", 0.),
+        ("火箭", 2.),
+        ("宇航员", 6.),
+    ] {
+        svc.handle(Op::SearchVideos(q.into()), &mut ai, &prefs)?;
+        let v = video_result(&mut svc, &prefs)?;
+        eprintln!(
+            "{q} {} {:?}",
+            v.video_note,
+            v.video_hits
+                .iter()
+                .map(|h| (h.timestamp_secs, h.similarity))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(v.video_hits.first().map(|h| h.timestamp_secs), Some(time));
+        assert!(!v.video_hits[0].thumb_b64.is_empty());
+        assert!(db.pending_video_frames("a", 0)?.is_empty());
+    }
+    svc.handle(Op::ToggleAiConsent(false), &mut ai, &prefs)?;
+    svc.handle(Op::SearchVideos("一只猫".into()), &mut ai, &prefs)?;
+    assert!(video_result(&mut svc, &prefs)?.video_hits.is_empty());
+    svc.stop();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires DJ_ALBUM_VIDEO_FFMPEG"]
+fn video_add_extract_and_search_subsecond_clip() -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let ffmpeg = tmp.path().join("ffmpeg.exe");
+    std::fs::copy(std::env::var_os("DJ_ALBUM_VIDEO_FFMPEG").unwrap(), &ffmpeg)?;
+    let video = tmp.path().join("clip.mp4");
+    let status = std::process::Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=160x90:d=0.4",
+            "-c:v",
+            "mpeg4",
+        ])
+        .arg(&video)
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .status()?;
+    assert!(status.success());
+    let db = AlbumDb::open(&root)?;
+    db.upsert_source("a", SourceKind::Local, "A", "C:/A")?;
+    let mut prefs = crate::prefs::Service::open(&root)?;
+    prefs.handle(dj_studio::prefs::Op::Media(Some(
+        ffmpeg.to_string_lossy().into_owned(),
+    )))?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalVideo(video.to_string_lossy().into_owned()),
+        &mut ai,
+        &prefs,
+    )?;
+    svc.handle(Op::SearchVideos("蓝色".into()), &mut ai, &prefs)?;
+    let view = wait_scan_done(&mut svc, &prefs)?;
+    assert_eq!(view.videos[0].indexed_frames, 1, "{:?}", view.job);
+    svc.handle(Op::Refresh, &mut ai, &prefs)?;
+    let result = video_result(&mut svc, &prefs)?;
+    assert_eq!(result.video_hits.len(), 1, "{}", result.video_note);
+    assert_eq!(result.video_hits[0].timestamp_secs, 0.);
+    assert!(!result.video_hits[0].thumb_b64.is_empty());
+    // Even while the display badge is cached, launching FFmpeg requires a live check.
+    std::fs::remove_file(ffmpeg)?;
+    assert!(svc
+        .handle(
+            Op::IndexVideo {
+                video_id: result.videos[0].id,
+                resume: true
+            },
+            &mut ai,
+            &prefs
+        )
+        .is_err());
+    assert_eq!(db.video_frame_count("a")?, 1);
+    svc.stop();
     Ok(())
 }

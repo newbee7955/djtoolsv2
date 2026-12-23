@@ -18,9 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
-use windows_sys::Win32::{
-    Storage::FileSystem::GetDriveTypeW, System::Threading::CREATE_NO_WINDOW,
-};
+use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, System::Threading::CREATE_NO_WINDOW};
 
 #[derive(Clone)]
 pub(crate) enum JobKind {
@@ -34,12 +32,20 @@ pub(crate) enum JobKind {
     },
     Gps,
     IdleFaces,
-    Regroup { threshold: f32, repair: bool },
+    Regroup {
+        threshold: f32,
+        repair: bool,
+    },
     VisualIndex,
     Selected(Vec<i64>),
-    FaceScan { only_missing: bool },
+    FaceScan {
+        only_missing: bool,
+    },
     PhotoOcr,
-    VideoIndex { video_id: i64 },
+    VideoIndex {
+        video_id: i64,
+        ffmpeg: PathBuf,
+    },
 }
 
 impl Service {
@@ -86,15 +92,6 @@ impl Service {
                 prefs.proxy().ok().flatten(),
             )
         };
-        let ffmpeg = if matches!(kind, JobKind::VideoIndex { .. }) {
-            prefs
-                .verified_ffmpeg()
-                .map(|(p, _)| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-
         let root = self.root.clone();
         let gen_ref = self.source_gen.clone();
         let cancel = self.job_cancel.clone();
@@ -276,8 +273,9 @@ impl Service {
                     &prog_arc,
                     &pipe,
                 ),
-                JobKind::VideoIndex { video_id } => run_video_job(
+                JobKind::VideoIndex { video_id, ffmpeg } => run_video_job(
                     &root,
+                    &source_id,
                     video_id,
                     &ffmpeg,
                     source_gen,
@@ -555,7 +553,11 @@ fn run_scan_local_job(
             }
             if last_report.elapsed().as_millis() >= 200 {
                 last_report = Instant::now();
-                let mode = if slow_storage { "（慢速网络优先列出）" } else { "" };
+                let mode = if slow_storage {
+                    "（慢速网络优先列出）"
+                } else {
+                    ""
+                };
                 update_prog(
                     job_id,
                     active_job_id,
@@ -1106,8 +1108,9 @@ fn run_ocr_job(
 #[allow(clippy::too_many_arguments)]
 fn run_video_job(
     root: &Path,
+    sid: &str,
     video_id: i64,
-    ffmpeg_path: &str,
+    ff: &Path,
     source_gen: u64,
     gen_ref: &std::sync::atomic::AtomicU64,
     cancel: &AtomicBool,
@@ -1117,13 +1120,9 @@ fn run_video_job(
     prog_arc: &Arc<Mutex<Option<JobProgress>>>,
     pipe: &Arc<Mutex<Option<crate::progress::Pipe>>>,
 ) -> Result<String> {
-    let ff = PathBuf::from(ffmpeg_path.trim());
-    anyhow::ensure!(
-        !ffmpeg_path.trim().is_empty() && ff.is_file(),
-        "请先在「设置 -> FFmpeg 组件」配置 ffmpeg.exe 后再提取视频关键帧"
-    );
+    ensure!(ff.is_file(), "找不到 FFmpeg，请在应用设置中检查组件");
     let db = AlbumDb::open(root)?;
-    let (file_path, title, _) = db.video_info(video_id)?;
+    let (file_path, title, _) = db.video_info(sid, video_id)?;
     anyhow::ensure!(
         Path::new(&file_path).is_file(),
         "本地视频文件不存在：{file_path}"
@@ -1135,7 +1134,9 @@ fn run_video_job(
         .join(video_id.to_string());
     std::fs::create_dir_all(&frame_dir)?;
 
-    db.set_video_status(video_id, "indexing", None, None, None)?;
+    // Stage each extraction independently. A shorter replacement must not
+    // inherit JPEGs from a previous run or an interrupted FFmpeg process.
+    let staging = tempfile::tempdir_in(&frame_dir)?;
     update_prog(
         job_id,
         active_job_id,
@@ -1147,8 +1148,8 @@ fn run_video_job(
         format!("正在用 FFmpeg 按每 2 秒抽帧：「{title}」"),
     );
 
-    let pattern = frame_dir.join("f_%05d.jpg");
-    let status = Command::new(&ff)
+    let pattern = staging.path().join("f_%09d.jpg");
+    let mut child = Command::new(ff)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -1157,7 +1158,7 @@ fn run_video_job(
             "-i",
             &file_path,
             "-vf",
-            "fps=0.5,scale=360:-2",
+            "setpts=PTS-STARTPTS,fps=0.5:start_time=0:round=up,scale=360:360:force_original_aspect_ratio=decrease",
             "-q:v",
             "6",
         ])
@@ -1166,10 +1167,21 @@ fn run_video_job(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-    anyhow::ensure!(status.success(), "FFmpeg 抽取视频帧失败");
+        .spawn()?;
+    loop {
+        if cancel.load(Ordering::Acquire) || gen_ref.load(Ordering::Acquire) != source_gen {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok("已取消抽取视频关键帧".into());
+        }
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "FFmpeg 抽取视频帧失败");
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&frame_dir)?
+    let mut files: Vec<PathBuf> = std::fs::read_dir(staging.path())?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")))
@@ -1177,12 +1189,16 @@ fn run_video_job(
     files.sort();
     let total = files.len();
 
+    ensure!(total > 0, "视频没有可用画面，请检查文件或重新抽取");
+    if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+        return Ok("已取消抽取视频关键帧".into());
+    }
     db.clear_video_frames(video_id)?;
+    db.set_video_status(video_id, "partial", Some(total), Some(0), None)?;
     let mut done = 0usize;
     let ocr_ok = crate::ai_tools::ocr::available();
     for (idx, fp) in files.iter().enumerate() {
         if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
-            db.set_video_status(video_id, "paused", None, Some(done), None)?;
             return Ok(format!("视频索引已暂停/取消（完成 {done}/{total} 帧）"));
         }
         let bytes = std::fs::read(fp)?;
@@ -1201,10 +1217,12 @@ fn run_video_job(
             String::new()
         };
         let ts = (idx as f64) * 2.0;
-        let rel = format!(
-            "vframes/{video_id}/{}",
-            fp.file_name().and_then(|s| s.to_str()).unwrap_or("f.jpg")
-        );
+        if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+            return Ok("已取消视频索引".into());
+        }
+        let name = format!("f_{:05}.jpg", idx + 1);
+        std::fs::rename(fp, frame_dir.join(&name))?;
+        let rel = format!("vframes/{video_id}/{name}");
         db.insert_video_frame(
             video_id,
             ts,
@@ -1216,6 +1234,7 @@ fn run_video_job(
         )?;
         done += 1;
         if done % 4 == 0 || done == total {
+            db.set_video_status(video_id, "partial", None, Some(done), None)?;
             update_prog(
                 job_id,
                 active_job_id,

@@ -62,7 +62,7 @@ def test(previous, current):
     assert all(
         (
             v in {"2.10.1", "2.10.2"}
-            if k == "remote-assist" and expected.get("settings") == "2.10.3"
+            if k in {"remote-assist", "time-album"} and expected.get("settings") == "2.10.3"
             else v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
             if expected.get("settings") == "2.10.3"
             else v == ("2.10.2" if k == "settings" else "2.10.1")

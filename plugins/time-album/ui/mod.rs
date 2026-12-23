@@ -58,6 +58,7 @@ pub(crate) struct Panel {
     pan: (f32, f32),
     dragging: Option<Point<Pixels>>,
     pending_refresh: bool,
+    pending_video: Option<AlbumOp>,
     pending_repair: bool,
     scene_queue: Vec<i64>,
     scene_model: String,
@@ -128,6 +129,10 @@ impl Panel {
                         }
                         let a = &s.desk.album;
                         let p = &mut s.desk.album_panel;
+                        if let Some(op) = p.pending_video.take() {
+                            s.album_dispatch(op, cx);
+                            return;
+                        }
                         if p.pending_refresh {
                             p.pending_refresh = false;
                             s.album_dispatch(AlbumOp::Refresh, cx);
@@ -221,6 +226,16 @@ impl Panel {
             })
             .detach();
         }
+        let video_query_input =
+            cx.new(|cx| InputState::new(w, cx).placeholder("输入颜色、场景、画面文字或视频名"));
+        cx.subscribe_in(&video_query_input, w, |s, _, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::PressEnter { .. })
+                && s.desk.album_panel.tab == AlbumTab::VideoSearch
+            {
+                s.search_album_video(cx);
+            }
+        })
+        .detach();
         let person_filter = cx.new(|cx| InputState::new(w, cx).placeholder("筛选人物名称或编号"));
         let merge_filter = cx.new(|cx| InputState::new(w, cx).placeholder("查找要合并到的人物"));
         for field in [&person_filter, &merge_filter] {
@@ -246,8 +261,7 @@ impl Panel {
             merge_filter,
             ocr_query_input: cx
                 .new(|cx| InputState::new(w, cx).placeholder("检索票据/截图里的中英文文字...")),
-            video_query_input: cx
-                .new(|cx| InputState::new(w, cx).placeholder("检索视频画面色彩、场景或文字...")),
+            video_query_input,
             s3_editing_id: None,
             s3_provider: S3Provider::AwsS3,
             s3_path_style: false,
@@ -264,6 +278,7 @@ impl Panel {
             pan: (0., 0.),
             dragging: None,
             pending_refresh: false,
+            pending_video: None,
             pending_repair: false,
             scene_queue: vec![],
             scene_model: String::new(),
@@ -361,10 +376,35 @@ impl Desktop {
         }
     }
     pub(crate) fn album_dispatch(&mut self, op: AlbumOp, cx: &mut Ctx) {
+        let p = &mut self.desk.album_panel;
         if self.busy {
+            // A search result can already be clickable while its refresh is in flight.
+            // Keep the last intent and dispatch only after the response for this source.
+            if matches!(
+                op,
+                AlbumOp::SearchVideos(_)
+                    | AlbumOp::CancelVideoSearch
+                    | AlbumOp::VideoOpen { .. }
+                    | AlbumOp::VideoStop
+            ) {
+                p.pending_video = Some(op);
+            }
             return;
         }
-        let p = &mut self.desk.album_panel;
+        if let AlbumOp::VideoOpen {
+            video_id,
+            seek_secs,
+        } = &op
+        {
+            let Some(video) = self.desk.album.videos.iter().find(|v| v.id == *video_id) else {
+                return;
+            };
+            kit::release_image(&mut p.video_frame, cx);
+            p.active_video_id = Some(*video_id);
+            p.video_playing = false;
+            p.video_pos = *seek_secs;
+            p.video_dur = video.duration_secs;
+        }
         if matches!(
             op,
             AlbumOp::VisualSearchText { .. }
@@ -443,6 +483,11 @@ impl Desktop {
             p.missing.clear();
             p.map_tiles.clear(cx);
             kit::release_image(&mut p.video_frame, cx);
+            p.pending_video = None;
+            p.active_video_id = None;
+            p.video_playing = false;
+            p.video_pos = 0.;
+            p.video_dur = 0.;
             p.playlist.clear();
             p.slideshow = false;
             self.desk.album_panel.requested_gen = cur_gen;
@@ -476,6 +521,9 @@ impl Desktop {
             self.next_scene(cx);
         }
         self.atlas_sync();
+        if let Some(op) = self.desk.album_panel.pending_video.take() {
+            self.album_dispatch(op, cx);
+        }
         cx.notify();
     }
 
@@ -750,8 +798,7 @@ impl Desktop {
                 b64,
             } => {
                 let p = &mut self.desk.album_panel;
-                if p.active_video_id == Some(video_id) || p.active_video_id.is_none() {
-                    p.active_video_id = Some(video_id);
+                if p.active_video_id == Some(video_id) {
                     p.video_playing = playing;
                     p.video_pos = timestamp_secs;
                     if duration_secs > 0.0 {
@@ -905,11 +952,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|j| j.running && j.kind == "scan");
                 if scanning {
-                    r.child(kit::control(
-                        "album-rescan",
-                        "扫描中…",
-                        kit::Kind::Disabled,
-                    ))
+                    r.child(kit::control("album-rescan", "扫描中…", kit::Kind::Disabled))
                 } else {
                     r.child(btn(
                         cx,
@@ -963,10 +1006,16 @@ impl Desktop {
                             |s, _, cx| s.album_dispatch(AlbumOp::CancelJob, cx),
                         ));
                 } else {
-                    top = top.child(small(cx, "album-job-dismiss", "关闭", false, |s, _, cx| {
-                        s.desk.album.job = None;
-                        cx.notify();
-                    }));
+                    top = top.child(small(
+                        cx,
+                        "album-job-dismiss",
+                        "关闭",
+                        false,
+                        |s, _, cx| {
+                            s.desk.album.job = None;
+                            cx.notify();
+                        },
+                    ));
                 }
                 let mut bar = col()
                     .flex_none()

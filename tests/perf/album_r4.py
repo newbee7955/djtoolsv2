@@ -44,7 +44,11 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.75)
     slots = json.loads((root / "native-v1/apps.json").read_bytes())
     print("album", slots["time-album"]["current"]["version"], flush=True)
-    assert slots["time-album"]["current"]["version"] in ("2.9.3", "2.10.0", "2.10.1")
+    assert slots["time-album"]["current"]["version"] in (
+        "2.9.3", "2.10.0", "2.10.1", "2.10.2"
+    )
+    if opts.upgrade:
+        assert opts.upgrade.stem == "time-album-" + slots["time-album"]["current"]["version"]
     path = seed(root)
     samples = root.parents[2] / "album-samples"
     with closing(sqlite3.connect(path)) as db:

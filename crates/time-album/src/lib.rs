@@ -12,6 +12,7 @@ pub mod mock_s3;
 pub mod query;
 pub mod s3;
 pub mod semantic;
+pub mod video;
 
 #[cfg(test)]
 mod tests;

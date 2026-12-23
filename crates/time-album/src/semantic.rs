@@ -8,7 +8,7 @@ use dj_studio::album::PhotoCard;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
-const REV: &str = "92dcbea108899e5d:cpu70:jpeg360:q8/v1";
+pub(crate) const REV: &str = "92dcbea108899e5d:cpu70:jpeg360:q8/v1";
 const DIM: usize = 768;
 const LIMIT: usize = 60;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct Query {
     pub vector: Option<Vec<f32>>,
     pub example: Option<(u64, Vec<f32>)>,
 }
-fn encode(v: &[f32]) -> Result<Vec<u8>> {
+pub(crate) fn encode(v: &[f32]) -> Result<Vec<u8>> {
     ensure!(
         v.len() == DIM && v.iter().all(|f| f.is_finite()),
         "检索向量无效"
@@ -42,7 +42,7 @@ fn encode(v: &[f32]) -> Result<Vec<u8>> {
 fn unpack(bytes: &[u8]) -> Vec<f32> {
     bytes.iter().map(|&v| v as i8 as f32).collect()
 }
-fn similarity(a: &[f32], b: &[u8]) -> f32 {
+pub(crate) fn similarity(a: &[f32], b: &[u8]) -> f32 {
     if a.len() != DIM || b.len() != DIM {
         return 0.;
     }

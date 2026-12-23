@@ -9,11 +9,10 @@ use anyhow::Result;
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use dj_studio::album::{
     DatePreset, DuplicateGroup, GrowthMilestone, MapPin, PhotoCard, PhotoFilter, SceneBucket,
-    TimelineSection, TripGroup, VideoHit,
+    TimelineSection, TripGroup,
 };
 use rusqlite::params;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
 impl AlbumDb {
     /// Continuations reuse the filtered and ordered ID snapshot already owned by the window.
@@ -391,68 +390,6 @@ impl AlbumDb {
             }
         }
         Ok(out)
-    }
-
-    pub fn search_video_frames(
-        &self,
-        source_id: &str,
-        query: &str,
-        root: &Path,
-    ) -> Result<Vec<VideoHit>> {
-        let q = query.trim().to_ascii_lowercase();
-        let mut stmt = self.conn.prepare(
-            "SELECT vf.id, vf.video_id, vs.title, vf.timestamp_secs, vf.thumb_rel, vf.caption, vf.ocr_text
-             FROM video_frames vf
-             JOIN video_sources vs ON vs.id = vf.video_id
-             WHERE vs.source_id=?1
-             ORDER BY vf.video_id DESC, vf.timestamp_secs ASC LIMIT 200",
-        )?;
-        let rows = stmt
-            .query_map([source_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, f64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let mut hits = Vec::new();
-        for (frame_id, video_id, video_title, timestamp_secs, thumb_rel, caption, ocr_text) in rows
-        {
-            if !q.is_empty()
-                && !video_title.to_ascii_lowercase().contains(&q)
-                && !caption.to_ascii_lowercase().contains(&q)
-                && !ocr_text.to_ascii_lowercase().contains(&q)
-            {
-                continue;
-            }
-            let thumb_b64 = if !thumb_rel.is_empty() {
-                std::fs::read(root.join("time-album").join(&thumb_rel))
-                    .map(|b| crate::fingerprint::encode_b64(&b))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            hits.push(VideoHit {
-                frame_id,
-                video_id,
-                video_title,
-                timestamp_secs,
-                similarity: if q.is_empty() { 1.0 } else { 0.88 },
-                caption,
-                ocr_text,
-                thumb_b64,
-            });
-            if hits.len() >= 48 {
-                break;
-            }
-        }
-        Ok(hits)
     }
 
     pub fn counts_summary(&self, source_id: &str) -> Result<(usize, usize, usize, usize)> {

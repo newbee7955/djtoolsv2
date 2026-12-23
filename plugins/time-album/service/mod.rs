@@ -6,12 +6,13 @@ mod tests;
 mod thumb;
 pub(crate) mod vectors;
 mod video_player;
+mod video_search;
 
 use anyhow::{ensure, Result};
 use dj_studio::{
     album::{
         Event, JobProgress, Op, PhotoCard, PhotoFilter, S3ProfileDraft, S3ProfilePublic,
-        S3Provider, SourceKind, VideoHit, View,
+        S3Provider, SourceKind, View,
     },
     Server,
 };
@@ -142,7 +143,8 @@ pub struct Service {
     pub(crate) group_photos: Vec<PhotoCard>,
     pub(crate) ocr_hits: Vec<PhotoCard>,
     pub(crate) ai_answer: String,
-    pub(crate) video_hits: Vec<VideoHit>,
+    video_search: video_search::Search,
+    media_badge: std::cell::Cell<Option<(std::time::Instant, bool)>>,
     pub(crate) pipe: Arc<Mutex<Option<crate::progress::Pipe>>>,
     pub(crate) source_offline: Arc<Mutex<std::collections::HashMap<String, bool>>>,
     pub(crate) probing_sources: Arc<AtomicBool>,
@@ -197,7 +199,8 @@ impl Service {
             group_photos: Vec::new(),
             ocr_hits: Vec::new(),
             ai_answer: String::new(),
-            video_hits: Vec::new(),
+            video_search: Default::default(),
+            media_badge: Default::default(),
             pipe: Arc::new(Mutex::new(None)),
             source_offline: Default::default(),
             probing_sources: Arc::new(AtomicBool::new(false)),
@@ -210,6 +213,24 @@ impl Service {
             player: video_player::Player::new(),
             notice: String::new(),
         }
+    }
+
+    // A search progress event refreshes the entire view. Only cache the badge,
+    // never the executable path. Playback and extraction always reverify it.
+    fn media_ready(&self, prefs: &crate::prefs::Service) -> bool {
+        if let Some((at, ready)) = self.media_badge.get() {
+            if at.elapsed() < std::time::Duration::from_secs(15) {
+                return ready;
+            }
+        }
+        self.video_ffmpeg(prefs).is_some()
+    }
+
+    fn video_ffmpeg(&self, prefs: &crate::prefs::Service) -> Option<PathBuf> {
+        let path = prefs.verified_ffmpeg().map(|(path, _)| path);
+        self.media_badge
+            .set(Some((std::time::Instant::now(), path.is_some())));
+        path
     }
 
     pub(crate) fn is_job_running(&self, kind: &str) -> bool {
@@ -312,6 +333,7 @@ impl Service {
     pub(crate) fn release_inactive(&self) {
         if !self.job_handle.as_ref().is_some_and(|j| !j.is_finished())
             && !self.results.lock().unwrap().busy
+            && !self.video_search.busy()
         {
             self.engine.release();
         }
@@ -319,6 +341,7 @@ impl Service {
     pub fn stop(&mut self) {
         self.cancel_media();
         self.clear_search();
+        self.video_search.clear();
         self.cancel_job();
         self.engine.release();
         self.player.stop();
@@ -415,14 +438,13 @@ pub(crate) fn build_view(
         group_photos: svc.group_photos.clone(),
         ocr_hits: svc.ocr_hits.clone(),
         ai_answer: svc.ai_answer.clone(),
-        video_hits: svc.video_hits.clone(),
         face_model_ready: dj_album_models::group_ready(&svc.root, "face"),
         vision_model_ready: dj_album_models::group_ready(&svc.root, "vision"),
         windows_ocr_ready: crate::ai_tools::ocr::available(),
         ai_enabled: db.get_bool("ai_consent_enabled", false),
         osm_tiles_enabled: db.get_bool("osm_tiles_enabled", false),
         idle_face_scan: db.get_bool("idle_face_scan", true),
-        ffmpeg_ready: prefs.verified_ffmpeg().is_some(),
+        ffmpeg_ready: svc.media_ready(prefs),
         job: svc.job_progress.lock().ok().and_then(|g| g.clone()),
         notice: svc.notice.clone(),
         ..Default::default()
@@ -481,6 +503,7 @@ pub(crate) fn build_view(
         view.missing_gps_count = missing;
         view.growth = db.growth_milestones(sid)?;
         view.videos = db.list_videos(sid)?;
+        svc.video_search.apply(&mut view);
         let (unidx, unf, missf, unocr) = db.counts_summary(sid)?;
         view.unindexed_visual = unidx;
         view.unscanned_faces = unf;

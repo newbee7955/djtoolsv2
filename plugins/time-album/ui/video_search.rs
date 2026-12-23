@@ -3,6 +3,17 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use dj_studio::album::Op as AlbumOp;
 
 impl Desktop {
+    pub(super) fn search_album_video(&mut self, cx: &mut Ctx) {
+        let query = self
+            .desk
+            .album_panel
+            .video_query_input
+            .read(cx)
+            .value()
+            .to_string();
+        self.album_dispatch(AlbumOp::SearchVideos(query), cx);
+    }
+
     pub(super) fn album_video_view(&self, cx: &mut Ctx) -> Div {
         let a = &self.desk.album;
         let p = &self.desk.album_panel;
@@ -16,7 +27,7 @@ impl Desktop {
                     row()
                         .flex_wrap()
                         .gap_2()
-                        .child(title("本地视频关键帧索引与画面搜索"))
+                        .child(title("本地视频"))
                         .child(badge(if a.ffmpeg_ready {
                             "FFmpeg 已就绪"
                         } else {
@@ -35,17 +46,32 @@ impl Desktop {
                             },
                         )),
                 )
+                .when(a.videos.is_empty(), |d| {
+                    d.child(hint(if a.active_source_id.is_none() {
+                        "请先在「来源与云存储」中添加或选择相册，再添加本地视频。"
+                    } else {
+                        "添加视频后，FFmpeg 就绪且后台空闲时会自动抽取关键帧。每两秒取一帧。"
+                    }))
+                })
                 .children(a.videos.iter().map(|v| {
                     let vid = v.id;
                     row()
                         .flex_wrap()
                         .gap_2()
-                        .child(badge(v.status.clone()))
+                        .child(badge(match v.status.as_str() {
+                            "indexed" if v.indexed_frames > 0 => "可检索",
+                            "partial" | "paused" | "indexing" => "部分索引",
+                            _ => "待抽帧",
+                        }))
                         .child(label(format!("{} · {} 帧", v.title, v.indexed_frames)).flex_1())
                         .child(small(
                             cx,
                             format!("vid-idx-{vid}"),
-                            "抽取关键帧",
+                            if v.indexed_frames == 0 {
+                                "抽取关键帧"
+                            } else {
+                                "重新抽取"
+                            },
                             false,
                             move |s, _, cx| {
                                 s.album_dispatch(
@@ -63,7 +89,6 @@ impl Desktop {
                             "从头播放",
                             false,
                             move |s, _, cx| {
-                                s.desk.album_panel.active_video_id = Some(vid);
                                 s.album_dispatch(
                                     AlbumOp::VideoOpen {
                                         video_id: vid,
@@ -85,29 +110,50 @@ impl Desktop {
                 })),
         );
 
-        // Search bar
+        let mode = if !a.ai_enabled {
+            "可搜视频名、色彩、标签和已识别的文字。在「发现与搜图」授权智能分析后可使用本地模型。"
+        } else if !a.vision_model_ready {
+            "可搜视频名、色彩、标签和已识别的文字。在应用设置安装智能搜图模型后可按画面内容搜索。"
+        } else {
+            "按画面内容、文字或视频名搜索。首次检索会在本机补建索引，取消后可接着建。"
+        };
         page = page.child(
-            card().flex_none().gap_2().child(
-                row()
-                    .gap_2()
-                    .child(div().flex_1().child(kit::search(&p.video_query_input)))
-                    .child(btn(
-                        cx,
-                        "vid-search",
-                        "搜索视频画面",
-                        true,
-                        |s, _, cx| {
-                            let q = s
-                                .desk
-                                .album_panel
-                                .video_query_input
-                                .read(cx)
-                                .value()
-                                .to_string();
-                            s.album_dispatch(AlbumOp::SearchVideos(q), cx);
-                        },
-                    )),
-            ),
+            card()
+                .flex_none()
+                .gap_2()
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(170.))
+                                .child(kit::search(&p.video_query_input)),
+                        )
+                        .child(btn(
+                            cx,
+                            "vid-search",
+                            "搜索视频画面",
+                            true,
+                            |s, _, cx| s.search_album_video(cx),
+                        ))
+                        .when(a.video_searching, |d| {
+                            d.child(small(
+                                cx,
+                                "vid-cancel",
+                                "取消搜索",
+                                false,
+                                |s, _, cx| {
+                                    s.album_dispatch(AlbumOp::CancelVideoSearch, cx);
+                                },
+                            ))
+                        }),
+                )
+                .child(hint(mode))
+                .when(!a.video_note.is_empty(), |d| {
+                    d.child(label(a.video_note.clone()))
+                }),
         );
 
         // Video player pane (AL-047)
@@ -192,7 +238,6 @@ impl Desktop {
                     .tab_index(0)
                     .focus_visible(|d| d.border_2().border_color(gpui::rgb(kit::tokens().focus)))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.desk.album_panel.active_video_id = Some(vid);
                         s.album_dispatch(
                             AlbumOp::VideoOpen {
                                 video_id: vid,
@@ -222,6 +267,17 @@ impl Desktop {
                 .flex_none()
                 .gap_2()
                 .child(title(format!("关键帧检索结果 ({})", a.video_hits.len())))
+                .when(
+                    !a.video_searching
+                        && a.video_hits.is_empty()
+                        && !a.video_note.is_empty()
+                        && a.videos.iter().any(|v| v.indexed_frames > 0),
+                    |d| {
+                        d.child(hint(
+                            "没有匹配的画面。可换个关键词，或清空输入再搜索以浏览关键帧。",
+                        ))
+                    },
+                )
                 .child(hits_grid),
         )
     }

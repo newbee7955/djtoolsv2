@@ -24,6 +24,7 @@ pub(crate) fn dispatch(
     match op {
         Op::Refresh => {
             svc.spawn_source_probe();
+            svc.resume_video_search(&db)?;
             if svc.pending_visual && !svc.job_handle.as_ref().is_some_and(|h| !h.is_finished()) {
                 svc.pending_visual = false;
                 if let Some(sid) = svc.active_source_id.clone().filter(|_| {
@@ -57,6 +58,7 @@ pub(crate) fn dispatch(
             } else {
                 svc.cancel_job();
                 svc.source_gen.fetch_add(1, Ordering::AcqRel);
+                svc.video_search.clear();
                 svc.pending_local = Some(id.clone());
             }
             svc.spawn_job(
@@ -80,7 +82,7 @@ pub(crate) fn dispatch(
                 svc.filter = PhotoFilter::default();
                 svc.group_photos.clear();
                 svc.ocr_hits.clear();
-                svc.video_hits.clear();
+                svc.video_search.clear();
                 svc.ai_answer.clear();
                 svc.selected_photo_id = None;
                 svc.active_person_id = None;
@@ -287,6 +289,7 @@ pub(crate) fn dispatch(
             db.set_bool("ai_consent_enabled", on)?;
             if !on {
                 svc.clear_search();
+                svc.video_search.clear();
                 svc.cancel_job();
                 svc.engine.release();
             }
@@ -368,6 +371,9 @@ pub(crate) fn dispatch(
             };
         }
         Op::CancelJob => {
+            if svc.is_job_running("video") {
+                svc.video_search.clear();
+            }
             svc.pending_visual = false;
             svc.cancel_job();
             svc.notice = "后台任务已取消".into();
@@ -830,45 +836,98 @@ pub(crate) fn dispatch(
                 .and_then(|s| s.to_str())
                 .unwrap_or("本地视频")
                 .to_string();
-            db.add_video_source(
+            let video_id = db.add_video_source(
                 &sid,
                 &title,
                 &p.to_string_lossy(),
                 ex.duration_secs.unwrap_or(0.0),
             )?;
-            svc.notice = format!("已添加视频「{title}」，可点击提取关键帧索引");
+            let indexed = db
+                .list_videos(&sid)?
+                .iter()
+                .any(|v| v.id == video_id && v.indexed_frames > 0);
+            let ffmpeg = if !indexed && !svc.job_handle.as_ref().is_some_and(|h| !h.is_finished()) {
+                svc.video_ffmpeg(prefs)
+            } else {
+                None
+            };
+            if let Some(ffmpeg) = ffmpeg {
+                svc.video_search.clear();
+                svc.spawn_job(
+                    JobKind::VideoIndex { video_id, ffmpeg },
+                    svc.source_gen.load(Ordering::Acquire),
+                    sid,
+                    prefs,
+                )?;
+                svc.notice = format!("已添加「{title}」，正在抽取关键帧");
+            } else if indexed {
+                svc.notice = format!("「{title}」已有索引，可直接搜索或重新抽取");
+            } else {
+                svc.notice =
+                    format!("已添加「{title}」，请在 FFmpeg 就绪且后台空闲时点击「抽取关键帧」");
+            }
         }
         Op::IndexVideo { video_id, .. } => {
             let sid = svc
                 .active_source_id
                 .clone()
                 .context("请先选择一个相册来源")?;
+            db.video_info(&sid, video_id)?;
+            ensure!(
+                !svc.job_progress
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|j| j.running),
+                "请等待当前任务完成，或先中止该任务"
+            );
+            let ffmpeg = svc
+                .video_ffmpeg(prefs)
+                .context("请先在应用设置中配置并校验 FFmpeg")?;
             let cur_gen = svc.source_gen.load(Ordering::Acquire);
-            svc.spawn_job(JobKind::VideoIndex { video_id }, cur_gen, sid, prefs)?;
+            svc.video_search.clear();
+            svc.spawn_job(
+                JobKind::VideoIndex { video_id, ffmpeg },
+                cur_gen,
+                sid,
+                prefs,
+            )?;
             svc.notice = "已开始抽取视频关键帧并建立搜索索引".into();
         }
         Op::RemoveVideo(video_id) => {
+            db.video_info(
+                svc.active_source_id
+                    .as_deref()
+                    .context("请先选择相册来源")?,
+                video_id,
+            )?;
             svc.player.stop();
             db.remove_video(video_id)?;
-            svc.video_hits.clear();
+            svc.video_search.clear();
             svc.notice = "已移除该视频索引记录".into();
         }
-        Op::SearchVideos(query) => {
-            let sid = svc.active_source_id.clone().context("请先选择相册来源")?;
-            svc.video_hits = db.search_video_frames(&sid, &query, &svc.root)?;
-            svc.notice = format!("视频画面检索命中 {} 个时间点", svc.video_hits.len());
-        }
+        Op::SearchVideos(query) => svc.search_video(&db, query)?,
+        Op::CancelVideoSearch => svc.video_search.clear(),
         Op::VideoOpen {
             video_id,
             seek_secs,
         } => {
-            let (file_path, _, dur) = db.video_info(video_id)?;
-            let ff = prefs
-                .verified_ffmpeg()
-                .map(|(p, _)| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            svc.player
-                .open(video_id, file_path, seek_secs, dur, Some(&ff))?;
+            let (file_path, _, dur) = db.video_info(
+                svc.active_source_id
+                    .as_deref()
+                    .context("请先选择相册来源")?,
+                video_id,
+            )?;
+            let ff = svc
+                .video_ffmpeg(prefs)
+                .context("请先在应用设置中配置并校验 FFmpeg")?;
+            svc.player.open(
+                video_id,
+                file_path,
+                seek_secs,
+                dur,
+                Some(&ff.to_string_lossy()),
+            )?;
         }
         Op::VideoPlayPause => {
             svc.player.play_pause()?;
@@ -918,7 +977,7 @@ fn activate(svc: &mut Service, db: &AlbumDb, sid: &str) {
     svc.clear_search();
     svc.group_photos.clear();
     svc.ocr_hits.clear();
-    svc.video_hits.clear();
+    svc.video_search.clear();
     let _ = db.set_str("active_source_id", sid);
 }
 

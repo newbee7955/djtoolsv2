@@ -16,9 +16,9 @@ use std::path::Path;
 
 mod anchors;
 mod people;
-mod scan;
 #[cfg(test)]
 mod people_tests;
+mod scan;
 
 pub struct AlbumDb {
     pub(crate) conn: Connection,
@@ -204,6 +204,12 @@ impl AlbumDb {
                 dhash INTEGER NOT NULL DEFAULT 0,
                 caption TEXT NOT NULL DEFAULT '',
                 ocr_text TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS video_frames_by_time ON video_frames(video_id,timestamp_secs);
+            CREATE TABLE IF NOT EXISTS video_frame_vectors (
+                frame INTEGER PRIMARY KEY REFERENCES video_frames(id) ON DELETE CASCADE,
+                revision TEXT NOT NULL,
+                vector BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS map_tiles (
                 z INTEGER NOT NULL,
@@ -943,11 +949,11 @@ impl AlbumDb {
         Ok(())
     }
 
-    pub fn video_info(&self, video_id: i64) -> Result<(String, String, f64)> {
+    pub fn video_info(&self, sid: &str, video_id: i64) -> Result<(String, String, f64)> {
         self.conn
             .query_row(
-                "SELECT file_path, title, duration_secs FROM video_sources WHERE id=?1",
-                [video_id],
+                "SELECT file_path, title, duration_secs FROM video_sources WHERE id=?1 AND source_id=?2",
+                params![video_id, sid],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(Into::into)

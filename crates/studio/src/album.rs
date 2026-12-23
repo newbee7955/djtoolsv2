@@ -316,6 +316,10 @@ pub struct View {
     pub growth: Vec<GrowthMilestone>,
     pub videos: Vec<VideoSourceView>,
     pub video_hits: Vec<VideoHit>,
+    #[serde(default)]
+    pub video_searching: bool,
+    #[serde(default)]
+    pub video_note: String,
     pub search_results: Vec<PhotoCard>,
     pub ai_answer: String,
     pub face_model_ready: bool,
@@ -500,6 +504,7 @@ pub enum Op {
     },
     RemoveVideo(i64),
     SearchVideos(String),
+    CancelVideoSearch,
     VideoOpen {
         video_id: i64,
         seek_secs: f64,
