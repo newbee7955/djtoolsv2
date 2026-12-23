@@ -77,6 +77,7 @@ pub enum Op {
     Ignore(Ref, Ignore),
     Review(Ref),
     Undo(Ref),
+
     Parse {
         item: Ref,
         mode: Mode,
@@ -87,6 +88,20 @@ pub enum Op {
         item: Ref,
         claims: Vec<String>,
         private: bool,
+    },
+    TryDistill {
+        token: u64,
+        item: Ref,
+        space: String,
+        policy: crate::processing::Policy,
+    },
+    Distill {
+        token: u64,
+        item: Ref,
+        mode: Mode,
+        space: String,
+        rev: i64,
+        consent: Option<String>,
     },
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -185,6 +200,10 @@ pub struct Progress {
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct View {
+    #[serde(default)]
+    pub token: u64,
+    #[serde(default)]
+    pub policies: Vec<(String, crate::processing::Policy)>,
     pub tasks: Vec<Task>,
     pub more: Option<u64>,
     pub tail: bool,

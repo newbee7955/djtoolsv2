@@ -137,6 +137,22 @@ impl Desktop {
             };
             content = content.child(row().child(badge_tone(reason, BadgeTone::Warning)));
         }
+        for note in v
+            .disagreements
+            .iter()
+            .filter(|d| d.a.0 == id || d.b.0 == id)
+        {
+            let (title, other) = if note.a.0 == id {
+                (&note.second, note.b)
+            } else {
+                (&note.first, note.a)
+            };
+            content = content.child(hint(if note.stale {
+                format!("历史分歧 · 版本已变化（v{} / v{}）", note.a.1, note.b.1)
+            } else {
+                format!("与《{}》 v{} 有分歧 · 未暂停", short(title, 24), other.1)
+            }));
+        }
         for (i, edge) in v
             .edges
             .iter()

@@ -17,6 +17,7 @@ pub mod storage;
 pub mod capture;
 pub mod downloader;
 pub mod prefs;
+pub mod processing;
 pub mod records;
 pub mod samba;
 mod settings;
@@ -201,6 +202,48 @@ pub enum Op {
         conversation: Option<i64>,
         question: String,
     },
+    /// Selection is restricted to a single page issued by this controller.
+    DigestPage {
+        selection: String,
+        nonce: u64,
+        items: Vec<(i64, i64)>,
+    },
+    /// An explicit, local-only search of related documents after an issue lookup.
+    RelatedText {
+        facets: Box<records::Facets>,
+        query: String,
+        offset: usize,
+    },
+    CheckCoverage {
+        key: String,
+        facets: Box<records::Facets>,
+    },
+    FillVectors {
+        key: String,
+        nonce: u64,
+    },
+}
+impl Op {
+    /// Automatic continuation and read-only lookups must not consume a digest.
+    pub fn keeps_digest(&self) -> bool {
+        matches!(
+            self,
+            Op::ContinueDigest | Op::Knowledge(kb::Op::Citation { .. })
+        ) || matches!(self, Op::Hybrid { offset, .. } | Op::RelatedText { offset, .. }
+                | Op::Knowledge(kb::Op::List { offset, filter: kb::Filter::Search, .. }) if *offset > 0)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorPlan {
+    pub key: String,
+    pub facets: records::Facets,
+    pub nonce: u64,
+    pub expected: usize,
+    pub valid: usize,
+    pub missing: usize,
+    pub reason: String,
+    pub total_valid: usize,
+    pub notice: String,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Update {
@@ -248,6 +291,7 @@ pub enum Update {
         summary: String,
     },
     Notice(String),
+    VectorPlan(Box<VectorPlan>),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Client {

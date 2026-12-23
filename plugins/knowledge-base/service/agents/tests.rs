@@ -1,4 +1,172 @@
 use super::*;
+#[test]
+fn trial_uses_unsaved_policy_without_jobs_or_writes() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.write("case", "把通知上限改为十条。")?;
+    f.enable(Kind::Claude)?;
+    f.library.portable_library()?;
+    f.runtime.library_home = f.store.clone();
+    let db = rusqlite::Connection::open(f.store.join("knowledge.sqlite3"))?;
+    let state = || -> Result<_> {
+        Ok((
+            db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?,
+            fs::read_dir(&f.store)?.count(),
+        ))
+    };
+    let before = state()?;
+    let p = dj_studio::processing::Policy {
+        recipe: Some(dj_studio::processing::Recipe::Conversation),
+        ask_ai: true,
+        ..Default::default()
+    };
+    let summary = f.runtime.trial(&f.item(), "工作", p, &f.model)?;
+    assert!(summary.contains("提炼请求") && summary.contains("实际请求 0"));
+    assert!(!summary.contains("HIDDEN"));
+    f.runtime.private_first = true;
+    assert!(f
+        .runtime
+        .trial(&f.item(), "工作", p, &f.model)?
+        .contains("私密"));
+    assert!(f
+        .runtime
+        .trial(
+            &f.item(),
+            "工作",
+            dj_studio::processing::Policy { rev: 1, ..p },
+            &f.model
+        )
+        .is_err());
+    assert!(f.model.calls.is_empty() && f.runtime.job.is_none());
+    assert_eq!(before, state()?);
+    Ok(())
+}
+#[test]
+fn conversation_template_requires_manual_review() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.write("case", "把通知上限改为十条。")?;
+    f.enable(Kind::Claude)?;
+    f.runtime.library_home = f.store.clone();
+    f.library.portable_library()?;
+    let mut db = rusqlite::Connection::open(f.store.join("knowledge.sqlite3"))?;
+    super::super::processing::save(
+        &mut db,
+        "工作",
+        dj_studio::processing::Policy {
+            recipe: Some(dj_studio::processing::Recipe::Conversation),
+            ..Default::default()
+        },
+    )?;
+    let rev = super::super::processing::policy(&db, "工作")?.rev;
+    let op = |item, mode| Op::Distill {
+        token: 1,
+        item,
+        space: "工作".into(),
+        rev,
+        consent: if mode == Mode::Local {
+            None
+        } else {
+            Some("model".into())
+        },
+        mode,
+    };
+    let _ = f.act(op(f.item(), Mode::Auto));
+    let _ = f.act(op(f.item(), Mode::Manual));
+    assert!(f.model.calls.is_empty());
+    f.act(op(f.item(), Mode::Local))?;
+    let review = f.review()?;
+    assert!(!review.claims[1].eligible());
+    f.act(Op::Publish {
+        item: f.item(),
+        claims: vec![review.claims[0].id.clone()],
+        private: false,
+    })?;
+    assert_eq!(db.query_row("SELECT count(*) FROM entries e JOIN revisions r ON e.id=r.id WHERE e.review AND e.published IS NULL AND r.category LIKE '工作/%'",[],|r|r.get::<_,usize>(0))?,1);
+    let id = db.query_row("SELECT id FROM entries", [], |r| r.get::<_, i64>(0))?;
+    f.library.handle(kb::Op::Change {
+        id,
+        action: kb::Action::Publish,
+    })?;
+    // A later correction is a disagreement while the original evidence exists.
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(f.dir.join("projects/workspace/case.jsonl"))?;
+        writeln!(
+            file,
+            "{}",
+            json!({"sessionId":"case","type":"user","message":{"role":"user","content":"更正：把通知上限改为二十条。"}})
+        )?;
+        writeln!(
+            file,
+            "{}",
+            json!({"sessionId":"case","type":"assistant","message":{"role":"assistant","content":"保留新的限制。"}})
+        )?;
+    }
+    f.act(Op::Scan)?;
+    f.act(op(f.item(), Mode::Local))?;
+    assert!(!f.review()?.previous[0].suspended);
+    assert!(
+        !f.library
+            .handle(kb::Op::Open { id })?
+            .selected
+            .unwrap()
+            .paused
+    );
+    f.write("case", "必须另设通知白名单，限制通知范围。")?;
+    f.act(Op::Scan)?;
+    f.act(op(f.item(), Mode::Local))?;
+    assert!(
+        f.review()?.previous[0].suspended,
+        "已删除的会话证据不能继续支撑已发布知识"
+    );
+    assert!(
+        f.library
+            .handle(kb::Op::Open { id })?
+            .selected
+            .unwrap()
+            .paused
+    );
+    Ok(())
+}
+#[test]
+fn conversation_policy_revoked_during_analysis_stops_before_first_send() -> Result<()> {
+    use super::super::processing::{policy, save};
+    let mut f = Fixture::new()?;
+    f.write("case", "把通知上限改为十条。")?;
+    f.enable(Kind::Claude)?;
+    f.runtime.library_home = f.store.clone();
+    f.library.portable_library()?;
+    let mut db = rusqlite::Connection::open(f.store.join("knowledge.sqlite3"))?;
+    save(
+        &mut db,
+        "工作",
+        dj_studio::processing::Policy {
+            recipe: Some(dj_studio::processing::Recipe::Conversation),
+            ask_ai: true,
+            ..Default::default()
+        },
+    )?;
+    let mut p = policy(&db, "工作")?;
+    let op = Op::Distill {
+        token: 1,
+        item: f.item(),
+        mode: Mode::Manual,
+        space: "工作".into(),
+        rev: p.rev,
+        consent: Some("model".into()),
+    };
+    let pending = f.runtime.run(&f.store, &mut f.library, &mut f.model, op)?;
+    let nonce = pending.progress.context("应进入逐次授权队列")?.nonce;
+    p.ask_ai = false;
+    save(&mut db, "工作", p)?;
+    let response = f
+        .runtime
+        .run(&f.store, &mut f.library, &mut f.model, Op::Next(nonce));
+    assert!(response.is_err() || response.unwrap().failed);
+    assert!(f.model.calls.is_empty());
+    Ok(())
+}
 use serde_json::json;
 use std::fs;
 struct Fixture {

@@ -91,6 +91,16 @@
 5. 更新时增加版本号，用同一发行密钥签名。禁止覆盖同版本的不同内容。保持旧版本可读的数据格式或提供迁移与恢复路径。回滚只切换程序版本。对运行中的目标、其他插件和后台任务分别验证。
 6. `-UpgradeSample` 在各插件清单版本的补丁号上加一，为 2.10.1 插件生成 2.10.2 样本，为远程协助和时光相册两个 2.10.2 插件生成 2.10.3 样本，为 Samba 和应用设置两个 2.10.3 插件生成 2.10.4 样本。样本有独立的构建标记，只能在临时配置中用于测试，不随正式版分发。
 
+### 知识库升级检查
+
+知识库 2.11.2 与签名提取组件 2.0.2 一起打包。核对 `crates/catalog/src/lib.rs`、`plugins/documents/src/knowledge.rs` 和 `build.ps1` 中的组件版本。单独升级时也要检查旧配置已激活的提取组件。保留旧包和升级前的合成库副本。
+
+用 `tests/perf/knowledge_policy.py` 复核保存、试跑和恢复继承后的界面与数据库。用 `tests/perf/rich.py` 检查收录浮卡确认后，资料管理自动显示待审资料。用 `tests/perf/knowledge_upgrade.py` 分别从 2.10.1、2.11.0 和 2.11.1 升级、回滚、再次升级，后两条路径通过 `--from-version` 指定起始版本。已暂停的问答在本机历史中仅供回顾，重命名和自动续载后应保持同一顺序。
+
+普通升级样本用 `tests/portable.ps1` 默认检查控制器和视图均被替换。若只更新 API 3 的窗口，例如知识库 2.11.1 升至 2.11.2，追加 `-UiOnlyUpgrade knowledge-base`。指定插件必须提供下一补丁版本的样本，控制器哈希须相同，视图哈希须不同。回滚与损坏包检查保持不变。
+
+运行 `cargo test --locked -p dj-knowledge-model -p dj-knowledge -p dj-studio -p dj-catalog` 与 `cargo test --locked -p dj-documents --bin dj-knowledge`，并用本地测试签名公钥跑 `dj-plugin-service` 的 `knowledge` 功能测试。检查错误编号无回填、筛选前置、两端段落、原文定位、权限与模型变化、试跑无写入、失败重试和取消。用 `build.ps1` 构建实际窗口和插件，在独立桌面分别运行 `tests/perf/knowledge14.py` 的常规和 `--evidence` 场景。真实外部服务的表现单列。
+
 ## 原生界面兼容性
 
 - `runtime/gpui` 提供共享的 Rust 动态库。`tools/ui-rustc.rs` 在 UI 编译时为 GPUI、渲染进程和视图指定动态标准库。窗口测试同样使用这套编译选项。使用 `build.ps1` 生成完整版本或单独插件。避免在整个工作区设置 `prefer-dynamic`，控制器、沙箱任务和宿主需要能独立启动。

@@ -205,3 +205,119 @@ fn failed_batches_and_invalid_vectors_keep_previous_index_intact() -> Result<()>
         .is_err());
     Ok(())
 }
+
+#[test]
+fn add_one_embeds_one() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut k = Knowledge::open(dir.path())?;
+    publish(&mut k, &"旧".repeat(1300))?;
+    let key = "stub";
+    assert_eq!(
+        k.rebuild_vectors(key, |s| Ok(vec![vec![1., 0.]; s.len()]))?,
+        6
+    );
+    publish(&mut k, "新增条款 K37B")?;
+    let f = dj_knowledge_model::records::Facets::default();
+    let n = k.fill_vectors(key, &f, |texts| {
+        assert_eq!(texts, ["手册\n新增条款 K37B"]);
+        Ok(vec![vec![0., 1.]])
+    })?;
+    assert_eq!(n, 1);
+    assert_eq!(k.vector_count(key)?, 7);
+    assert_eq!(k.fill_vectors(key, &f, |_| panic!("不应重复发送"))?, 0);
+    Ok(())
+}
+
+#[test]
+fn failed_fill_preserves_batches_and_checks_approval() -> Result<()> {
+    use dj_knowledge_model::records::Facets;
+    let dir = tempfile::tempdir()?;
+    let mut k = Knowledge::open(dir.path())?;
+    let f = Facets::default();
+    let stale = k.vector_coverage("m", &f)?.stamp;
+    publish(&mut k, &"甲".repeat(2500))?;
+    assert!(k
+        .fill_vectors_checked("m", &f, stale, |_| panic!("确认已失效"), || Ok(()))
+        .is_err());
+    let mut calls = 0;
+    assert!(k
+        .fill_vectors("m", &f, |texts| {
+            calls += 1;
+            anyhow::ensure!(calls == 1, "offline");
+            Ok(vec![vec![1., 0.]; texts.len()])
+        })
+        .is_err());
+    let c = k.vector_coverage("m", &f)?;
+    assert_eq!((c.valid, c.missing), (8, 3));
+    assert!(k
+        .fill_vectors("m", &f, |texts| Ok(vec![vec![1.]; texts.len()]))
+        .is_err());
+    assert_eq!(k.vector_count("m")?, 8);
+    k.pause_index(true)?;
+    assert!(k
+        .fill_vectors("m", &f, |_| panic!("暂停时不得发送"))
+        .is_err());
+    k.pause_index(false)?;
+    assert_eq!(
+        k.fill_vectors("m", &f, |texts| Ok(vec![vec![1., 0.]; texts.len()]))?,
+        3
+    );
+    assert_eq!(k.vector_coverage("m", &f)?.valid, 11);
+    Ok(())
+}
+
+#[test]
+fn scope_pause_and_cancel_never_dispatch_other_spaces() -> Result<()> {
+    use dj_knowledge_model::records::Facets;
+    let dir = tempfile::tempdir()?;
+    let mut k = Knowledge::open(dir.path())?;
+    let allowed = Facets {
+        space: "甲".into(),
+        ..Default::default()
+    };
+    for space in ["甲", "乙"] {
+        let c = k
+            .handle(Op::Capture(Draft {
+                title: "制度".into(),
+                body: format!("{space}方条款"),
+                category: space.into(),
+                ..Default::default()
+            }))?
+            .selected
+            .unwrap();
+        k.handle(Op::Change {
+            id: c.id,
+            action: Action::Publish,
+        })?;
+    }
+    let c = k.vector_coverage("one", &allowed)?;
+    assert_eq!(c.expected, 1);
+    assert_eq!(k.vector_coverage("one", &allowed)?.stamp, c.stamp);
+    let sent = std::cell::Cell::new(0);
+    assert!(k
+        .fill_vectors_checked(
+            "one",
+            &allowed,
+            c.stamp,
+            |texts| {
+                assert_eq!(texts, ["制度\n甲方条款"]);
+                sent.set(1);
+                Ok(vec![vec![1.]])
+            },
+            || {
+                anyhow::ensure!(sent.get() == 0, "授权已撤回");
+                Ok(())
+            }
+        )
+        .is_err());
+    assert_eq!(sent.get(), 1);
+    assert_eq!(k.vector_count("one")?, 0);
+    assert_eq!(
+        k.fill_vectors("one", &allowed, |texts| Ok(vec![vec![1.]; texts.len()]))?,
+        1
+    );
+    assert_eq!(k.vector_coverage("one", &allowed)?.missing, 0);
+    assert_eq!(k.vector_coverage("two", &allowed)?.missing, 1);
+    assert_eq!(k.vector_coverage("one", &Facets::default())?.missing, 1);
+    Ok(())
+}

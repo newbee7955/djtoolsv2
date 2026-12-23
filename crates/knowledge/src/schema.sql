@@ -104,3 +104,34 @@ CREATE TABLE IF NOT EXISTS chat_memory(
     chat INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
     prefix BLOB NOT NULL, summary TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kb_revision_info(
+    id INTEGER NOT NULL, version INTEGER NOT NULL, issue_key TEXT,
+    raw_start INTEGER NOT NULL DEFAULT 0 CHECK(raw_start >= 0),
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('original','mixed','generated','link','unknown')),
+    PRIMARY KEY(id,version),
+    FOREIGN KEY(id,version) REFERENCES revisions(id,version) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS kb_issue_key ON kb_revision_info(issue_key)
+    WHERE issue_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS kb_citation_pos(
+    turn INTEGER NOT NULL REFERENCES turns(seq) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    id INTEGER NOT NULL, version INTEGER NOT NULL, revision_digest BLOB NOT NULL,
+    lo INTEGER NOT NULL CHECK(lo >= 0), hi INTEGER NOT NULL CHECK(hi > lo),
+    PRIMARY KEY(turn,ordinal),
+    FOREIGN KEY(id,version) REFERENCES revisions(id,version) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS kb_segments(
+ id INTEGER NOT NULL,version INTEGER NOT NULL,rule_rev INTEGER NOT NULL,
+ ordinal INTEGER NOT NULL,lo INTEGER NOT NULL,hi INTEGER NOT NULL,label TEXT NOT NULL,
+ PRIMARY KEY(id,version,rule_rev,ordinal),
+ FOREIGN KEY(id,version) REFERENCES revisions(id,version) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kb_chunks(
+ chunk INTEGER PRIMARY KEY,id INTEGER NOT NULL,version INTEGER NOT NULL,
+ lo INTEGER NOT NULL,hi INTEGER NOT NULL,label TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kb_chunks_entry ON kb_chunks(id);

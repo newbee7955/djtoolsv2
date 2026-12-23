@@ -7,6 +7,40 @@ fn setup() -> (tempfile::TempDir, Knowledge) {
     let k = Knowledge::open(dir.path()).unwrap();
     (dir, k)
 }
+
+#[test]
+fn publication_changes_invalidate_pause_confirmation() {
+    let (_dir, mut k) = setup();
+    let old = doc(&mut k, "旧发布标题", "工作");
+    let newer = doc(&mut k, "新规则", "工作");
+    change(&mut k, &old, Action::Publish);
+    change(&mut k, &newer, Action::Publish);
+    k.handle(Op::Edit {
+        id: old.id,
+        draft: Draft {
+            title: "待审标题".into(),
+            body: "待审".into(),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let head = get(&mut k, &old);
+    let pair = [&newer, &head];
+    let request = |k: &mut Knowledge| {
+        apply(k, &pair, Edit::Link(Relation::Replaces))
+            .unwrap()
+            .pause
+            .unwrap()
+    };
+    let preview = request(&mut k);
+    assert!(preview.message.contains("旧发布标题") && preview.message.contains("v1"));
+    assert!(!get(&mut k, &old).paused);
+    change(&mut k, &head, Action::Publish);
+    assert!(apply(&mut k, &pair, preview.edit).is_err());
+    let preview = request(&mut k);
+    change(&mut k, &head, Action::Pause);
+    assert!(apply(&mut k, &pair, preview.edit).is_err());
+}
 #[test]
 fn classification_context_is_limited_to_available_public_taxonomy() {
     let (_, mut k) = setup();
@@ -71,6 +105,234 @@ fn apply(k: &mut Knowledge, cards: &[&Card], act: Edit) -> anyhow::Result<View> 
         cards.iter().map(|c| (c.id, c.version)).collect(),
         act,
     )
+}
+
+#[test]
+fn provenance_legacy_image_description_is_not_a_source_even_after_retagging() -> anyhow::Result<()>
+{
+    let (dir, mut k) = setup();
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    k.records(Query::default())?;
+    for (i, prefix) in ["", "> **摘要**：归类\n\n## 原文\n"].iter().enumerate() {
+        let reference = format!("image{i}");
+        let d = Draft {
+            reference: reference.clone(),
+            body: format!("{prefix}图 {i}\n\n## 图片说明（AI 生成，请复核）\nORCHID589"),
+            ..Default::default()
+        };
+        k.handle(Op::Sync {
+            source: "本地文件".into(),
+            items: vec![d],
+        })?;
+        let a = k.by_source("本地文件", &reference)?.unwrap();
+        db.execute("DELETE FROM kb_revision_info WHERE id=?", [a.id])?;
+        if !prefix.is_empty() {
+            db.execute(
+                "INSERT INTO record_generated VALUES(?,1,?)",
+                rusqlite::params![a.id, prefix.len()],
+            )?;
+        }
+        change(&mut k, &a, Action::Publish);
+        for v in 1..=2 {
+            if v == 2 {
+                apply(&mut k, &[&a], Edit::AddTag("已整理".into()))?;
+                change(&mut k, &a, Action::Publish);
+            }
+            assert_eq!(k.vector_coverage("fixed", &Facets::default())?.expected, 0);
+            assert!(k
+                .summarize("ORCHID589", &[(a.id, v)], |_| panic!("生成内容外发"))
+                .is_err());
+            assert!(k
+                .answer_with(None, "ORCHID589", |_| panic!("生成内容外发"))?
+                .chat
+                .unwrap()
+                .turns[0]
+                .citations
+                .is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn provenance_removing_only_a_legacy_heading_does_not_validate_the_summary() -> anyhow::Result<()> {
+    let (dir, mut k) = setup();
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    let mixed = "ORCHID905 生成内容\n\n真实原文";
+    k.handle(Op::Sync {
+        source: "Confluence-fixture".into(),
+        items: vec![Draft {
+            body: format!("## AI 摘要\n{mixed}"),
+            reference: "p".into(),
+            ..Default::default()
+        }],
+    })?;
+    let a = k.by_source("Confluence-fixture", "p")?.unwrap();
+    db.execute("DELETE FROM kb_revision_info WHERE id=?", [a.id])?;
+    k.handle(Op::Edit {
+        id: a.id,
+        draft: Draft {
+            body: mixed.into(),
+            ..Default::default()
+        },
+    })?;
+    change(&mut k, &a, Action::Publish);
+    assert_eq!(k.vector_coverage("fixed", &Facets::default())?.expected, 0);
+    Ok(())
+}
+
+#[test]
+fn provenance_legacy_image_allows_only_the_reviewed_ocr_after_manual_removal() -> anyhow::Result<()>
+{
+    for prefix in ["", "> **摘要**：归类\n\n## 原文\n"] {
+        let (dir, mut k) = setup();
+        let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+        k.records(Query::default())?;
+        let raw = "发票图像原文 ORCHID228";
+        let caption = "模型识别 ORCHID889";
+        let d = Draft {
+            reference: "image".into(),
+            body: format!("{prefix}{raw}\n\n## 图片说明（AI 生成，请复核）\n{caption}"),
+            ..Default::default()
+        };
+        k.handle(Op::Sync {
+            source: "本地文件".into(),
+            items: vec![d],
+        })?;
+        let a = k.by_source("本地文件", "image")?.unwrap();
+        db.execute("DELETE FROM kb_revision_info WHERE id=?", [a.id])?;
+        if !prefix.is_empty() {
+            db.execute(
+                "INSERT INTO record_generated VALUES(?,1,?)",
+                rusqlite::params![a.id, prefix.len()],
+            )?;
+        }
+        apply(&mut k, &[&a], Edit::AddTag("原件".into()))?;
+        for (i, body) in [caption, raw].into_iter().enumerate() {
+            if i > 0 {
+                let last = get(&mut k, &a);
+                apply(&mut k, &[&last], Edit::RestoreVersion(2))?;
+            }
+            k.handle(Op::Edit {
+                id: a.id,
+                draft: Draft {
+                    title: "图".into(),
+                    body: body.into(),
+                    ..Default::default()
+                },
+            })?;
+            change(&mut k, &a, Action::Publish);
+            assert_eq!(k.vector_coverage("fixed", &Facets::default())?.expected, i);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn provenance_classification_and_restore_preserve_utf8_segments() -> anyhow::Result<()> {
+    let (dir, mut k) = setup();
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    let raw = "# 差旅\n金额 350 元\n# 期限\n返程后七天 NEBULA218 🌙";
+    let segments = dj_knowledge::segments::document(raw);
+    assert_eq!(segments.len(), 2);
+    let a = k
+        .capture_with_info(
+            Draft {
+                title: "制度".into(),
+                body: raw.into(),
+                ..Default::default()
+            },
+            dj_knowledge::RevisionInfo {
+                segments: segments.clone(),
+                ..Default::default()
+            },
+        )?
+        .selected
+        .unwrap();
+    let classify = |title: &str| {
+        Edit::Accept(
+            Suggestion {
+                title: title.into(),
+                category: "工作".into(),
+                kind: "knowledge".into(),
+                summary: format!("{title} ORCHID899"),
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    apply(&mut k, &[&a], classify("短"))?;
+    let b = get(&mut k, &a);
+    apply(&mut k, &[&b], classify("另一段长摘要"))?;
+    let c = get(&mut k, &a);
+    apply(&mut k, &[&c], Edit::RestoreVersion(1))?;
+    let d = get(&mut k, &a);
+    apply(&mut k, &[&d], Edit::RestoreVersion(2))?;
+    let e = get(&mut k, &a);
+    assert_eq!(e.body, b.body);
+    assert!(!k.generated(d.id, d.version)?);
+    assert!(k.generated(e.id, e.version)?);
+    for card in [&b, &c, &d, &e] {
+        let n = card.body.len() - raw.len();
+        let mut q = db.prepare(
+            "SELECT lo,hi,label FROM kb_segments WHERE id=? AND version=? ORDER BY ordinal",
+        )?;
+        let positions = q
+            .query_map([card.id, card.version], |r| {
+                Ok((
+                    r.get::<_, usize>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            positions,
+            segments
+                .iter()
+                .map(|s| (s.range.start + n, s.range.end + n, s.label.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
+    change(&mut k, &e, Action::Publish);
+    let result = k.scoped_search("NEBULA218", 0, None, &Facets::default())?;
+    assert_eq!(result.hits[0].label, "期限");
+    assert!(k
+        .answer_with(None, "ORCHID899", |_| panic!("归类摘要不应当作原文"))?
+        .chat
+        .unwrap()
+        .turns[0]
+        .citations
+        .is_empty());
+    Ok(())
+}
+
+#[test]
+fn provenance_merge_does_not_promote_a_generated_prefix_to_source_text() -> anyhow::Result<()> {
+    let (_dir, mut k) = setup();
+    let prefix = "## AI 摘要\nORCHID459\n\n";
+    let mixed = k
+        .capture_with_info(
+            Draft {
+                title: "意见".into(),
+                body: format!("{prefix}真实内容"),
+                ..Default::default()
+            },
+            dj_knowledge::RevisionInfo {
+                raw_start: prefix.len(),
+                source_kind: "mixed".into(),
+                ..Default::default()
+            },
+        )?
+        .selected
+        .unwrap();
+    let target = doc(&mut k, "目标", "工作");
+    apply(&mut k, &[&mixed, &target], Edit::Merge)?;
+    let merged = get(&mut k, &target);
+    assert!(merged.body.contains("真实内容"));
+    assert!(!merged.body.contains("ORCHID459"));
+    assert_eq!(get(&mut k, &mixed).body, mixed.body);
+    Ok(())
 }
 #[test]
 fn current_profile_only_and_undo_window() {
@@ -151,12 +413,22 @@ fn graph_has_bidirectional_edges_excludes_private_and_safe_supersession() {
     for x in [&a, &b, &c] {
         change(&mut k, x, Action::Publish)
     }
-    apply(&mut k, &[&b, &a], Edit::Link(Relation::Conflict)).unwrap();
+    let pair = &[&b, &a];
+    let pause = apply(&mut k, pair, Edit::Link(Relation::Conflict))
+        .unwrap()
+        .pause
+        .unwrap();
+    apply(&mut k, pair, pause.edit).unwrap();
     assert!(get(&mut k, &a).paused);
     assert!(k.export_markdown(a.id, 1).is_err());
     assert_eq!(view(&mut k, Mode::Conflicts).total, 2);
     apply(&mut k, &[&c, &b], Edit::Link(Relation::Related)).unwrap();
-    apply(&mut k, &[&b, &a], Edit::Link(Relation::Replaces)).unwrap();
+    let pair = &[&b, &a];
+    let pause = apply(&mut k, pair, Edit::Link(Relation::Replaces))
+        .unwrap()
+        .pause
+        .unwrap();
+    apply(&mut k, pair, pause.edit).unwrap();
     assert!(k.export_markdown(a.id, 1).is_err());
     assert!(k
         .handle(Op::Change {
@@ -190,7 +462,12 @@ fn candidates_and_merge_are_reviewed_and_keep_sources() {
     let a = doc(&mut k, "设计方案一", "工作");
     let b = doc(&mut k, "设计方案二", "工作");
     assert_eq!(view(&mut k, Mode::Similar(a.id)).rows[0].card.id, b.id);
-    apply(&mut k, &[&b, &a], Edit::Link(Relation::Conflict)).unwrap();
+    let pair = &[&b, &a];
+    let pause = apply(&mut k, pair, Edit::Link(Relation::Conflict))
+        .unwrap()
+        .pause
+        .unwrap();
+    apply(&mut k, pair, pause.edit).unwrap();
     apply(&mut k, &[&a, &b], Edit::Merge).unwrap();
     assert!(get(&mut k, &b).body.contains("原文 设计方案一"));
     assert!(get(&mut k, &b).review);
@@ -358,7 +635,12 @@ fn local_review_routes_show_missing_invalid_and_history_without_republishing() {
     let new = doc(&mut k, "新", "工作");
     change(&mut k, &old, Action::Publish);
     change(&mut k, &new, Action::Publish);
-    apply(&mut k, &[&new, &old], Edit::Link(Relation::Replaces)).unwrap();
+    let pair = &[&new, &old];
+    let pause = apply(&mut k, pair, Edit::Link(Relation::Replaces))
+        .unwrap()
+        .pause
+        .unwrap();
+    apply(&mut k, pair, pause.edit).unwrap();
     assert_eq!(view(&mut k, Mode::History).rows[0].card.id, old.id);
     let mut d = Draft {
         title: "已移除".into(),
@@ -610,6 +892,38 @@ fn imported_metadata_stays_syncable_and_ai_retries_retain_the_raw_source() {
 }
 
 #[test]
+fn replacing_taxonomy_keeps_local_policies_only_for_retained_spaces() -> anyhow::Result<()> {
+    let (dir, k) = setup();
+    let mut library = k.portable_library()?;
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    // Same delete semantics as the controller's optional policy table.
+    db.execute_batch(
+        "CREATE TABLE kb_policy(owner_key TEXT PRIMARY KEY);
+        INSERT INTO kb_policy VALUES('工作'),('开发');
+        CREATE TRIGGER kb_policy_space_removed AFTER DELETE ON record_spaces BEGIN
+            DELETE FROM kb_policy WHERE owner_key=OLD.name;
+        END;",
+    )?;
+    library.spaces.remove("开发");
+    library.spaces.insert("新空间".into(), false);
+    k.restore_library(&library, false, true, || panic!())?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM kb_policy", [], |r| r
+            .get::<_, usize>(0))?,
+        2
+    );
+    k.restore_library(&library, false, false, || Ok(()))?;
+    assert_eq!(
+        db.query_row("SELECT group_concat(owner_key) FROM kb_policy", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })?
+        .as_deref(),
+        Some("工作")
+    );
+    Ok(())
+}
+
+#[test]
 fn portable_taxonomy_preview_and_failed_companion_write_leave_library_intact() {
     let (_dir, k) = setup();
     let before = k.portable_library().unwrap();
@@ -631,4 +945,59 @@ fn portable_taxonomy_preview_and_failed_companion_write_leave_library_intact() {
     k.restore_library(&incoming, false, false, || Ok(()))
         .unwrap();
     assert_eq!(k.portable_library().unwrap().spaces, incoming.spaces);
+}
+
+#[test]
+fn review_note_keeps_publication() {
+    let (_dir, mut k) = setup();
+    let old = doc(&mut k, "绩效规则", "工作");
+    change(&mut k, &old, Action::Publish);
+    let pending = doc(&mut k, "绩效规则讨论稿", "工作");
+    let f = Facets::default();
+    let before = k
+        .scoped_dialog(None, "绩效规则", None, &f, None)
+        .unwrap()
+        .chat
+        .unwrap();
+    apply(&mut k, &[&pending, &old], Edit::NoteDisagreement).unwrap();
+    assert!(!get(&mut k, &old).paused);
+    let again = apply(&mut k, &[&old, &pending], Edit::NoteDisagreement).unwrap();
+    assert_eq!(again.disagreements.len(), 1);
+    assert!(!again.disagreements[0].stale);
+    assert!(get(&mut k, &pending).published.is_none());
+    assert_eq!(k.scoped_search("绩效规则", 0, None, &f).unwrap().total, 1);
+    assert_eq!(
+        k.handle(Op::Chat { id: before.id })
+            .unwrap()
+            .chat
+            .unwrap()
+            .turns
+            .len(),
+        1
+    );
+    apply(&mut k, &[&pending, &old], Edit::ClearDisagreement).unwrap();
+    assert!(!get(&mut k, &old).paused);
+    let pair = &[&pending, &old];
+    let pause = apply(&mut k, pair, Edit::Link(Relation::Conflict))
+        .unwrap()
+        .pause
+        .unwrap();
+    apply(&mut k, pair, pause.edit).unwrap();
+    assert!(get(&mut k, &old).paused);
+}
+
+#[test]
+fn disagreement_is_revision_bound_and_disappears_on_privacy_change() {
+    let (_dir, mut k) = setup();
+    let old = doc(&mut k, "旧规", "工作");
+    let pending = doc(&mut k, "讨论稿", "工作");
+    apply(&mut k, &[&pending, &old], Edit::NoteDisagreement).unwrap();
+    let v = apply(&mut k, &[&pending], Edit::AddTag("新版".into())).unwrap();
+    assert!(v.disagreements[0].stale);
+    assert_eq!(v.disagreements[0].first, "");
+    let changed = get(&mut k, &pending);
+    assert!(apply(&mut k, &[&changed, &old], Edit::ClearDisagreement).is_err());
+    assert!(apply(&mut k, &[&pending, &old], Edit::NoteDisagreement).is_err());
+    change(&mut k, &changed, Action::Private(true));
+    assert!(view(&mut k, Mode::All).disagreements.is_empty());
 }

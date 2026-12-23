@@ -178,22 +178,6 @@ pub(super) fn configure(db: &Connection, edit: Edit) -> Result<String> {
     }
 }
 
-// A metadata-only revision must not detach a source. A previous manual
-// body edit, merge or history restore still blocks later automatic updates.
-fn revise(db: &Connection, id: i64, d: Draft, prefix: Option<usize>) -> Result<()> {
-    let (modified,previous):(bool,Option<usize>)=db.query_row("SELECT modified,prefix FROM entries e LEFT JOIN record_generated g ON g.id=e.id AND g.version=e.head WHERE e.id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    write::edit(db, id, d)?;
-    if !modified {
-        db.execute("UPDATE entries SET modified=0 WHERE id=?", [id])?;
-    }
-    if let Some(offset) = prefix.or(previous) {
-        db.execute(
-            "INSERT INTO record_generated SELECT id,head,?2 FROM entries WHERE id=?1",
-            params![id, offset],
-        )?;
-    }
-    Ok(())
-}
 fn global(db: &Connection, edit: Edit) -> Result<String> {
     let (from, to, category) = match edit {
         Edit::Rename(from, to) => {
@@ -234,7 +218,7 @@ fn global(db: &Connection, edit: Edit) -> Result<String> {
                 d.tags.push(to.clone())
             }
         }
-        revise(db, id, d, None)?;
+        write::revise(db, id, d, write::EditKind::Metadata)?;
     }
     Ok(format!(
         "已整理 {} 篇并送审，关联与来源引用已保留",
@@ -251,9 +235,13 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
         _ => checked(db, selected)?,
     }
     match edit {
-        Edit::Link(_) | Edit::Unlink | Edit::Merge | Edit::UndoMerge => {
-            return relations::apply(db, selected, edit)
-        }
+        Edit::NoteDisagreement
+        | Edit::ClearDisagreement
+        | Edit::Link(_)
+        | Edit::ConfirmPause { .. }
+        | Edit::Unlink
+        | Edit::Merge
+        | Edit::UndoMerge => return relations::apply(db, selected, edit),
         Edit::Move(ref cat) => ensure!(safe_path(cat), "请填写空间或空间/多级分类"),
         Edit::Type(ref id) => ensure!(
             library(db)?.templates.iter().any(|t| &t.id == id),
@@ -278,7 +266,7 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
             }
             _ => {
                 let mut d = draft(store::owner(db, id, None)?);
-                let mut prefix = None;
+                let mut revision = write::EditKind::Metadata;
                 match &edit {
                     Edit::Move(c) => {
                         if &d.category == c {
@@ -306,21 +294,18 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
                     }
                     Edit::RestoreVersion(n) => {
                         d = draft(store::owner(db, id, Some(*n))?);
+                        revision = write::EditKind::Restore(*n);
                     }
                     Edit::Accept(a, new) => {
                         assist::raw(db, id, &mut d.body)?;
                         let bytes = d.body.len();
                         assist::accept(db, &mut d, a, *new)?;
                         d.body = d.body.replace("\r\n", "\n");
-                        prefix = Some(d.body.len() - bytes);
+                        revision = write::EditKind::Classify(d.body.len() - bytes);
                     }
                     _ => bail!("未识别的操作"),
                 }
-                if matches!(edit, Edit::RestoreVersion(_)) {
-                    write::edit(db, id, d)?;
-                } else {
-                    revise(db, id, d, prefix)?;
-                }
+                write::revise(db, id, d, revision)?;
             }
         }
         affected += 1;

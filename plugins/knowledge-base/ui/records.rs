@@ -19,7 +19,78 @@ enum Section {
     Compare,
     Config,
 }
+
+// A floating card can commit while a list is open. Only its own successful
+// reply may request a fresh first page. A normal browse still resets the form.
+#[derive(Default)]
+enum CaptureRefresh {
+    #[default]
+    Idle,
+    Confirming,
+    Reloading(String),
+}
+
+impl CaptureRefresh {
+    fn begin(&mut self, applied: &Query, notice: &str) -> Option<Query> {
+        if !matches!(self, Self::Confirming) {
+            return None;
+        }
+        *self = Self::Reloading(notice.to_owned());
+        // The insertion can shift every subsequent page.
+        Some(Query {
+            offset: 0,
+            ..applied.clone()
+        })
+    }
+
+    fn finish(
+        &mut self,
+        chosen: &mut Vec<(Revision, String)>,
+        visible: impl Iterator<Item = Revision>,
+    ) -> Option<String> {
+        let Self::Reloading(notice) = std::mem::take(self) else {
+            return None;
+        };
+        // Never transfer approval of a selected revision to its replacement.
+        // Versions outside the visible page are still checked on submission.
+        let versions: HashMap<_, _> = visible.collect();
+        chosen.retain(|((id, version), _)| versions.get(id).is_none_or(|v| v == version));
+        Some(notice)
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{CaptureRefresh, Query};
+
+    #[test]
+    fn card_reload_keeps_applied_filter_and_only_drops_replaced_revisions() {
+        let query = Query {
+            text: "住宿".into(),
+            offset: 40,
+            ..Default::default()
+        };
+        let mut state = CaptureRefresh::Confirming;
+        let request = state.begin(&query, "引用待审").unwrap();
+        assert_eq!((request.text.as_str(), request.offset), ("住宿", 0));
+        assert_eq!(query.offset, 40);
+        let mut chosen = vec![
+            ((1, 3), "已改".into()),
+            ((2, 4), "保留".into()),
+            ((3, 5), "另一批".into()),
+        ];
+        let message = state.finish(&mut chosen, [(1, 4), (2, 4)].into_iter());
+        assert_eq!(message.as_deref(), Some("引用待审"));
+        assert_eq!(
+            chosen.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [(2, 4), (3, 5)]
+        );
+        assert!(state.begin(&query, "").is_none());
+    }
+}
+
 pub(crate) struct Panel {
+    capture_refresh: CaptureRefresh,
     fields: HashMap<&'static str, Entity<InputState>>,
     section: Section,
     // Ordered selection determines the direction of merge and supersession.
@@ -80,6 +151,7 @@ impl Panel {
             fields.insert(id, field);
         }
         Self {
+            capture_refresh: CaptureRefresh::Idle,
             fields,
             template: cx.new(|cx| {
                 TextareaState::new(w, cx).placeholder("topic 议题 text\nactions 行动清单 list")
@@ -155,9 +227,41 @@ pub(super) fn start_of_day(text: &str, end: bool) -> Result<Option<i64>, String>
 }
 
 impl Desktop {
+    pub(super) fn expect_card_result(&mut self) {
+        self.desk.records_panel.capture_refresh = CaptureRefresh::Confirming;
+    }
+    pub(crate) fn cancel_card_refresh(&mut self) {
+        self.desk.records_panel.capture_refresh = CaptureRefresh::Idle;
+    }
+    pub(super) fn refresh_after_card(&mut self, cx: &mut Ctx) {
+        let d = &mut self.desk;
+        let p = &mut d.records_panel;
+        if d.capture.preview.is_some()
+            || d.next.is_some()
+            || !matches!(d.page, Page::Records | Page::Timeline)
+            || p.section != Section::List
+            || d.records.assessment.is_some()
+            || d.records.suggestion.is_some()
+        {
+            p.capture_refresh = CaptureRefresh::Idle;
+            return;
+        }
+        if let Some(query) = p.capture_refresh.begin(&d.records.query, &d.capture.notice) {
+            send(self, R::Browse(query), cx);
+        }
+    }
     pub(crate) fn received_records(&mut self, w: &mut Window, cx: &mut Ctx) {
         let p = &mut self.desk.records_panel;
         let v = &self.desk.records;
+        if let Some(message) = p.capture_refresh.finish(
+            &mut p.chosen,
+            v.rows.iter().map(|r| (r.card.id, r.card.version)),
+        ) {
+            // Do not overwrite the text or dates that are still being edited.
+            self.notice = message;
+            cx.notify();
+            return;
+        }
         self.notice = v.notice.clone();
         let nav = self.desk.next.is_some();
         if nav {
@@ -221,6 +325,10 @@ impl Desktop {
                 p.template
                     .update(cx, |field, cx| field.set_value(String::new(), w, cx));
             }
+        }
+        if let Some(pause) = v.pause.clone() {
+            let selected = v.selection.clone();
+            self.record_confirm(selected, pause.edit, pause.message, cx);
         }
         cx.notify()
     }
@@ -537,14 +645,15 @@ impl Desktop {
                 .render(loaded + 1, cx, Self::record_cell)
         };
         // A scroll container reserves its full maximum height even with only one row.
-        // Keep the common list and compact review toolbar at their natural height.
+        // The review toolbar has at most two lines of names and a short action
+        // row. Keep it at natural height in both wide and compact views.
         let long_panel = p.date_filter
             || p.rename.is_some()
             || v.anchor.is_some()
             || v.suggestion.is_some()
             || v.assessment.is_some()
             || (p.compact && !p.rail_hidden())
-            || (p.section != Section::List && !(p.compact && p.section == Section::Manage));
+            || !matches!(p.section, Section::List | Section::Manage);
         let tools = if long_panel {
             col()
                 .id("records-tools-scroll")

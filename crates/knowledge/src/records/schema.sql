@@ -43,3 +43,11 @@ BEFORE UPDATE OF paused,published ON entries
 WHEN NOT NEW.paused AND NEW.published IS NOT NULL
  AND EXISTS(SELECT 1 FROM record_links WHERE dst=NEW.id AND relation='replaces')
 BEGIN SELECT RAISE(ABORT,'请先在主题演变中解除取代关系'); END;
+
+CREATE TABLE IF NOT EXISTS kb_disagreement(
+    a INTEGER NOT NULL, av INTEGER NOT NULL, b INTEGER NOT NULL, bv INTEGER NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY(a,av,b,bv), CHECK(a < b),
+    FOREIGN KEY(a,av) REFERENCES revisions(id,version) ON DELETE CASCADE,
+    FOREIGN KEY(b,bv) REFERENCES revisions(id,version) ON DELETE CASCADE
+) WITHOUT ROWID;

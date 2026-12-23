@@ -93,7 +93,16 @@ def scenario(start, job, root, profile, win, core, screens):
     point(h, 278, 222)
     time.sleep(0.55)
     point(h, 583, 171)
-    snap(h, "actions-wide")
+    review = snap(h, "actions-wide")
+    if not args.baseline:
+        # A short review toolbar must not reserve the full scrolling height
+        # of a long panel. The selected record should start near the toolbar.
+        first_record = review.crop((260, 289, 1170, 410))
+        tinted = sum(
+            n for n, (r, g, b) in first_record.getcolors(first_record.width * first_record.height)
+            if 210 <= r < 234 and g >= r + 10 and g > b > r
+        )
+        assert tinted > 20000, "review toolbar pushed the selected record below the fold"
     size()
     snap(h, "actions-small")
     font(18)

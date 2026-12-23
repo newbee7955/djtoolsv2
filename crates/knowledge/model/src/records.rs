@@ -296,7 +296,16 @@ pub struct Edge {
     pub relation: Relation,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Disagreement {
+    pub a: Revision,
+    pub b: Revision,
+    pub first: String,
+    pub second: String,
+    pub stale: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Row {
+    pub affected_turns: usize,
     pub card: Card,
     pub captured: i64,
     pub kind: String,
@@ -329,6 +338,7 @@ pub struct Suggestion {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct View {
+    pub pause: Option<PauseConfirmation>,
     pub query: Query,
     pub rows: Vec<Row>,
     pub events: Vec<Activity>,
@@ -339,6 +349,7 @@ pub struct View {
     pub types: Counts,
     pub sources: Counts,
     pub edges: Vec<Edge>,
+    pub disagreements: Vec<Disagreement>,
     pub selection: Vec<Revision>,
     pub suggestion: Option<Suggestion>,
     pub assessment: Option<(String, String)>,
@@ -364,4 +375,16 @@ pub enum Edit {
     UndoMerge,
     Accept(Suggestion, bool),
     RestoreVersion(i64),
+    NoteDisagreement,
+    ClearDisagreement,
+    ConfirmPause {
+        relation: Relation,
+        expected_published: Option<i64>,
+        expected_paused: bool,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PauseConfirmation {
+    pub message: String,
+    pub edit: Edit,
 }

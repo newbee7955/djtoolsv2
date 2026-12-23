@@ -1,4 +1,9 @@
 //! Single-profile service. Owner operations must only be dispatched by the trusted host.
+mod evidence;
+mod issue;
+pub mod segments;
+pub use vector::VectorCoverage;
+pub use write::RevisionInfo;
 mod chat;
 mod native;
 pub mod records;
@@ -44,7 +49,7 @@ impl Knowledge {
             },
             Op::Capture(draft) => write::capture(&tx, draft)?,
             Op::Sync { source, items } => write::sync(&tx, &source, items)?,
-            Op::Edit { id, draft } => write::edit(&tx, id, draft)?,
+            Op::Edit { id, draft } => write::owner_edit(&tx, id, draft)?,
             Op::Change { id, action } => write::change(&tx, id, action)?,
             Op::Ask {
                 conversation,

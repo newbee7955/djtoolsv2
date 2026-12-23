@@ -35,13 +35,18 @@ pub(super) fn suspend_affected(
     history: &mut History,
     m: &privacy::Material,
     kb: &mut Knowledge,
+    manual_review: bool,
 ) -> Result<bool> {
     let mut touched = false;
-    for e in history
-        .entries
-        .iter_mut()
-        .filter(|e| !e.suspended && !e.withdrawn && affected(&e.claim, m))
-    {
+    for e in history.entries.iter_mut().filter(|e| {
+        !e.suspended
+            && !e.withdrawn
+            && if manual_review {
+                claims::missing_evidence(&e.claim, m)
+            } else {
+                affected(&e.claim, m)
+            }
+    }) {
         suspend(e, kb)?;
         touched = true;
     }
@@ -87,7 +92,7 @@ fn store(
     if !task.project.is_empty() && task.project.len() <= 70 && !task.project.starts_with('[') {
         tags.push(format!("项目:{}", task.project))
     }
-    let draft = kb::Draft {
+    let mut draft = kb::Draft {
         title: format!(
             "{label} · {}",
             claim
@@ -109,6 +114,39 @@ fn store(
             claim.evidence.len()
         ),
     };
+    let mut info = dj_knowledge::RevisionInfo::default();
+    if let Some((space, _)) = &h.target {
+        ensure!(!auto, "会话提炼只允许人工确认");
+        draft.category = format!("{space}/AI 会话/{}", task.kind.name());
+        draft.body = draft.body.replace("\r\n", "\n");
+        info.raw_start = draft.body.len() + 2;
+        info.source_kind = "mixed".into();
+        let mut boundaries = vec![];
+        for evidence in &claim.evidence {
+            let index = h
+                .ids
+                .iter()
+                .position(|id| *id == evidence.id)
+                .context("会话证据已变更")?;
+            ensure!(
+                matches!(evidence.role.as_str(), "user" | "assistant"),
+                "非会话片段"
+            );
+            draft.body.push_str("\n\n");
+            let start = draft.body.len();
+            draft.body.push_str(&evidence.text.replace("\r\n", "\n"));
+            let role = if evidence.role == "user" {
+                "用户请求"
+            } else {
+                "助手建议"
+            };
+            boundaries.push(dj_knowledge::segments::Segment {
+                range: start..draft.body.len(),
+                label: format!("{} · 第 {} 条片段 · {role}", task.kind.name(), index + 1),
+            });
+        }
+        info.segments = dj_knowledge::segments::blocks(&draft.body, boundaries);
+    }
     let previous = h.entries.iter().position(|p| p.claim.id == claim.id);
     if let Some(i) = previous {
         if !h.entries[i].withdrawn {
@@ -134,10 +172,7 @@ fn store(
             ensure!(!c.archived && !c.paused, "当前资料已暂停或归档")
         }
     }
-    let view = kb.handle(kb::Op::Sync {
-        source: SOURCE.into(),
-        items: vec![draft.clone()],
-    })?;
+    let view = kb.sync_with_info(SOURCE, vec![(draft.clone(), info)])?;
     ensure!(
         view.sync.is_some_and(|s| s.skipped == 0),
         "存在重复或人工修改的资料，未自动覆盖"
@@ -155,6 +190,17 @@ fn store(
             kb.handle(kb::Op::Change {
                 id: c.id,
                 action: kb::Action::Withdraw,
+            })?;
+        }
+    } else if h.target.is_some() {
+        ensure!(
+            !c.private && c.published.is_none() && !c.paused,
+            "当前资料已发布或受限，请核对"
+        );
+        if !c.review {
+            kb.handle(kb::Op::Change {
+                id: c.id,
+                action: kb::Action::Submit,
             })?;
         }
     } else {
@@ -187,7 +233,7 @@ fn store(
             })?;
         }
     }
-    if !auto {
+    if !auto && h.target.is_none() {
         for e in &mut h.entries {
             if e.suspended || e.withdrawn {
                 continue;
@@ -385,6 +431,12 @@ impl Runtime {
             "当前版本不允许入库"
         );
         ensure!(private || !h.review.private_only, "私密会话只允许私密收录");
+        if let Some((space, rev)) = &h.target {
+            ensure!(
+                !self.check_target(space, *rev, false)? || private,
+                "目标空间仅允许私密收录"
+            );
+        }
         let selected = h
             .review
             .claims
@@ -408,7 +460,12 @@ impl Runtime {
         let t = &mut self.items.get_mut(&id.key).unwrap().task;
         h.counts(t);
         t.state = State::Done;
-        t.outcome = "已入库".into();
+        t.outcome = if h.target.is_some() && !private {
+            "已收录待审"
+        } else {
+            "已入库"
+        }
+        .into();
         self.save(Some(id))
     }
     pub(super) fn undo(&mut self, id: &Ref, kb: &mut Knowledge) -> Result<()> {

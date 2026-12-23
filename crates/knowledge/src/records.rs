@@ -42,6 +42,17 @@ fn finish(v: View) -> Result<View> {
 
 impl Knowledge {
     pub fn generated(&self, id: i64, version: i64) -> Result<bool> {
+        if let Some(kind) = self
+            .db
+            .query_row(
+                "SELECT source_kind FROM kb_revision_info WHERE id=? AND version=?",
+                [id, version],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(matches!(kind.as_str(), "mixed" | "generated"));
+        }
         if !self
             .db
             .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_generated'")?
@@ -83,6 +94,16 @@ impl Knowledge {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Edit::Link(relation @ (Relation::Conflict | Relation::Replaces)) = &edit {
+            checked(&tx, &selected)?;
+            let pause = relations::pause_confirmation(&tx, &selected, *relation)?;
+            let mut v = browse::list(&tx, query)?;
+            v.pause = Some(pause);
+            v.selection = selected;
+            let checked = finish(v)?;
+            tx.commit()?;
+            return Ok(checked);
+        }
         let notice = organize::apply(&tx, &selected, edit)?;
         let mut v = browse::list(&tx, query)?;
         v.notice = notice;
@@ -204,7 +225,13 @@ impl Knowledge {
         let original = organize::library(&tx)?;
         if !merge {
             tx.execute("DELETE FROM record_types", [])?;
-            tx.execute("DELETE FROM record_spaces", [])?;
+            // Policies are local to the library. Replacing the taxonomy must
+            // only fire the policy cleanup trigger for spaces really removed.
+            for name in original.spaces.keys() {
+                if !library.spaces.contains_key(name) {
+                    tx.execute("DELETE FROM record_spaces WHERE name=?", [name])?;
+                }
+            }
         }
         for (name, private) in &library.spaces {
             let private = *private || (merge && original.spaces.get(name) == Some(&true));

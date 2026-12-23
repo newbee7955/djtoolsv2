@@ -61,7 +61,9 @@ def test(previous, current):
     album = expected.get("time-album") == "2.9.3"
     assert all(
         (
-            v in {"2.10.1", "2.10.2"}
+            v in {"2.10.1", "2.11.0", "2.11.1", "2.11.2"}
+            if k == "knowledge-base" and expected.get("settings") == "2.10.3"
+            else v in {"2.10.1", "2.10.2"}
             if k in {"remote-assist", "time-album"} and expected.get("settings") == "2.10.3"
             else v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
             if expected.get("settings") == "2.10.3"
@@ -138,6 +140,8 @@ def test(previous, current):
             "2.10.1",
             "2.10.2",
             "2.10.3",
+            "2.11.0",
+            "2.11.1",
         }
         call("--verify")
         for name in sorted(original):
@@ -208,7 +212,17 @@ def test(previous, current):
         call("--uninstall", "drop-shelf")
         call("--disable", "clipboard-history")
         rolled_back = (
-            "samba-manager"
+            "knowledge-base"
+            if (original.get("knowledge-base"), expected.get("knowledge-base"))
+            in {
+                ("2.10.1", "2.11.0"),
+                ("2.10.1", "2.11.1"),
+                ("2.10.1", "2.11.2"),
+                ("2.11.0", "2.11.1"),
+                ("2.11.0", "2.11.2"),
+                ("2.11.1", "2.11.2"),
+            }
+            else "samba-manager"
             if original.get("samba-manager") == "2.10.1"
             and expected.get("samba-manager") == "2.10.3"
             else "time-album"

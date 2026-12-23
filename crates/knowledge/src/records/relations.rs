@@ -56,6 +56,43 @@ pub(super) fn neighborhood(id: i64, edges: &[Edge]) -> HashSet<i64> {
     }
     visited
 }
+pub(super) fn pause_confirmation(
+    db: &Connection,
+    selected: &[Revision],
+    relation: Relation,
+) -> Result<PauseConfirmation> {
+    ensure!(selected.len() == 2, "请选择两篇资料");
+    let new = store::owner(db, selected[0].0, None)?;
+    let old = store::owner(db, selected[1].0, None)?;
+    ensure!(
+        [&new, &old]
+            .iter()
+            .all(|c| !c.private && !c.archived && !c.trashed),
+        "不能关联私密或已移除的资料"
+    );
+    if relation == Relation::Replaces {
+        store::public(db, new.id, new.version, false)?;
+    }
+    let describe = |c: &Card| -> Result<String> {
+        let date:String=db.query_row("SELECT datetime(created_at,'unixepoch','localtime') FROM revisions WHERE id=? AND version=?",[c.id,c.version],|r|r.get(0))?;
+        Ok(format!("《{}》 v{} · {date}", c.title, c.version))
+    };
+    let published = if let Some(v) = old.published {
+        let actual = store::owner(db, old.id, Some(v))?;
+        format!(
+            "{}{}",
+            describe(&actual)?,
+            if old.paused { "（已暂停）" } else { "" }
+        )
+    } else {
+        "尚无发布版".into()
+    };
+    let count:i64=db.query_row("SELECT COUNT(*) FROM (SELECT turn FROM citations WHERE id=?1 UNION SELECT turn FROM context_sources WHERE id=?1) refs JOIN active_turns t ON t.seq=refs.turn",[old.id],|r|r.get(0))?;
+    Ok(PauseConfirmation{
+        message:format!("确认{}并暂停第二篇？\n\n第一篇 {}\n第二篇当前稿 {}\n将暂停的发布版 {}\n\n第二篇将停止检索，涉及的 {count} 轮问答引用失效。解除关系后仍需手动恢复。",relation.name(),describe(&new)?,describe(&old)?,published),
+        edit:Edit::ConfirmPause{relation,expected_published:old.published,expected_paused:old.paused}
+    })
+}
 pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Result<String> {
     ensure!(selected.len() == 2, "请依次选择两篇资料");
     let new = store::owner(db, selected[0].0, None)?;
@@ -92,6 +129,30 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
             .all(|c| !c.private && !c.archived && !c.trashed),
         "不能关联私密或已移除的资料"
     );
+    if matches!(edit, Edit::NoteDisagreement | Edit::ClearDisagreement) {
+        ensure!(new.id != old.id, "请选择两篇不同的资料");
+        let (a, b) = if new.id < old.id {
+            (&new, &old)
+        } else {
+            (&old, &new)
+        };
+        let pair = [a.id, a.version, b.id, b.version];
+        if matches!(edit, Edit::NoteDisagreement) {
+            db.execute(
+                "INSERT OR IGNORE INTO kb_disagreement(a,av,b,bv) VALUES(?,?,?,?)",
+                pair,
+            )?;
+            return Ok("已记录本次分歧，原发布版与问答引用仍有效".into());
+        }
+        ensure!(
+            db.execute(
+                "DELETE FROM kb_disagreement WHERE a=? AND av=? AND b=? AND bv=?",
+                pair
+            )? == 1,
+            "这两个版本没有记录分歧"
+        );
+        return Ok("已解除本次分歧，原发布状态不变".into());
+    }
     ensure!(
         existing.as_deref() != Some("replaces"),
         "请先解除原取代关系"
@@ -136,24 +197,43 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
     }
     let merge = matches!(edit, Edit::Merge);
     let relation = match edit {
-        Edit::Link(r) => r,
-        Edit::Merge => {
+        Edit::ConfirmPause {
+            relation,
+            expected_published,
+            expected_paused,
+        } => {
             ensure!(
-                new.body.trim() != old.body.trim() && !old.body.contains(new.body.trim()),
+                matches!(relation, Relation::Conflict | Relation::Replaces)
+                    && old.published == expected_published
+                    && old.paused == expected_paused,
+                "第二篇的发布版或暂停状态已变化，请重新确认"
+            );
+            relation
+        }
+        Edit::Link(r @ (Relation::Related | Relation::Duplicate)) => r,
+        Edit::Merge => {
+            let lo = crate::evidence::raw_start(db, &new)?
+                .context("第一篇没有可核对的原文，请先核对来源再合并")?;
+            let raw = new.body[lo..].trim();
+            let target_lo = crate::evidence::raw_start(db, &old)?
+                .context("第二篇没有可核对的原文，请先核对来源再合并")?;
+            ensure!(
+                !old.body[target_lo..].contains(raw),
                 "目标已包含这段原文，无需重复合并"
             );
             let date: String = db.query_row("SELECT date('now','localtime')", [], |r| r.get(0))?;
             let mut d = draft(old.clone());
-            d.body.push_str(&format!(
-                "\n\n## 更新（{date}）\n\n**{}**\n\n{}\n",
-                new.title,
-                new.body.trim()
-            ));
+            d.body.push_str(&format!("\n\n## 更新（{date}）\n\n"));
+            if lo == 0 {
+                d.body.push_str(&format!("**{}**\n\n", new.title));
+            }
+            d.body.push_str(raw);
+            d.body.push('\n');
             db.execute("INSERT OR REPLACE INTO record_merges(src,dst,source_head,target_head,review,modified,prior_src,prior_kind)
                 SELECT ?1,?2,?3,head,review,modified,l.src,l.relation FROM entries
                 LEFT JOIN record_links l ON (l.src=?1 AND l.dst=?2) OR (l.src=?2 AND l.dst=?1)
                 WHERE entries.id=?2",params![new.id,old.id,new.version])?;
-            write::edit(db, old.id, d)?;
+            write::revise(db, old.id, d, write::EditKind::Append)?;
             ensure!(
                 !store::owner(db, old.id, None)?.private,
                 "合并结果涉及私密资料，已取消合并"
@@ -206,4 +286,45 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
     } else {
         format!("已记录{}关系", relation.name())
     })
+}
+
+pub(super) fn disagreements(db: &Connection, rows: &[Row]) -> Result<Vec<Disagreement>> {
+    let cards: HashMap<_, _> = rows
+        .iter()
+        .map(|r| &r.card)
+        .filter(|c| !c.private && !c.archived && !c.trashed && !c.paused)
+        .map(|c| (c.id, c))
+        .collect();
+    let mut stmt = db.prepare(
+        "SELECT a,av,b,bv FROM kb_disagreement d
+        JOIN revisions x ON x.id=d.a AND x.version=d.av
+        JOIN revisions y ON y.id=d.b AND y.version=d.bv
+        WHERE NOT(x.sensitive OR y.sensitive) ORDER BY d.created_at DESC,av DESC,bv DESC",
+    )?;
+    let mut cursor = stmt.query([])?;
+    let mut out = vec![];
+    while let Some(row) = cursor.next()? {
+        let a: Revision = (row.get(0)?, row.get(1)?);
+        let b: Revision = (row.get(2)?, row.get(3)?);
+        let (Some(x), Some(y)) = (cards.get(&a.0), cards.get(&b.0)) else {
+            continue;
+        };
+        let stale = x.version != a.1 || y.version != b.1;
+        out.push(Disagreement {
+            a,
+            b,
+            stale,
+            first: if stale {
+                String::new()
+            } else {
+                x.title.clone()
+            },
+            second: if stale {
+                String::new()
+            } else {
+                y.title.clone()
+            },
+        });
+    }
+    Ok(out)
 }

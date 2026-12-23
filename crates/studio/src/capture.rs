@@ -47,6 +47,10 @@ pub struct Job {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct View {
+    #[serde(default)]
+    pub policies: Vec<(String, crate::processing::Policy)>,
+    #[serde(default)]
+    pub preview: Option<crate::processing::Preview>,
     pub prefs: Prefs,
     pub home: String,
     pub custom: bool,
@@ -101,6 +105,7 @@ pub enum Op {
         category: String,
         private: bool,
     },
+
     DropScan,
     Text {
         title: String,
@@ -112,9 +117,43 @@ pub enum Op {
     Retry(i64),
     Reindex,
     ClearHistory,
+    Preview {
+        settings: bool,
+        token: u64,
+        index: usize,
+        category: String,
+        private: bool,
+        once: Option<crate::processing::Recipe>,
+    },
+    ApplyPreview {
+        input: crate::processing::PreviewInput,
+        vision: Option<String>,
+        token: u64,
+        index: usize,
+        nonce: u64,
+        archive: Option<bool>,
+        link: bool,
+    },
+    SavePolicy {
+        token: u64,
+        space: String,
+        policy: crate::processing::Policy,
+    },
+    DismissPreview {
+        token: u64,
+        nonce: u64,
+    },
 }
 
 impl View {
+    pub fn offer_capture_ai(&self, category: &str) -> bool {
+        let space = category.split('/').next().unwrap_or_default().trim();
+        self.policies
+            .iter()
+            .find(|(name, _)| name == space)
+            .is_none_or(|(_, p)| p.offers_capture_ai())
+    }
+
     pub fn index_warning(&self) -> bool {
         self.chunks >= 40_000 || self.vector_bytes >= 150 * 1024 * 1024
     }
@@ -122,6 +161,19 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_allows_manual_confirmation_without_space_override() {
+        use crate::processing::{Policy, Recipe};
+        let mut view = View::default();
+        assert!(view.offer_capture_ai("图片"));
+        view.policies.push(("工作".into(), Policy::default()));
+        assert!(view.offer_capture_ai("工作/图片"));
+        view.policies[0].1.recipe = Some(Recipe::Document);
+        assert!(!view.offer_capture_ai("工作 /图片"));
+        view.policies[0].1.ask_ai = true;
+        assert!(view.offer_capture_ai("工作/图片"));
+    }
+
     #[test]
     fn scale_thresholds() {
         let mut view = View {

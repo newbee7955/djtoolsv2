@@ -73,6 +73,20 @@ impl Default for Rows {
     }
 }
 impl Rows {
+    pub(super) fn reading(count: usize, target: usize) -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(240.));
+        list.reset_with_uniform_height(count, px(100.));
+        list.scroll_to(gpui::ListOffset {
+            item_ix: target,
+            offset_in_item: px(0.),
+        });
+        Self(list)
+    }
+    pub(super) fn remeasure(&self, index: usize) {
+        if index < self.0.item_count() {
+            self.0.remeasure_items(index..index + 1);
+        }
+    }
     pub(super) fn reset(&self) {
         self.0.reset(0)
     }
@@ -123,7 +137,7 @@ struct Ticket {
     epoch: u64,
     start: usize,
 }
-type Hybrid = (Option<String>, Box<Facets>);
+type Hybrid = (Option<String>, Box<Facets>, bool);
 struct FirstPage {
     filter: Filter,
     query: String,
@@ -141,7 +155,8 @@ pub(super) struct Lists {
 impl Lists {
     pub(super) fn begin(&mut self, filter: Filter, query: String, op: &Op) {
         let hybrid = match op {
-            Op::Hybrid { key, facets, .. } => Some((key.clone(), facets.clone())),
+            Op::Hybrid { key, facets, .. } => Some((key.clone(), facets.clone(), false)),
+            Op::RelatedText { facets, .. } => Some((None, facets.clone(), true)),
             _ => None,
         };
         self.first = Some(FirstPage {
@@ -155,6 +170,15 @@ impl Lists {
         if let Some(t) = self.pending.take() {
             self.streams[t.feed as usize].failed = true;
         }
+    }
+    pub(super) fn scope(&self) -> Facets {
+        self.search
+            .as_ref()
+            .map(|(_, f, _)| (**f).clone())
+            .unwrap_or_default()
+    }
+    pub(super) fn related(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.2)
     }
     pub(super) fn rows(&self, feed: Feed) -> &Rows {
         &self.streams[feed as usize].rows
@@ -261,14 +285,22 @@ impl Desktop {
                 if d.filter == Filter::Search && d.query != self.val("query", cx) {
                     return;
                 }
-                if let (Filter::Search, Some((key, facets))) =
+                if let (Filter::Search, Some((key, facets, related))) =
                     (d.filter, &d.filters_panel.lists.search)
                 {
-                    Op::Hybrid {
-                        key: key.clone(),
-                        query: d.query.clone(),
-                        offset,
-                        facets: facets.clone(),
+                    if *related {
+                        Op::RelatedText {
+                            facets: facets.clone(),
+                            query: d.query.clone(),
+                            offset,
+                        }
+                    } else {
+                        Op::Hybrid {
+                            key: key.clone(),
+                            query: d.query.clone(),
+                            offset,
+                            facets: facets.clone(),
+                        }
                     }
                 } else {
                     Op::Knowledge(K::List {
@@ -356,8 +388,16 @@ impl Desktop {
         }
         let d = &mut self.desk;
         let ok = match (t.feed, v) {
-            (Notes, Update::Knowledge(k)) if k.offset == t.start && k.total == d.lib.total => {
-                append(&mut d.lib.cards, &mut k.cards, |item| item.id)
+            (Notes, Update::Knowledge(k))
+                if k.offset == t.start
+                    && k.total == d.lib.total
+                    && k.page_nonce == d.lib.page_nonce =>
+            {
+                let appended = append(&mut d.lib.cards, &mut k.cards, |item| item.id);
+                if appended {
+                    d.lib.hits.append(&mut k.hits);
+                }
+                appended
             }
             (History, Update::Knowledge(k)) if k.offset == t.start => {
                 if let (Some(chat), Some(older)) = (&mut d.lib.chat, &mut k.chat) {
@@ -365,6 +405,10 @@ impl Desktop {
                         false
                     } else {
                         let n = older.turns.len();
+                        d.lib.positions.resize_with(chat.turns.len(), Vec::new);
+                        k.positions.resize_with(n, Vec::new);
+                        k.positions.append(&mut d.lib.positions);
+                        d.lib.positions = std::mem::take(&mut k.positions);
                         older.turns.append(&mut chat.turns);
                         std::mem::swap(chat, older);
                         d.filters_panel.lists.rows(History).0.splice(0..0, n);

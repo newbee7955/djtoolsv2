@@ -388,7 +388,7 @@ fn serve(
                                 dj_studio::Op::AskModel {
                                     selection: Some(_),
                                     ..
-                                } | dj_studio::Op::Digest { .. }
+                                } | dj_studio::Op::DigestPage { .. }
                             ),
                         );
                         let result = match *op {

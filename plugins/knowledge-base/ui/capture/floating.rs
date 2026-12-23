@@ -242,6 +242,7 @@ impl ConfirmCard {
                                 .filter(|_| self.classify)
                                 .map(|v| v.0.clone()),
                         };
+                        d.expect_card_result();
                         d.request(
                             Op::Capture(Box::new(Action::Confirm(Box::new(action), meta))),
                             None,

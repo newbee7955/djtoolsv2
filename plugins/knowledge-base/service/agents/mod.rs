@@ -68,7 +68,9 @@ pub(crate) struct Background(Runtime);
 impl Background {
     pub(crate) fn tick(&mut self, root: &Path, key: ed25519_dalek::VerifyingKey) -> Result<()> {
         let catalog = dj_catalog::Catalog::for_plugin(
-            &crate::bridge::worker_cache(root)?.join("panels").join(dj_studio::KB),
+            &crate::bridge::worker_cache(root)?
+                .join("panels")
+                .join(dj_studio::KB),
             &key,
             dj_studio::KB,
         )?;
@@ -111,12 +113,31 @@ impl Studio {
         if matches!(op, Op::Tick) && self.agent_runtime.base == base && !self.agent_runtime.due() {
             return Ok(Update::Notice(String::new()));
         }
-        Ok(Update::Agents(Box::new(self.agent_runtime.run(
-            &base,
-            &mut self.kb,
-            &mut Gated(&mut self.ai, enabled),
-            op,
-        )?)))
+        if let Op::Distill { token, .. } | Op::TryDistill { token, .. } = &op {
+            ensure!(
+                self.scan.matches(*token),
+                "知识库或文件选择已变更，请重新确认"
+            );
+        }
+        self.agent_runtime.library_home = self.home.clone();
+        self.agent_runtime.private_first = self.options.private_first;
+        let mut view =
+            self.agent_runtime
+                .run(&base, &mut self.kb, &mut Gated(&mut self.ai, enabled), op)?;
+        view.token = self.scan.scope_token();
+        if view.more.is_none() && view.progress.is_none() {
+            let db = rusqlite::Connection::open_with_flags(
+                self.home.join("knowledge.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            if db.table_exists(None, "kb_policy")? {
+                view.policies = super::processing::list(&db)?
+                    .into_iter()
+                    .filter(|(_, p)| p.recipe == Some(dj_studio::processing::Recipe::Conversation))
+                    .collect();
+            }
+        }
+        Ok(Update::Agents(Box::new(view)))
     }
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -137,6 +158,8 @@ struct Header {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    #[serde(default)]
+    target: Option<(String, i64)>,
     review: Review,
     hash: String,
     docs: bool,
@@ -211,6 +234,8 @@ impl Job {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
+    library_home: PathBuf,
+    private_first: bool,
     base: PathBuf,
     index: Index,
     items: HashMap<String, Header>,
@@ -276,6 +301,8 @@ impl Runtime {
             }
         }
         *self = Self {
+            library_home: self.library_home.clone(),
+            private_first: self.private_first,
             base: base.to_owned(),
             index,
             items,
@@ -553,12 +580,113 @@ impl Runtime {
         );
         Ok(h)
     }
+    fn trial(
+        &self,
+        item: &Ref,
+        space: &str,
+        p: dj_studio::processing::Policy,
+        model: &dyn Model,
+    ) -> Result<String> {
+        ensure!(
+            self.job.is_none()
+                && p.recipe == Some(dj_studio::processing::Recipe::Conversation)
+                && !space.contains('/'),
+            "请选择会话提炼模板，等待当前操作结束"
+        );
+        let h = self.current(item, false)?;
+        let db = rusqlite::Connection::open_with_flags(
+            self.library_home.join("knowledge.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        ensure!(
+            super::processing::policy(&db, space)?.rev == p.rev,
+            "策略已变化，请刷新"
+        );
+        let restricted = self.private_first
+            || db
+                .query_row(
+                    "SELECT private FROM record_spaces WHERE name=?",
+                    [space],
+                    |r| r.get::<_, bool>(0),
+                )
+                .context("空间已删除，请刷新")?;
+        let mut m = privacy::prepare(&self.sources[&item.key], &self.index.salt, false)?;
+        m.evidence
+            .retain(|e| matches!(e.role.as_str(), "user" | "assistant"));
+        let history = History::load(&self.base, item)?;
+        let first = if history
+            .target
+            .as_ref()
+            .is_some_and(|(s, rev)| s == space && *rev == p.rev)
+            && h.processed != item.revision
+            && !history.docs
+            && history.ids.len() < m.evidence.len()
+            && history.ids.iter().zip(&m.evidence).all(|(a, b)| *a == b.id)
+        {
+            history.ids.len()
+        } else {
+            0
+        };
+        let n = m.evidence.len() - first;
+        let blocked = if n == 0 {
+            Some("没有可用的用户或助手消息")
+        } else if restricted || m.restricted {
+            Some("私密或敏感内容，仅允许本地解析")
+        } else if !p.ask_ai {
+            Some("策略已关闭 AI")
+        } else if model.config().is_none() {
+            Some("知识库 AI 已关闭或未配置模型")
+        } else {
+            None
+        };
+        let mode = if let Some(reason) = blocked {
+            let eligible = claims::local(&m, first)
+                .iter()
+                .filter(|c| claims::has_support(c) && claims::numbers_supported(c))
+                .count();
+            format!("本地解析 · 预计 {eligible} 条可核实建议 · 提炼请求 0 次 · {reason}")
+        } else {
+            let parts = claims::Workflow::new(&m, first).progress.parts;
+            if parts == 0 {
+                "未选出可外发片段 · 提炼请求 0 次".to_owned()
+            } else {
+                format!("手动确认后使用模型 · 预计提炼请求 {parts} 次，合并与复核次数取决于候选")
+            }
+        };
+        Ok(format!(
+            "会话试跑 · {space} · {} · 预计 {n} 段 · {mode} · 实际请求 0 次，未保存",
+            h.task.title.chars().take(36).collect::<String>()
+        ))
+    }
+    fn check_target(&self, space: &str, rev: i64, external: bool) -> Result<bool> {
+        use dj_studio::processing::{may_send, Recipe, Trigger};
+        ensure!(
+            !space.is_empty() && !space.contains('/') && !self.library_home.as_os_str().is_empty(),
+            "请选择会话提炼空间"
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            self.library_home.join("knowledge.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let p = super::processing::policy(&db, space)?;
+        ensure!(
+            p.recipe == Some(Recipe::Conversation) && p.rev == rev,
+            "会话策略已变更，请刷新后重新确认"
+        );
+        let restricted = self.private_first || super::processing::private_space(&db, space)?;
+        ensure!(
+            !external || may_send(Trigger::Manual, p.ask_ai, true, true, restricted),
+            "该空间仅允许本地解析"
+        );
+        Ok(restricted)
+    }
     fn start(
         &self,
         id: Ref,
         mode: Mode,
         docs: bool,
         consent: Option<String>,
+        target: Option<(String, i64)>,
         model: &dyn Model,
         kb: &mut Knowledge,
     ) -> Result<Analysis> {
@@ -580,16 +708,39 @@ impl Runtime {
                 "核对已入库知识时需人工审核"
             )
         }
-        let material = privacy::prepare(&self.sources[&id.key], &self.index.salt, docs)?;
+        let mut material = privacy::prepare(&self.sources[&id.key], &self.index.salt, docs)?;
         let mut history = History::load(&self.base, &id)?;
-        if publication::suspend_affected(&mut history, &material, kb)? {
+        if let Some((space, rev)) = &target {
+            ensure!(
+                matches!(mode, Mode::Manual | Mode::Local) && !docs,
+                "会话提炼需要人工核实"
+            );
+            material.restricted |= self.check_target(space, *rev, mode == Mode::Manual)?;
+        }
+        // Compare against the entire source before excluding tool messages.
+        // A disagreement needs review, but deleted evidence must be withdrawn.
+        let manual_review = target.is_some() || history.target.is_some();
+        if publication::suspend_affected(&mut history, &material, kb, manual_review)? {
             history.save(&self.base, &id)?;
+        }
+        if let Some((space, _)) = &target {
+            material
+                .evidence
+                .retain(|e| matches!(e.role.as_str(), "user" | "assistant"));
+            ensure!(
+                !material.evidence.is_empty(),
+                "没有可供提炼的用户或助手消息"
+            );
+            material.warnings.push(format!(
+                "会话提炼 · {space} · 仅审核勾选的结论，普通知识仍需审核发布"
+            ));
         }
         ensure!(
             mode == Mode::Local || !material.restricted,
             "检测到敏感或私密内容，请使用本地解析"
         );
-        let append = h.processed != id.revision
+        let append = history.target == target
+            && h.processed != id.revision
             && !docs
             && !history.docs
             && !history.ids.is_empty()
@@ -599,6 +750,7 @@ impl Runtime {
                 .iter()
                 .zip(&material.evidence)
                 .all(|(a, b)| a == &b.id);
+        history.target = target;
         let start = if append { history.ids.len() } else { 0 };
         let mut pending = if append && !history.done && history.mode != Mode::Summary {
             history.review.claims.clone()
@@ -667,6 +819,29 @@ impl Runtime {
                     .iter()
                     .any(|p| p.claim.id == c.id && !p.withdrawn)
             })
+        }
+        if history.target.is_some() {
+            for c in &mut candidates {
+                if !claims::has_support(c)
+                    || !claims::numbers_supported(c)
+                    || !c.evidence.iter().any(|e| e.role == "user")
+                {
+                    c.blocked = "证据不足或仅为助手建议，请核对原会话".into();
+                }
+                for e in &c.evidence {
+                    if let Some(i) = material.evidence.iter().position(|m| m.id == e.id) {
+                        c.notes.push(format!(
+                            "{} · 第 {} 条片段",
+                            if e.role == "user" {
+                                "用户请求"
+                            } else {
+                                "助手建议"
+                            },
+                            i + 1
+                        ));
+                    }
+                }
+            }
         }
         let previous = self.items[&item.key].processed;
         let mut task = self.items[&item.key].task.clone();
@@ -801,6 +976,12 @@ impl Runtime {
         model: &mut dyn Model,
         op: Op,
     ) -> Result<View> {
+        if matches!(op, Op::TryDistill { .. }) {
+            ensure!(
+                self.base == base && !self.library_home.as_os_str().is_empty(),
+                "请重新扫描会话"
+            );
+        }
         let fresh = self.load(base)?;
         if let Op::More(nonce) = op {
             let (_, rows, view) = self
@@ -856,6 +1037,11 @@ impl Runtime {
                             a.token.is_some() && a.token == model.config().map(|x| x.1),
                             "模型配置已变化，请重新确认"
                         );
+                        if let Some((space, rev)) = &a.history.target {
+                            self.check_target(space, *rev, true)?;
+                            self.verify(&a.item, a.docs, &a.material.hash)?;
+                            crate::progress::check()?;
+                        }
                         if a.verified {
                             self.finish(*a, kb)?;
                             notice = "模型解析完成".into()
@@ -891,6 +1077,32 @@ impl Runtime {
                     }
                     self.save(Some(&id))?;
                 }
+                Op::TryDistill {
+                    item,
+                    space,
+                    policy,
+                    ..
+                } => {
+                    notice = self.trial(&item, &space, policy, model)?;
+                }
+                Op::Distill {
+                    token: _,
+                    item,
+                    space,
+                    rev,
+                    mode,
+                    consent,
+                } => {
+                    analyzing = Some(item.clone());
+                    let a =
+                        self.start(item, mode, false, consent, Some((space, rev)), model, kb)?;
+                    if mode == Mode::Local {
+                        self.finish(a, kb)?;
+                        notice = "会话提炼完成，请核对原文证据".into()
+                    } else {
+                        self.job = Some(Job::Analyze(Box::new(a)))
+                    }
+                }
                 Op::Parse {
                     item,
                     mode,
@@ -898,7 +1110,7 @@ impl Runtime {
                     consent,
                 } => {
                     analyzing = Some(item.clone());
-                    let a = self.start(item, mode, docs, consent, model, kb)?;
+                    let a = self.start(item, mode, docs, consent, None, model, kb)?;
                     if mode == Mode::Local {
                         self.finish(a, kb)?;
                         notice = "本地解析完成，请核对结论".into()

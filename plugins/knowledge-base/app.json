@@ -2,8 +2,8 @@
   "api": 3,
   "id": "knowledge-base",
   "title": "知识库",
-  "version": "2.10.1",
-  "summary": "管理资料、来源与 AI 会话。支持收录预览、审核、检索、问答和 Windows 右键收录。",
+  "version": "2.11.2",
+  "summary": "按空间管理资料、来源与 AI 会话。支持处理策略、解析试跑、审核、原文定位、语义索引补建和 Windows 右键收录。",
   "order": 1,
   "background": true,
   "runtime": {
@@ -18,6 +18,9 @@
     "收录",
     "资料库",
     "索引",
+    "处理策略",
+    "文档试跑",
+    "语义检索",
     "搜索"
   ],
   "actions": [

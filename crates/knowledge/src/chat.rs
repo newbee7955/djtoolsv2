@@ -53,15 +53,19 @@ fn citations(db: &Connection, seq: i64) -> Result<Vec<Citation>> {
     Ok(rows)
 }
 
-fn history(db: &Connection, id: i64) -> Result<Chat> {
-    history_at(db, id, 0, false)
-}
-pub(super) fn history_at(db: &Connection, id: i64, offset: usize, local: bool) -> Result<Chat> {
+type Positions = Vec<Vec<Option<(usize, usize)>>>;
+pub(super) fn history_at(
+    db: &Connection,
+    id: i64,
+    offset: usize,
+    local: bool,
+) -> Result<(Chat, Positions)> {
     ensure!(
         db.prepare("SELECT 1 FROM chats WHERE id=?")?.exists([id])?,
         "会话不存在"
     );
     let mut turns = Vec::new();
+    let mut positions = Vec::new();
     let source = if local {
         "local_turns"
     } else {
@@ -73,15 +77,19 @@ pub(super) fn history_at(db: &Connection, id: i64, offset: usize, local: bool) -
     ))?;
     let mut rows = stmt.query(params![id, offset])?;
     while let Some(r) = rows.next()? {
+        let seq = r.get(0)?;
+        let refs = citations(db, seq)?;
+        positions.push(anchors(db, seq, &refs)?);
         turns.push(Turn {
             retired: r.get(4)?,
             question: r.get(1)?,
             answer: r.get(2)?,
             created_at: r.get(3)?,
-            citations: citations(db, r.get(0)?)?,
+            citations: refs,
         });
     }
     turns.reverse();
+    positions.reverse();
     let mut lines = db
         .prepare(&format!(
             "SELECT substr(question,1,42)||' → '||substr(answer,1,80)
@@ -90,90 +98,195 @@ pub(super) fn history_at(db: &Connection, id: i64, offset: usize, local: bool) -
         .query_map(params![id, offset + 3], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     lines.reverse();
-    Ok(Chat {
-        id,
-        turns,
-        summary: lines.join("\n"),
-    })
+    Ok((
+        Chat {
+            id,
+            turns,
+            summary: lines.join("\n"),
+        },
+        positions,
+    ))
 }
 
 pub fn view(db: &Connection, id: i64) -> Result<View> {
+    page(db, id, 0, false)
+}
+
+pub(super) fn page(db: &Connection, id: i64, offset: usize, local: bool) -> Result<View> {
+    let (chat, positions) = history_at(db, id, offset, local)?;
     Ok(View {
-        chat: Some(history(db, id)?),
+        chat: Some(chat),
+        positions,
         conversations: list(db)?,
+        offset,
         ..Default::default()
     })
+}
+
+fn anchors(db: &Connection, seq: i64, refs: &[Citation]) -> Result<Vec<Option<(usize, usize)>>> {
+    let mut stmt=db.prepare("SELECT p.ordinal,p.id,p.version,p.lo,p.hi,r.body,p.revision_digest=r.digest
+        FROM kb_citation_pos p JOIN revisions r ON r.id=p.id AND r.version=p.version WHERE p.turn=? ORDER BY p.ordinal")?;
+    let mut out = vec![None; refs.len()];
+    let mut rows = stmt.query([seq])?;
+    while let Some(r) = rows.next()? {
+        let n = r.get::<_, usize>(0)?;
+        let Some(c) = refs.get(n.wrapping_sub(1)) else {
+            continue;
+        };
+        let pos = (r.get(3)?, r.get(4)?);
+        let valid = c.id == r.get::<_, i64>(1)?
+            && c.version == r.get::<_, i64>(2)?
+            && r.get::<_, bool>(6)?
+            && locate(r.get_ref(5)?.as_str()?, Some(pos), &c.excerpt).is_some();
+        // A known damaged anchor must never fall back to an unpositioned search.
+        out[n - 1] = Some(if valid { pos } else { (0, 0) });
+    }
+    Ok(out)
+}
+
+/// Model history must pass the same provenance checks as fresh citations.
+pub(super) fn reusable(db: &Connection, seq: i64) -> Result<bool> {
+    let refs = citations(db, seq)?;
+    let positions = anchors(db, seq, &refs)?;
+    Ok(!refs.is_empty()
+        && refs
+            .iter()
+            .zip(positions)
+            .all(|(c, p)| evidence::verify(db, c, p, &Facets::default()).is_ok()))
+}
+
+impl Knowledge {
+    /// A request to continue without any new subject has no independent search terms.
+    pub fn is_continuation(question: &str) -> bool {
+        let plain = question
+            .trim()
+            .trim_end_matches(['?', '？', '。', '!', '！', '.'])
+            .trim();
+        matches!(
+            plain
+                .strip_prefix('请')
+                .unwrap_or(plain)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "继续" | "继续说" | "接着说" | "然后呢" | "还有呢" | "再说说" | "more" | "continue"
+        )
+    }
 }
 
 fn evidence(
     db: &Connection,
     question: &str,
-    history: Option<&Chat>,
+    history: Option<&(Chat, Positions)>,
     vector: Option<(&str, &[f32])>,
     scope: &Facets,
-) -> Result<Vec<Citation>> {
-    let retrieve = |text: &str| {
-        if !scope.empty() {
-            scope::find(db, text, 0, 4, vector, scope)
-        } else {
-            match vector {
-                Some((key, embedding)) => vector::hybrid(db, key, text, embedding, 4),
-                None => search::retrieve(db, text, 0, 4),
-            }
-        }
+) -> Result<(evidence::Sources, String, bool)> {
+    let retrieve = |text: &str| scope::find(db, text, 0, 4, vector, scope);
+    let continuation = history.is_some() && Knowledge::is_continuation(question);
+    let mut page = if continuation {
+        View::default()
+    } else {
+        retrieve(question)?
     };
-    let mut hits = retrieve(question)?.cards;
-    let followup = [
-        "继续",
-        "然后",
-        "再说",
-        "这个",
-        "它",
-        "上述",
-        "前面",
-        "接着",
-        "还有",
-        "刚才",
-        "that",
-        "more",
-        "what about",
-    ]
-    .iter()
-    .any(|s| question.to_lowercase().contains(s));
-    if let Some(chat) = history.filter(|_| followup) {
-        if let Some(t) = chat.turns.iter().rev().find(|t| !t.citations.is_empty()) {
-            if hits.is_empty() {
-                let refs = t
-                    .citations
-                    .iter()
-                    .filter(|c| {
-                        scope.empty()
-                            || store::eligible_card(db, c.id, c.version, false)
-                                .is_ok_and(|card| scope.accepts(&card))
-                    })
-                    .cloned()
-                    .collect();
-                return Ok(refs);
+    let followup = continuation
+        || [
+            "继续",
+            "然后",
+            "再说",
+            "这个",
+            "它",
+            "上述",
+            "前面",
+            "接着",
+            "还有",
+            "刚才",
+            "that",
+            "more",
+            "what about",
+        ]
+        .iter()
+        .any(|s| question.to_lowercase().contains(s));
+
+    if let Some((chat, anchors)) = history.filter(|_| followup && !page.exact) {
+        // An inactive last turn is absent from model history. Never substitute
+        // the preceding active turn for an explicit "continue" request.
+        if continuation
+            && !db
+                .prepare(
+                    "SELECT 1 FROM active_turns WHERE seq=(SELECT max(seq) FROM turns WHERE chat=?)
+              AND EXISTS(SELECT 1 FROM citations WHERE turn=seq)",
+                )?
+                .exists([chat.id])?
+        {
+            return Ok((
+                (vec![], vec![]),
+                "上一轮没有可继续使用的依据，请重新提问".into(),
+                false,
+            ));
+        }
+        if let Some((t, positions_for_turn)) = chat
+            .turns
+            .iter()
+            .zip(anchors)
+            .next_back()
+            .filter(|(t, _)| !t.citations.is_empty())
+        {
+            let checked = t
+                .citations
+                .iter()
+                .zip(positions_for_turn)
+                .map(|(c, pos)| evidence::verify(db, c, *pos, scope))
+                .collect::<Result<Vec<_>>>();
+            let Ok(checked) = checked else {
+                return Ok((
+                    (vec![], vec![]),
+                    "此前的依据已失效或不在当前范围，请重新检索".into(),
+                    false,
+                ));
+            };
+            if page.cards.is_empty() {
+                return Ok((
+                    (
+                        t.citations.iter().take(6).cloned().collect(),
+                        checked.into_iter().take(6).collect(),
+                    ),
+                    String::new(),
+                    false,
+                ));
             }
             let related = retrieve(&format!("{question} {}", t.question))?;
             if !related.cards.is_empty() {
-                hits = related.cards;
+                page = related
             }
-        } else if hits.is_empty() && !chat.summary.is_empty() {
-            hits = retrieve(&chat.summary)?.cards;
         }
     }
-    Ok(hits
-        .into_iter()
-        .map(|c| Citation {
-            id: c.id,
-            version: c.version,
-            title: c.title,
-            excerpt: c.summary,
-        })
-        .collect())
+    if page.exact && page.total != 1 {
+        return Ok(((vec![], vec![]), page.notice, true));
+    }
+    let keys = page
+        .cards
+        .iter()
+        .map(|c| (c.id, c.version))
+        .collect::<Vec<_>>();
+    let sources = evidence::excerpts(db, &keys, &page.hits, scope, false, 6, false)?;
+    if sources.0.is_empty() && !keys.is_empty() {
+        page.notice = "没有可核对的原文".into()
+    }
+    Ok((sources, page.notice, page.exact))
 }
 
+fn local(refs: &[Citation]) -> String {
+    refs.iter()
+        .enumerate()
+        .map(|(i, c)| format!("[{}] {}", i + 1, c.excerpt))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+pub fn validate_numbers(t: &mut Turn) {
+    if t.source_indices().is_none() {
+        t.answer = format!("引用编号无效，已展示原文摘录\n\n{}", local(&t.citations));
+    }
+}
 pub fn ask(
     db: &Connection,
     conversation: Option<i64>,
@@ -205,15 +318,20 @@ pub(super) fn ask_in(
         !question.is_empty() && question.len() <= 4096,
         "请输入 4096 字节以内的问题"
     );
-    let previous = conversation.map(|id| history(db, id)).transpose()?;
-    let refs = evidence(
+    let previous = conversation
+        .map(|id| history_at(db, id, 0, false))
+        .transpose()?;
+    let ((refs, positions), notice, exact) = evidence(
         db,
         retrieval.unwrap_or(question),
         previous.as_ref(),
         vector,
         scope,
     )?;
-    let answer = if refs.is_empty() {
+    let generated = model.is_some() && !refs.is_empty();
+    let answer = if refs.is_empty() && !notice.is_empty() {
+        notice.clone()
+    } else if refs.is_empty() {
         "未找到可用的已发布资料。请补充关键词或先审核发布资料。".into()
     } else if let Some(model) = model {
         ensure!(
@@ -237,13 +355,29 @@ pub(super) fn ask_in(
         );
         answer
     } else {
-        refs.iter()
-            .enumerate()
-            .map(|(i, c)| format!("[{}] {}", i + 1, c.excerpt))
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        local(&refs)
     };
-    save(db, conversation, question, &answer, refs)
+    let mut t = Turn {
+        retired: false,
+        created_at: 0,
+        question: question.into(),
+        answer,
+        citations: refs,
+    };
+    if generated {
+        validate_numbers(&mut t)
+    }
+    let mut v = save(
+        db,
+        conversation,
+        question,
+        &t.answer,
+        t.citations,
+        positions,
+    )?;
+    v.exact = exact;
+    v.notice = notice;
+    Ok(v)
 }
 pub(super) fn save(
     db: &Connection,
@@ -251,6 +385,7 @@ pub(super) fn save(
     question: &str,
     answer: &str,
     refs: Vec<Citation>,
+    positions: Vec<(usize, usize)>,
 ) -> Result<View> {
     let id = if let Some(id) = conversation {
         db.execute("UPDATE chats SET updated_at=unixepoch() WHERE id=?", [id])?;
@@ -265,11 +400,19 @@ pub(super) fn save(
         params![id, question, answer],
     )?;
     let seq = db.last_insert_rowid();
-    for c in refs {
+    ensure!(refs.len() == positions.len(), "引用位置不完整");
+    for (i, (c, (lo, hi))) in refs.into_iter().zip(positions).enumerate() {
+        db.execute(
+            "INSERT INTO kb_citation_pos(turn,ordinal,id,version,revision_digest,lo,hi)
+            SELECT ?1,?2,id,version,digest,?3,?4 FROM revisions WHERE id=?5 AND version=?6",
+            params![seq, i + 1, lo, hi, c.id, c.version],
+        )?;
         db.execute(
             "INSERT INTO citations(turn,id,version,excerpt) VALUES(?,?,?,?)",
             params![seq, c.id, c.version, c.excerpt],
         )?;
     }
-    view(db, id)
+    // The desktop appends older local_turns by the number already displayed.
+    // Model context and the public Chat operation still use active_turns only.
+    page(db, id, 0, true)
 }

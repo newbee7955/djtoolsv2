@@ -154,41 +154,58 @@ impl Desktop {
                 .child(inner.child(question_box).child(answer_card))
                 .into_any_element();
         }
-        let mut cites = row().flex_wrap().gap_1().w_full();
+        let cited = turn.source_indices();
+        if !turn.citations.is_empty() && !transient {
+            if cited.is_none() {
+                answer_card = answer_card.child(hint("旧回答含无效引用编号，请核对原文"));
+            } else if cited.as_ref().is_some_and(Vec::is_empty) {
+                answer_card = answer_card.child(hint("回答未标注引用 · 下列资料仅供核对"));
+            }
+        }
+        let mut cites = col().gap_1().w_full();
         for (j, c) in turn.citations.iter().enumerate() {
             let (id, version) = (c.id, c.version);
-            cites = cites.child(small(
+            let primary = transient || cited.as_ref().is_some_and(|list| list.contains(&j));
+            let position = self
+                .desk
+                .lib
+                .positions
+                .get(i)
+                .and_then(|v| v.get(j))
+                .copied()
+                .flatten();
+            let mut source = row().flex_wrap().gap_1();
+            if !transient {
+                source = source.child(hint(if primary {
+                    "回答引用"
+                } else {
+                    "其他参考"
+                }));
+            }
+            let excerpt = c.excerpt.clone();
+            source = source.child(small(
                 cx,
                 format!("ref{i}-{j}"),
-                format!("[{}] {}", j + 1, short(&c.title, 20)),
-                true,
+                format!(
+                    "{}[{}] {}",
+                    if transient { "" } else { "定位 " },
+                    j + 1,
+                    short(&c.title, 20)
+                ),
+                primary,
                 move |s, _, cx| {
+                    if !transient {
+                        return s.show_evidence(id, version, excerpt.clone(), position, cx);
+                    }
                     s.desk.return_to = Page::Ask;
                     s.request(
-                        Op::Knowledge(if transient {
-                            K::Version { id, version }
-                        } else {
-                            K::Citation { id, version }
-                        }),
+                        Op::Knowledge(K::Version { id, version }),
                         Some(Page::Article),
                         cx,
                     )
                 },
             ));
-            if !transient {
-                let excerpt = c.excerpt.clone();
-                cites = cites.child(small(
-                    cx,
-                    format!("locate-{i}-{j}"),
-                    format!("定位 [{}]", j + 1),
-                    false,
-                    move |s, _, cx| {
-                        s.desk.filters_panel.focal = Some((id, version, excerpt.clone()));
-                        s.desk.return_to = Page::Ask;
-                        s.request(Op::Knowledge(K::Open { id }), Some(Page::Article), cx);
-                    },
-                ));
-            }
+            cites = cites.child(source);
         }
         let text = turn.visible_answer();
         let question = turn.question.clone();
@@ -239,12 +256,34 @@ impl Desktop {
                     "可能冲突 · 旧《{}》与新《{}》 · {}",
                     old.title, new.title, reason
                 );
-                let prompt = format!(
-                    "确认《{}》取代《{}》？旧资料将暂停使用，相关问答引用失效。",
-                    new.title, old.title
-                );
                 inner = inner.child(
                     banner(BadgeTone::Warning, heading)
+                        .child(small(
+                            cx,
+                            format!("note-disagreement-{i}-{a}-{b}"),
+                            "记录分歧",
+                            false,
+                            move |s, _, cx| {
+                                s.confirm(
+                                    "将两份资料标记为待核对？两份资料的当前使用状态保持不变。",
+                                    cx,
+                                    move |s, _, cx| {
+                                        s.request(
+                                            Op::Records(Box::new(R::Apply {
+                                                query: Query {
+                                                    mode: Mode::Topic(older.0),
+                                                    ..Default::default()
+                                                },
+                                                selected: vec![newer, older],
+                                                edit: Edit::NoteDisagreement,
+                                            })),
+                                            Some(Page::Records),
+                                            cx,
+                                        )
+                                    },
+                                )
+                            },
+                        ))
                         .child(small(
                             cx,
                             format!("evolution-{i}-{a}-{b}"),
@@ -267,20 +306,18 @@ impl Desktop {
                             "标记过时",
                             false,
                             move |s, _, cx| {
-                                s.confirm(prompt.clone(), cx, move |s, _, cx| {
-                                    s.request(
-                                        Op::Records(Box::new(R::Apply {
-                                            query: Query {
-                                                mode: Mode::Topic(older.0),
-                                                ..Default::default()
-                                            },
-                                            selected: vec![newer, older],
-                                            edit: Edit::Link(Relation::Replaces),
-                                        })),
-                                        Some(Page::Records),
-                                        cx,
-                                    )
-                                })
+                                s.request(
+                                    Op::Records(Box::new(R::Apply {
+                                        query: Query {
+                                            mode: Mode::Topic(older.0),
+                                            ..Default::default()
+                                        },
+                                        selected: vec![newer, older],
+                                        edit: Edit::Link(Relation::Replaces),
+                                    })),
+                                    Some(Page::Records),
+                                    cx,
+                                )
                             },
                         )),
                 );
@@ -591,7 +628,10 @@ impl Desktop {
                                                         .to_string()
                                                 })
                                         } else if d.options.semantic {
-                                            format!("原文摘录 · 混合检索使用 {}", self.vector_label())
+                                            format!(
+                                                "原文摘录 · 混合检索使用 {}",
+                                                self.vector_label()
+                                            )
                                         } else {
                                             "在本机检索并摘录原文，点击引用可核对来源。".to_string()
                                         })

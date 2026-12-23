@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -76,7 +77,7 @@ fn source_hash(d: &Draft) -> Result<Vec<u8>> {
     .to_vec())
 }
 
-fn revision(db: &Connection, id: i64, d: &Draft, event: &str) -> Result<()> {
+fn revision(db: &Connection, id: i64, d: &Draft, event: &str, info: &RevisionInfo) -> Result<()> {
     let version: i64 = db.query_row(
         "SELECT coalesce(max(version),0)+1 FROM revisions WHERE id=?",
         [id],
@@ -93,6 +94,7 @@ fn revision(db: &Connection, id: i64, d: &Draft, event: &str) -> Result<()> {
             paused=paused OR (?3 AND published IS NOT NULL) WHERE id=?1",
         params![id, version, d.private || secret],
     )?;
+    info.save(db, id, version, &d.body)?;
     record(db, id, event)?;
     if d.private || secret {
         chat::revoke(db, id)?;
@@ -105,39 +107,65 @@ fn duplicate(db: &Connection, d: &Draft) -> Result<Option<i64>> {
         [fingerprint(d)],|r|r.get(0)).optional()?)
 }
 
-fn insert(db: &Connection, d: &Draft, source: &str, key: Option<&str>) -> Result<i64> {
+fn insert(
+    db: &Connection,
+    d: &Draft,
+    source: &str,
+    key: Option<&str>,
+    info: &RevisionInfo,
+) -> Result<i64> {
     let id = new_id(db)?;
     db.execute(
         "INSERT INTO entries(id,source,reference,source_key,source_hash,private) VALUES(?,?,?,?,?,?)",
         params![id,source,d.reference,key,source_hash(d)?,d.private],
     )?;
-    revision(db, id, d, "收录待审")?;
+    revision(db, id, d, "收录待审", info)?;
     Ok(id)
 }
 
 pub fn capture(db: &Connection, d: Draft) -> Result<View> {
+    capture_info(db, d, RevisionInfo::default())
+}
+fn capture_info(db: &Connection, d: Draft, info: RevisionInfo) -> Result<View> {
     let d = normalize(d)?;
     if let Some(id) = duplicate(db, &d)? {
         let mut v = store::detail(db, id, None)?;
         v.notice = "相同正文已存在，已打开原资料".into();
         return Ok(v);
     }
-    let id = insert(db, &d, "手动收录", None)?;
+    let id = insert(db, &d, "手动收录", None, &info)?;
     store::detail(db, id, None)
 }
 
 pub fn sync(db: &Connection, source: &str, items: Vec<Draft>) -> Result<View> {
+    sync_info(
+        db,
+        source,
+        items
+            .into_iter()
+            .map(|d| (d, RevisionInfo::default()))
+            .collect(),
+    )
+}
+fn sync_info(db: &Connection, source: &str, items: Vec<(Draft, RevisionInfo)>) -> Result<View> {
     let source = label(source, 256)?;
     ensure!(!source.is_empty(), "请指定来源名称");
     ensure!(
         (1..=MAX_ITEMS).contains(&items.len())
-            && items.iter().map(|d| d.body.len()).sum::<usize>() <= MAX_BATCH_BYTES,
+            && items.iter().map(|(d, _)| d.body.len()).sum::<usize>() <= MAX_BATCH_BYTES,
         "请每次选择 1 至 200 项，正文总量不超过 3 MiB"
     );
     let mut stats = SyncStats::default();
     let mut seen = HashSet::new();
-    for d in items {
+    for (d, mut info) in items {
         let mut d = normalize(d)?;
+        if source == "本地引用" {
+            info.source_kind = "link".into();
+            info.raw_start = 0;
+        }
+        if issue::jira(&source) && info.issue_key.is_none() {
+            info.issue_key = issue::legacy(&d.title, &d.category)
+        }
         ensure!(!d.reference.is_empty(), "每个来源项目都需要相对引用");
         let key = format!("{source}\n{}", d.reference).to_lowercase();
         ensure!(seen.insert(key.clone()), "同一批次包含重复引用");
@@ -190,7 +218,7 @@ pub fn sync(db: &Connection, source: &str, items: Vec<Draft>) -> Result<View> {
                 stats.unchanged += 1;
                 continue;
             }
-            revision(db, id, &d, "来源更新待审")?;
+            revision(db, id, &d, "来源更新待审", &info)?;
             db.execute(
                 "UPDATE entries SET source_hash=?2 WHERE id=?1",
                 params![id, incoming],
@@ -199,7 +227,7 @@ pub fn sync(db: &Connection, source: &str, items: Vec<Draft>) -> Result<View> {
         } else if duplicate(db, &d)?.is_some() {
             stats.skipped += 1;
         } else {
-            insert(db, &d, &source, Some(&key))?;
+            insert(db, &d, &source, Some(&key), &info)?;
             stats.added += 1;
         }
     }
@@ -212,13 +240,136 @@ pub fn sync(db: &Connection, source: &str, items: Vec<Draft>) -> Result<View> {
     Ok(view)
 }
 
-pub fn edit(db: &Connection, id: i64, d: Draft) -> Result<View> {
+pub(super) enum EditKind {
+    Owner,
+    Metadata,
+    Classify(usize),
+    Restore(i64),
+    Append,
+}
+
+// Only a deliberate owner edit can recover an exact surviving portion of a
+// legacy import. Metadata edits and restores may have copied the same body
+// without the old classifier's prefix. Never infer that prefix from a heading.
+fn confirmed_legacy_body(db: &Connection, base: &Card, edited: &str) -> Result<bool> {
+    if edited.contains("## 图片说明（AI 生成，请复核）") {
+        return Ok(false);
+    }
+    let offset = if db.table_exists(None, "record_generated")? {
+        db.query_row(
+            "SELECT g.prefix FROM record_generated g JOIN revisions r USING(id,version)
+             WHERE g.id=?1 AND g.version<=?2 AND r.body=?3 ORDER BY g.version DESC LIMIT 1",
+            params![base.id, base.version, base.body],
+            |r| r.get::<_, usize>(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let Some(previous) = base.body.get(offset.unwrap_or(0)..) else {
+        return Ok(false);
+    };
+    if base.source == "本地文件" {
+        if let Some((ocr, _)) = previous.split_once("\n\n## 图片说明（AI 生成，请复核）\n")
+        {
+            return Ok(!ocr.trim().is_empty() && ocr.trim() == edited.trim());
+        }
+    }
+    // Removing the heading alone still leaves the generated paragraph.
+    Ok(previous
+        .trim_start()
+        .strip_prefix("## AI 摘要\n")
+        .and_then(|body| body.strip_suffix(edited))
+        .is_some_and(|removed| removed.ends_with("\n\n") && !removed.trim().is_empty()))
+}
+
+/// Only a direct owner edit may confirm replacement of an unmarked legacy
+/// prefix. Metadata operations and restores must not implicitly confirm it.
+pub fn owner_edit(db: &Connection, id: i64, d: Draft) -> Result<View> {
+    revise(db, id, d, EditKind::Owner)
+}
+pub(super) fn revise(db: &Connection, id: i64, d: Draft, kind: EditKind) -> Result<View> {
     let mut d = normalize(d)?;
     let current = store::owner(db, id, None)?;
     ensure!(!current.archived && !current.trashed, "请先恢复资料");
     d.private |= current.private;
-    revision(db, id, &d, "编辑待审")?;
-    db.execute("UPDATE entries SET modified=1 WHERE id=?", [id])?;
+    let base = match kind {
+        EditKind::Restore(v) => store::owner(db, id, Some(v))?,
+        _ => current,
+    };
+    let mut info = RevisionInfo::for_edit(db, &base)?;
+    match kind {
+        EditKind::Metadata | EditKind::Restore(_) => {
+            ensure!(base.body == d.body, "资料原文已变化");
+        }
+        EditKind::Classify(offset) => {
+            let old = evidence::raw_start(db, &base)?.context("无法核对归类原文")?;
+            ensure!(
+                offset > 0 && d.body.get(offset..) == base.body.get(old..),
+                "归类原文已变化"
+            );
+            ensure!(
+                info.segments
+                    .iter()
+                    .all(|s| base.body.get(s.range.clone()).is_some()),
+                "原分段已失效"
+            );
+            // The old template may be replaced by a different length prefix.
+            // Only carry coordinates still inside the verified raw suffix.
+            info.segments.retain_mut(|s| {
+                if s.range.end <= old {
+                    return false;
+                }
+                s.range = offset + s.range.start.saturating_sub(old)..offset + (s.range.end - old);
+                true
+            });
+            info.source_kind = "mixed".into();
+            info.raw_start = offset;
+        }
+        EditKind::Append => {
+            ensure!(
+                d.body.starts_with(&base.body) && evidence::raw_start(db, &base)?.is_some(),
+                "合并目标缺少可核对的原文"
+            );
+            if !info.segments.is_empty() {
+                let start = base.body.len();
+                info.segments.extend(segments::blocks(
+                    &d.body,
+                    vec![segments::Segment {
+                        range: start..d.body.len(),
+                        label: "合并更新".into(),
+                    }],
+                ));
+            }
+        }
+        EditKind::Owner if base.body != d.body => {
+            info.segments.clear();
+            if info.source_kind != "original" {
+                let original = base.source != "本地引用"
+                    && !d.body.trim_start().starts_with("## AI 摘要")
+                    && match info.source_kind.as_str() {
+                        "mixed" => base.body.get(info.raw_start..) == Some(d.body.as_str()),
+                        "unknown" | "generated" => confirmed_legacy_body(db, &base, &d.body)?,
+                        _ => false,
+                    };
+                info.source_kind = if original { "original" } else { "unknown" }.into();
+                info.raw_start = 0;
+            }
+        }
+        EditKind::Owner => (),
+    }
+    revision(db, id, &d, "编辑待审", &info)?;
+    // The fallback reader in older versions understands this marker. Never
+    // copy a stale offset over the authoritative source kind of the new version.
+    if info.source_kind == "mixed" && db.table_exists(None, "record_generated")? {
+        db.execute(
+            "INSERT INTO record_generated SELECT id,head,?2 FROM entries WHERE id=?1",
+            params![id, info.raw_start],
+        )?;
+    }
+    if !matches!(kind, EditKind::Metadata | EditKind::Classify(_)) {
+        db.execute("UPDATE entries SET modified=1 WHERE id=?", [id])?;
+    }
     store::detail(db, id, None)
 }
 
@@ -317,4 +468,95 @@ pub fn change(db: &Connection, id: i64, action: Action) -> Result<View> {
     let mut v = store::detail(db, id, None)?;
     v.notice = label.into();
     Ok(v)
+}
+
+/// Trusted ingestion metadata. All offsets refer to the normalized revision.
+#[derive(Debug, Clone)]
+pub struct RevisionInfo {
+    pub issue_key: Option<String>,
+    pub raw_start: usize,
+    pub source_kind: String,
+    pub segments: Vec<segments::Segment>,
+}
+impl Default for RevisionInfo {
+    fn default() -> Self {
+        Self {
+            issue_key: None,
+            raw_start: 0,
+            source_kind: "original".into(),
+            segments: vec![],
+        }
+    }
+}
+impl RevisionInfo {
+    fn for_edit(db: &Connection, c: &Card) -> Result<Self> {
+        let mut info=db.query_row("SELECT issue_key,raw_start,source_kind FROM kb_revision_info WHERE id=? AND version=?",[c.id,c.version],|r|Ok(Self{issue_key:r.get(0)?,raw_start:r.get(1)?,source_kind:r.get(2)?,segments:vec![]})).optional()?.unwrap_or_default();
+        if info.issue_key.is_none() && issue::jira(&c.source) {
+            info.issue_key = issue::legacy(&c.title, &c.category);
+        }
+        if info.source_kind == "original" {
+            match evidence::raw_start(db, c)? {
+                None => info.source_kind = "unknown".into(),
+                Some(0) => (),
+                Some(n) => {
+                    info.raw_start = n;
+                    info.source_kind = "mixed".into();
+                }
+            }
+        }
+        info.segments = search::stored_segments(db, c)?;
+        Ok(info)
+    }
+    fn save(&self, db: &Connection, id: i64, v: i64, body: &str) -> Result<()> {
+        ensure!(
+            body.is_char_boundary(self.raw_start)
+                && (self.source_kind == "mixed") == (self.raw_start > 0),
+            "原文位置无效"
+        );
+        let issue = self.issue_key.as_deref().map(str::to_ascii_uppercase);
+        if let Some(key) = &issue {
+            ensure!(issue::valid(key), "工单号无效");
+        }
+        db.execute("INSERT INTO kb_revision_info(id,version,issue_key,raw_start,source_kind) VALUES(?,?,?,?,?)",params![id,v,issue,self.raw_start,self.source_kind])?;
+        let mut stmt=db.prepare("INSERT INTO kb_segments(id,version,rule_rev,ordinal,lo,hi,label) VALUES(?,?,1,?,?,?,?)")?;
+        for (i, s) in self.segments.iter().enumerate() {
+            ensure!(
+                !s.range.is_empty() && body.get(s.range.clone()).is_some(),
+                "分段位置无效"
+            );
+            stmt.execute(params![
+                id,
+                v,
+                i,
+                s.range.start,
+                s.range.end,
+                short(&s.label, 80)
+            ])?;
+        }
+        Ok(())
+    }
+}
+impl Knowledge {
+    pub fn sync_with_info(
+        &mut self,
+        source: &str,
+        items: Vec<(Draft, RevisionInfo)>,
+    ) -> Result<View> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let v = sync_info(&tx, source, items)?;
+        checked(&v)?;
+        tx.commit()?;
+        Ok(v)
+    }
+    pub fn capture_with_info(&mut self, draft: Draft, info: RevisionInfo) -> Result<View> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let v = capture_info(&tx, draft, info)?;
+        checked(&v)?;
+        tx.commit()?;
+        Ok(v)
+    }
 }

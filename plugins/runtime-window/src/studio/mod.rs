@@ -443,6 +443,10 @@ impl Book {
 fn is_cancellable(op: &Op) -> bool {
     match op {
         Op::Digest { .. }
+        | Op::DigestPage { .. }
+        | Op::RelatedText { .. }
+        | Op::CheckCoverage { .. }
+        | Op::FillVectors { .. }
         | Op::AskModel { .. }
         | Op::DownloadModel(_)
         | Op::Rebuild(_)
@@ -464,6 +468,7 @@ fn is_cancellable(op: &Op) -> bool {
         Op::Capture(action) => matches!(
             &**action,
             dj_studio::capture::Op::Scan(_)
+                | dj_studio::capture::Op::Preview { .. }
                 | dj_studio::capture::Op::Process { .. }
                 | dj_studio::capture::Op::ProcessTo { .. }
                 | dj_studio::capture::Op::Retry(_)
@@ -515,8 +520,10 @@ fn busy_label(op: &Op) -> &'static str {
     match op {
         Op::DownloadModel(_) => "正在连接下载本地向量模型…",
         Op::Rebuild(_) => "正在重建向量索引…",
-        Op::AskModel { .. } | Op::Digest { .. } => "正在等待模型响应…",
-        Op::Hybrid { .. } => "正在检索知识库…",
+        Op::AskModel { .. } | Op::Digest { .. } | Op::DigestPage { .. } => "正在等待模型响应…",
+        Op::Hybrid { .. } | Op::RelatedText { .. } => "正在检索知识库…",
+        Op::CheckCoverage { .. } => "正在检查语义索引覆盖情况…",
+        Op::FillVectors { .. } => "正在补建语义索引…",
         Op::Export { .. } | Op::ExportConfig { .. } => "正在导出备份…",
         Op::PreviewConfig { .. } => "正在读取备份清单…",
         Op::RestoreConfig(_) => "正在恢复备份…",
@@ -550,8 +557,10 @@ fn busy_label(op: &Op) -> &'static str {
         },
         Op::Capture(action) => match &**action {
             dj_studio::capture::Op::Scan(_) => "正在扫描待收录文件…",
-            dj_studio::capture::Op::Process { .. }
-            | dj_studio::capture::Op::ProcessTo { .. } => "正在解析并收录文件…",
+            dj_studio::capture::Op::Preview { .. } => "正在本地试跑，未收录资料…",
+            dj_studio::capture::Op::Process { .. } | dj_studio::capture::Op::ProcessTo { .. } => {
+                "正在解析并收录文件…"
+            }
             dj_studio::capture::Op::Retry(_) => "正在重试收录任务…",
             dj_studio::capture::Op::Reindex => "正在重建收录索引…",
             _ => "正在处理…",
@@ -840,7 +849,11 @@ impl Desktop {
             _ => false,
         };
         self.desk.partial.clear();
-        self.desk.digest = None;
+        if !op.keeps_digest() {
+            self.desk.digest = None;
+        }
+        #[cfg(feature = "knowledge")]
+        self.evidence_dispatch(&op);
         self.desk.cancellable = is_cancellable(&op);
         self.desk.busy_percent = None;
         self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
@@ -983,6 +996,8 @@ impl Desktop {
         #[cfg(feature = "knowledge")]
         {
             self.agents_failed();
+            self.evidence_failed();
+            self.cancel_card_refresh();
             self.desk.capture_panel.pending.clear();
         }
         self.desk.partial.clear();
@@ -1015,6 +1030,10 @@ impl Desktop {
         #[cfg(feature = "knowledge")]
         let v = {
             let mut v = v;
+            if self.receive_citation(&mut v) {
+                cx.notify();
+                return;
+            }
             if self.knowledge_append(&mut v, cx) {
                 cx.notify();
                 return;
@@ -1221,6 +1240,12 @@ impl Desktop {
                 self.desk.count = count;
                 self.notice = notice;
             }
+            #[cfg(feature = "knowledge")]
+            Update::VectorPlan(plan) => {
+                self.desk.count = plan.total_valid;
+                self.notice = plan.notice.clone();
+                self.receive_coverage(*plan);
+            }
             Update::Restore { nonce, summary } => {
                 self.ask_user(summary, cx, move |s, yes, _, cx| {
                     s.dispatch(
@@ -1332,7 +1357,6 @@ impl Desktop {
                     self.desk.next = Some(Page::Library)
                 }
                 self.desk.lib = *k;
-                self.locate_citation(w, cx);
             }
             Update::Batch { nonce, summary } => {
                 self.ask_user(

@@ -1,11 +1,12 @@
 use super::*;
 use rusqlite::{params, Row};
 
-const COLUMNS: &str = "e.id,r.version,e.published,r.title,CASE WHEN ?1 THEN r.body ELSE '' END,
+const COLUMNS: &str =
+    "e.id,r.version,e.published,r.title,CASE WHEN ?1 THEN r.body ELSE '' END,
  substr(r.body,1,200),r.category,r.tags,e.source,e.reference,e.review,e.private,e.favorite,
  e.paused,e.archived,e.trashed,e.updated_at";
 
-fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
+pub(super) fn card(r: &Row<'_>) -> rusqlite::Result<Card> {
     Ok(Card {
         id: r.get(0)?,
         version: r.get(1)?,
@@ -73,7 +74,7 @@ pub fn list(db: &Connection, filter: Filter, query: &str, offset: usize) -> Resu
     );
     let query = query.trim();
     if filter == Filter::Search && !query.is_empty() {
-        return search::retrieve(db, query, offset, PAGE_SIZE);
+        return scope::find(db, query, offset, PAGE_SIZE, None, &Facets::default());
     }
     // Owner filters can narrow metadata while browsing. Content search exclusively
     // operates on published, eligible revisions.

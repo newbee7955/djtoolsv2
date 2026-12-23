@@ -447,6 +447,7 @@ impl Studio {
         ai_failed: &mut usize,
     ) -> Result<bool> {
         use std::io::{Seek, SeekFrom};
+        crate::progress::check()?;
         ensure!(
             link.source != "本地引用",
             "仅链接资料请从收录中心重新选择原件"
@@ -491,6 +492,9 @@ impl Studio {
             );
             f.rewind()?;
         }
+        let rule = policy(db, &card.category)?;
+        let document = rule.recipe == Some(Recipe::Document);
+        let mut segments = Vec::new();
         let body = if image {
             crate::studio::capture::ocr_image(&bytes)?
         } else {
@@ -499,14 +503,28 @@ impl Studio {
                 | "jsonl" => ext.as_str(),
                 _ => "txt",
             };
-            let result = self.library.run("extract", "", kind, Some(f));
-            if result.is_err() && matches!(kind, "json" | "jsonl") {
-                self.library
-                    .run("extract", "", "txt", pinned(&link.path)?.pop())?
+            if document {
+                let raw = self
+                    .library
+                    .run("extract", "", &format!("k2:{kind}"), Some(f))?;
+                let (text, parts) = crate::studio::capture::structured(&raw)?;
+                segments = parts;
+                text
             } else {
-                result?
+                let result = self.library.run("extract", "", kind, Some(f));
+                if result.is_err() && matches!(kind, "json" | "jsonl") {
+                    self.library
+                        .run("extract", "", "txt", pinned(&link.path)?.pop())?
+                } else {
+                    result?
+                }
             }
         };
+        crate::progress::check()?;
+        ensure!(
+            policy(db, &card.category)? == rule,
+            "处理策略已变化，请重新确认"
+        );
         ensure!(fingerprint(&link.path)? == before, "原文已变化，需重新扫描");
         if archived {
             crate::studio::capture::archive(&self.kb_path(), &before.1, &ext, &bytes)?;
@@ -530,26 +548,45 @@ impl Studio {
             reference: link.reference.clone(),
             private,
         };
-        if let Some(selection) = approved.filter(|_| !private) {
+        let raw_len = draft.body.len();
+        if let Some(selection) =
+            approved.filter(|_| preferences.ai && !private && (rule.rev == 0 || rule.ask_ai))
+        {
             let blocked: bool = db.query_row(
-                "SELECT modified OR trashed OR archived FROM entries WHERE id=?",
-                [id],
+                "SELECT modified OR private OR paused OR trashed OR archived OR head<>?2 FROM entries WHERE id=?1",
+                [id, card.version],
                 |r| r.get(0),
             )?;
             if !blocked {
                 if jobs::classify(&self.root, self.prefs.proxy()?, &mut draft, selection).is_err() {
                     *ai_failed += 1;
-                } else if draft.body.starts_with("## AI 摘要\n") {
+                } else if draft.body.len() > raw_len {
                     draft.tags.retain(|t| t != "ai:pending");
                 }
             }
         }
+        crate::progress::check()?;
+        ensure!(
+            policy(db, &draft.category)? == rule,
+            "处理策略已变化，请重新确认"
+        );
+        ensure!(fingerprint(&link.path)? == before, "原文已变化，需重新扫描");
+        let mut meta = jobs::info(
+            &draft.body,
+            &Summary::default(),
+            draft.body.len() - raw_len,
+            document && image,
+        );
+        if !segments.is_empty() {
+            for part in &mut segments {
+                part.range.start += meta.raw_start;
+                part.range.end += meta.raw_start;
+            }
+            meta.segments = segments;
+        }
         let stats = self
             .kb
-            .handle(kb::Op::Sync {
-                source: link.source.clone(),
-                items: vec![draft],
-            })?
+            .sync_with_info(&link.source, vec![(draft, meta)])?
             .sync
             .context("无法更新来源")?;
         ensure!(stats.skipped == 0, "已手工编辑或移除，未覆盖本地资料");

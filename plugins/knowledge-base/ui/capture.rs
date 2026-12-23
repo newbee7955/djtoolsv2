@@ -6,10 +6,13 @@ mod clipboard;
 mod floating;
 
 pub(crate) struct Panel {
+    pub(super) policy: super::processing::Form,
+    pub(super) archive: Option<bool>,
     cards: VecDeque<Action>,
     floating: bool,
     incoming_files: bool,
     category: Entity<InputState>,
+    confirmed_nonce: Option<u64>,
     private: bool,
     batch: (String, bool),
     classify: Option<String>,
@@ -19,18 +22,27 @@ pub(crate) struct Panel {
     selected: HashSet<usize>,
     pub(crate) pending: VecDeque<usize>,
     token: u64,
-    archive: Option<bool>,
+
     shot: Option<u32>,
     history_filter: usize,
     history: continuation::Batch,
 }
 impl Panel {
+    pub(super) fn preview_input(&self, cx: &Ctx) -> dj_studio::processing::PreviewInput {
+        dj_studio::processing::PreviewInput {
+            category: self.category.read(cx).value().trim().into(),
+            private: self.private,
+            once: self.policy.once,
+        }
+    }
     pub(crate) fn new(w: &mut Window, cx: &mut Ctx) -> Self {
         Self {
+            policy: Default::default(),
             cards: Default::default(),
             floating: false,
             incoming_files: false,
             category: cx.new(|cx| InputState::new(w, cx).placeholder("空间/分类（可选）")),
+            confirmed_nonce: None,
             private: false,
             batch: Default::default(),
             classify: None,
@@ -119,6 +131,7 @@ impl Desktop {
         }
         let v = &d.capture;
         let p = &mut d.capture_panel;
+        p.policy.refresh(&v.policies);
         if !v.prefs.ai {
             d.options.model_first = false;
             d.options.semantic = false;
@@ -137,6 +150,7 @@ impl Desktop {
             p.cards.retain(|a| !matches!(a, Action::Process { .. }));
             p.token = v.token;
             p.private = false;
+            p.policy.once = None;
             p.category
                 .update(cx, |f, cx| f.set_value(String::new(), w, cx));
             p.archive = None;
@@ -149,6 +163,20 @@ impl Desktop {
                 .filter(|(_, f)| !f.blocked && !f.duplicate)
                 .map(|(i, _)| i)
                 .collect();
+        }
+        if let Some(t) = v
+            .preview
+            .as_ref()
+            .filter(|t| t.from_confirmation && Some(t.nonce) != p.confirmed_nonce)
+        {
+            p.confirmed_nonce = Some(t.nonce);
+            p.category
+                .update(cx, |f, cx| f.set_value(t.input.category.clone(), w, cx));
+            p.private |= t.input.private;
+            p.policy.once = t.input.once;
+            if t.archive.is_some() {
+                p.archive = t.archive
+            }
         }
         p.selected
             .retain(|i| v.files.get(*i).is_some_and(|f| !f.blocked));
@@ -171,7 +199,7 @@ impl Desktop {
             self.show_cards(cx);
             return;
         }
-        if !p.pending.is_empty() {
+        if !p.pending.is_empty() && v.preview.is_none() {
             let token = p.token;
             cx.spawn(async move |view, cx| {
                 cx.background_executor()
@@ -190,6 +218,7 @@ impl Desktop {
             })
             .detach()
         }
+        self.refresh_after_card(cx);
     }
     fn next_capture(&mut self, cx: &mut Ctx) {
         if let Some(index) = self.desk.capture_panel.pending.pop_front() {
@@ -277,7 +306,7 @@ impl Desktop {
                             if p.token != token {
                                 return s.alert("请重新确认预览", cx);
                             }
-                            p.batch = (String::new(), false);
+                            p.batch = (p.category.read(cx).value().to_string(),p.private);
                             p.classify = Some(key);
                             p.pending = order.into();
                             s.next_capture(cx)
@@ -368,7 +397,38 @@ impl Desktop {
                     )),
             );
         }
-        ui = ui.child(card_divider());
+        let choices = [
+            None,
+            Some(dj_studio::processing::Recipe::Legacy),
+            Some(dj_studio::processing::Recipe::Document),
+        ];
+        let labels = ["继承空间", "原方式", "制度文档"];
+        let active = choices
+            .iter()
+            .position(|r| *r == p.policy.once)
+            .unwrap_or(0);
+        ui = ui
+            .child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(hint("仅本次试跑"))
+                    .child(select(
+                        cx,
+                        "capture-once",
+                        labels[active],
+                        labels,
+                        Some(active),
+                        move |s, i, _, cx| {
+                            s.desk.capture_panel.policy.once = choices[i];
+                            cx.notify()
+                        },
+                    ))
+                    .child(hint("文件 100 MiB · 提取文本 512 KiB · 知识正文 2 MiB")),
+            )
+            .child(self.preview_panel(cx, true))
+            .child(card_divider());
         for (i, f) in v.files.iter().enumerate() {
             let mut r = row()
                 .flex_none()
@@ -393,6 +453,27 @@ impl Desktop {
                             select.remove(&i);
                         }
                         cx.notify()
+                    },
+                ));
+            }
+            if p.pending.is_empty() && !f.blocked {
+                r = r.child(small(
+                    cx,
+                    format!("preview-{i}"),
+                    "解析预览",
+                    false,
+                    move |s, _, cx| {
+                        let p = &s.desk.capture_panel;
+                        let action = Action::Preview {
+                            token: s.desk.capture.token,
+                            index: i,
+                            category: p.category.read(cx).value().to_string(),
+                            private: p.private,
+                            settings: false,
+                            once: p.policy.once,
+                        };
+                        s.desk.capture.preview = None;
+                        s.capture_request(action, cx)
                     },
                 ));
             }

@@ -21,6 +21,9 @@ use url::Url;
 
 mod http;
 mod jobs;
+mod runs;
+use super::processing::policy;
+use dj_studio::processing::{choose, Policy, Recipe};
 mod local;
 pub(crate) use jobs::{cancel_all, schedule};
 #[cfg(test)]
@@ -107,6 +110,10 @@ fn loopback(u: &Url) -> bool {
     matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 fn normalize(c: &mut Config, saving: bool) -> Result<()> {
+    ensure!(
+        matches!(c.recipe, None | Some(Recipe::Legacy | Recipe::Project)),
+        "来源仅支持项目资料或原方式"
+    );
     let url = Url::parse(c.base.trim()).context("服务地址无效")?;
     ensure!(
         c.base.len() <= 2048
@@ -231,6 +238,31 @@ impl Store {
             .find(|c| c.config.id == id)
             .context("连接器已删除，请刷新")
     }
+    // A denial is recorded in the owning library. An empty denial history
+    // in a different library cannot authorize reuse of the profile secret.
+    fn reused_credentials(&self, db: &Connection, d: &Draft) -> Result<Option<&Connector>> {
+        if d.token.is_some() {
+            return Ok(None);
+        }
+        ensure!(d.config.id != 0, "请填写 PAT 或密码");
+        let old = self.get(d.config.id)?;
+        ensure!(
+            old.scope == scope_id(db)? && runs::authorized(db, old)?,
+            "请重新填写凭据并核对当前资料库"
+        );
+        Ok(Some(old))
+    }
+    fn save_bound(&mut self, db: &Connection, d: Draft) -> Result<Config> {
+        self.reused_credentials(db, &d)?;
+        let scope = scope_id(db)?;
+        let saved = self.save(d)?;
+        self.connectors
+            .iter_mut()
+            .find(|c| c.config.id == saved.id)
+            .context("找不到新连接器")?
+            .scope = scope;
+        Ok(saved)
+    }
     fn resolve(&self, d: Draft, saving: bool) -> Result<Connector> {
         let mut config = d.config;
         normalize(&mut config, saving)?;
@@ -311,6 +343,7 @@ fn connection(home: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS source_hashes(entry INTEGER PRIMARY KEY,bytes INTEGER,digest TEXT,archived INTEGER);
         CREATE TABLE IF NOT EXISTS source_library(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT NOT NULL);
         INSERT OR IGNORE INTO source_library(id,scope) VALUES(1,lower(hex(randomblob(16))));")?;
+    runs::prepare(&db)?;
     Ok(db)
 }
 
@@ -340,12 +373,36 @@ fn private_space(db: &Connection, category: &str) -> Result<bool> {
 
 impl Studio {
     pub(crate) fn source_action(&mut self, op: Op) -> Result<Update> {
+        let ai_enabled = super::capture::prefs(&self.root).is_ok_and(|p| p.ai);
+        if let Op::Trial { id, space, recipe } = &op {
+            let db = Connection::open_with_flags(
+                self.kb_path().join("knowledge.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let tx = db.unchecked_transaction()?;
+            let store = Store::load(&self.root)?;
+            let c = store.get(*id)?;
+            let p = policy(&tx, space)?;
+            let trial = jobs::trial(&tx, c, recipe.or(p.recipe))?;
+            let configs = store.configs();
+            let states = jobs::statuses(&tx, &configs)?;
+            return Ok(Update::Sources(Box::new(View {
+                trial: Some(trial),
+                ai_enabled,
+                configs,
+                states,
+                ..Default::default()
+            })));
+        }
         self.library.ensure_ready()?;
         let home = self.kb_path();
         let db = connection(&home)?;
         let scope = scope_id(&db)?;
         let mut store = Store::load(&self.root)?;
-        let mut v = View::default();
+        let mut v = View {
+            ai_enabled,
+            ..Default::default()
+        };
         let test_only = matches!(&op, Op::Test(_));
         match op {
             Op::Refresh => {
@@ -357,6 +414,11 @@ impl Studio {
                     .into_iter()
                     .filter(|(name, _)| name != "收件箱")
                     .collect();
+                v.policies = v
+                    .spaces
+                    .iter()
+                    .map(|(name, _)| Ok((name.clone(), policy(&db, name)?)))
+                    .collect::<Result<_>>()?;
                 v.types = library
                     .templates
                     .into_iter()
@@ -366,13 +428,7 @@ impl Studio {
             Op::Save(d) => {
                 let id = d.config.id;
                 let _lock = jobs::editable(id)?;
-                let saved = store.save(d)?;
-                store
-                    .connectors
-                    .iter_mut()
-                    .find(|c| c.config.id == saved.id)
-                    .context("找不到新连接器")?
-                    .scope = scope.clone();
+                store.save_bound(&db, d)?;
                 store.persist(&self.root)?;
                 self.source_pending = None;
                 v.saved = true;
@@ -384,21 +440,64 @@ impl Studio {
                 store.connectors.retain(|c| c.config.id != id);
                 store.persist(&self.root)?;
                 self.source_pending = None;
+                runs::remove(&db, id)?;
                 db.execute("DELETE FROM connector_runs WHERE connector=?", [id])?;
                 db.execute("DELETE FROM connector_fields WHERE entry IN (SELECT entry FROM connector_items WHERE connector=?)",[id])?;
                 db.execute("DELETE FROM connector_items WHERE connector=?", [id])?;
                 v.notice = "已删除连接器及凭据，保留本地资料".into();
             }
             Op::Test(d) | Op::Discover(d) => {
+                let _guard = if d.token.is_none() {
+                    Some(jobs::editable(d.config.id)?)
+                } else {
+                    None
+                };
+                let saved = store.reused_credentials(&db, &d)?;
                 let conn = store.resolve(d, false)?;
                 let client = http::Client::new(&conn, self.prefs.proxy()?.as_deref(), None)?;
-                if test_only {
-                    v.notice = client.check()?;
-                } else {
-                    let list = client.discover()?;
-                    v.notice = format!("共读取 {} 个项目或空间，可勾选多个", list.len());
-                    v.choices = Some(list);
+                let result: Result<()> = (|| {
+                    if test_only {
+                        v.notice = client.check()?;
+                    } else {
+                        let list = client.discover()?;
+                        v.notice = format!("共读取 {} 个项目或空间，可勾选多个", list.len());
+                        v.choices = Some(list);
+                    }
+                    Ok(())
+                })();
+                if let (Some(old), Err(error)) = (saved, &result) {
+                    if jobs::auth_error(&error.to_string()) {
+                        let batch = runs::begin(&db, old, policy(&db, &old.config.space)?.rev)?;
+                        runs::finish(&db, old.config.id, batch, true)?;
+                    }
                 }
+                result?;
+            }
+            Op::Details(run, filter, offset) => {
+                let id = runs::owner(&db, run)?;
+                ensure!(store.get(id)?.scope == scope, "资料库已切换");
+                let _lock = jobs::editable(id)?;
+                runs::interrupt(&db, id)?;
+                v.details = Some(runs::details(&db, id, run, filter, offset)?);
+            }
+            Op::Retry(run) => {
+                let id = runs::owner(&db, run)?;
+                let conn = store.get(id)?.clone();
+                ensure!(
+                    conn.scope == scope && conn.config.has_secret && !conn.secret.is_empty(),
+                    "请重新确认来源和凭据"
+                );
+                let plan = jobs::retry(&db, &home, &conn, run)?;
+                jobs::start(
+                    &self.root,
+                    &home,
+                    self.key,
+                    conn,
+                    jobs::Run::Apply(plan, None),
+                    self.options.private_first,
+                    self.prefs.proxy()?,
+                )?;
+                v.notice = "正在重试失败项，不调用模型、不推进游标".into();
             }
             Op::Start(id, mode) => {
                 let conn = store.get(id)?.clone();
@@ -458,7 +557,7 @@ impl Studio {
                     &home,
                     self.key,
                     conn,
-                    jobs::Run::Apply(p, ai),
+                    jobs::Run::Apply(p, ai.filter(|_| ai_enabled)),
                     self.options.private_first,
                     self.prefs.proxy()?,
                 )?;

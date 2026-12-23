@@ -2,9 +2,11 @@ use super::*;
 use serde_json::{json, Value};
 
 pub(super) fn raw(db: &Connection, id: i64, body: &mut String) -> Result<()> {
-    let offset:Option<usize>=db.query_row("SELECT prefix FROM record_generated JOIN entries USING(id) WHERE id=? AND head=version",[id],|r|r.get(0)).optional()?;
-    if let Some(n) = offset {
-        *body = body.get(n..).context("原文位置无效")?.to_owned();
+    let c = store::owner(db, id, None)?;
+    ensure!(c.body == *body, "资料已变化");
+    let n = crate::evidence::raw_start(db, &c)?.context("没有可核对的原文，请先核对来源")?;
+    if n > 0 {
+        body.drain(..n);
     }
     Ok(())
 }

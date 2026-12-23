@@ -111,11 +111,13 @@ fn counter<'a>(c: &Claim, m: &'a Material) -> Option<&'a Evidence> {
     }
     None
 }
-pub(super) fn affected(c: &Claim, m: &Material) -> bool {
+pub(super) fn missing_evidence(c: &Claim, m: &Material) -> bool {
     c.evidence
         .iter()
         .any(|proof| proof.role != "document" && !m.evidence.iter().any(|e| e.id == proof.id))
-        || counter(c, m).is_some()
+}
+pub(super) fn affected(c: &Claim, m: &Material) -> bool {
+    missing_evidence(c, m) || counter(c, m).is_some()
 }
 fn candidate(kind: &str, text: &str, evidence: Vec<Evidence>) -> Claim {
     Claim {

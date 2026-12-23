@@ -29,7 +29,18 @@ impl Studio {
                 query,
                 selected,
                 edit,
-            } => self.kb.record_edit(query, selected, edit)?,
+            } => {
+                let publish = matches!(
+                    &edit,
+                    dj_studio::records::Edit::Act(dj_knowledge::Action::Publish)
+                );
+                let mut view = self.kb.record_edit(query, selected.clone(), edit)?;
+                if publish && self.remind_vectors(&selected) {
+                    view.notice
+                        .push_str(" · 可在知识库设置检查语义覆盖并补建缺失片段");
+                }
+                view
+            }
             Op::Export { selected, target } => {
                 let path = Path::new(&target);
                 safe_source(path)?;

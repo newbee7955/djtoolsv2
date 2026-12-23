@@ -1,13 +1,13 @@
 use super::*;
 use rusqlite::params;
-fn context(db: &Connection, id: i64) -> Result<String> {
-    let mut q=db.prepare("SELECT question,answer FROM active_turns WHERE chat=? AND EXISTS(SELECT 1 FROM citations WHERE turn=seq) ORDER BY seq DESC LIMIT 15")?;
+fn context(db: &Connection, id: i64, limit: usize) -> Result<String> {
+    let mut q=db.prepare("SELECT question,answer,seq FROM active_turns WHERE chat=? AND EXISTS(SELECT 1 FROM citations WHERE turn=seq) ORDER BY seq DESC LIMIT ?")?;
     let mut history = Vec::new();
-    let mut rows = q.query([id])?;
+    let mut rows = q.query(params![id, limit])?;
     while let Some(row) = rows.next()? {
         let question: String = row.get(0)?;
         let answer: String = row.get(1)?;
-        if sensitive(&question) || sensitive(&answer) {
+        if sensitive(&question) || sensitive(&answer) || !chat::reusable(db, row.get(2)?)? {
             continue;
         }
         let brief = history.len() >= 3;
@@ -28,6 +28,7 @@ impl Knowledge {
         let mut count = 0;
         if !paused {
             tx.execute("DELETE FROM chunks", [])?;
+            tx.execute("DELETE FROM kb_chunks", [])?;
             let rows = tx
                 .prepare("SELECT id,published FROM entries WHERE published IS NOT NULL")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -53,7 +54,7 @@ impl Knowledge {
         Ok(())
     }
     pub fn chat_context(&self, id: i64) -> Result<String> {
-        context(&self.db, id)
+        context(&self.db, id, 15)
     }
     /// Capture dependencies of *all* history shared with the model. Retiring a
     /// parent source also retires the dependent answer, including follow-ups.
@@ -83,9 +84,16 @@ impl Knowledge {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let history_limit = if Self::is_continuation(question) {
+            1
+        } else {
+            15
+        };
         let prior = if let Some(c) = id {
-            if scope.empty() || scope::history_allowed(&tx, c, scope)? {
-                context(&tx, c)?
+            if !issue::exact_request(&tx, question, scope)?
+                && (scope.empty() || scope::history_allowed(&tx, c, scope)?)
+            {
+                context(&tx, c, history_limit)?
             } else {
                 String::new()
             }
@@ -115,10 +123,10 @@ impl Knowledge {
         };
         if let Some(c) = id.filter(|_| used) {
             tx.execute("WITH last AS (SELECT max(seq) AS t FROM turns WHERE chat=?1),
-             previous AS (SELECT seq FROM active_turns WHERE chat=?1 AND seq<(SELECT t FROM last) AND EXISTS(SELECT 1 FROM citations WHERE turn=seq) ORDER BY seq DESC LIMIT 15)
+             previous AS (SELECT seq FROM active_turns WHERE chat=?1 AND seq<(SELECT t FROM last) AND EXISTS(SELECT 1 FROM citations WHERE turn=seq) ORDER BY seq DESC LIMIT ?2)
              INSERT OR IGNORE INTO context_sources(turn,id,version)
              SELECT (SELECT t FROM last),id,version FROM citations WHERE turn IN previous
-             UNION SELECT (SELECT t FROM last),id,version FROM context_sources WHERE turn IN previous",[c])?;
+             UNION SELECT (SELECT t FROM last),id,version FROM context_sources WHERE turn IN previous",params![c, history_limit])?;
         }
         checked(&view)?;
         tx.commit()?;
@@ -175,13 +183,15 @@ impl Knowledge {
             }
         }
         let mut citations: Vec<_> = hits.into_iter().map(|h| h.1).collect();
-        for c in scope::find(&tx, question, 0, 4, None, scope)?.cards {
-            citations.push(Citation {
-                id: c.id,
-                version: c.version,
-                title: c.title,
-                excerpt: c.summary,
-            });
+        let public = scope::find(&tx, question, 0, 4, None, scope)?;
+        if !public.exact || public.total == 1 {
+            let items = public
+                .cards
+                .iter()
+                .map(|c| (c.id, c.version))
+                .collect::<Vec<_>>();
+            citations
+                .extend(evidence::excerpts(&tx, &items, &public.hits, scope, false, 4, false)?.0);
         }
         let answer = if citations.is_empty() {
             "没有找到匹配资料。".into()
@@ -246,9 +256,18 @@ impl Knowledge {
             !question.trim().is_empty() && question.len() <= 4096 && !sensitive(question),
             "问题为空、过长或含敏感内容"
         );
+        if Self::is_continuation(question) {
+            return self.dialog(Some(id), question, None, model);
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if issue::exact(&tx, question, &Facets::default(), false)?.is_some() {
+            let result = chat::ask(&tx, Some(id), question, None, Some(Box::new(model)))?;
+            checked(&result)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         let memory: Option<(Vec<u8>, String)> = tx
             .query_row(
                 "SELECT prefix,summary FROM chat_memory WHERE chat=?",
@@ -268,7 +287,7 @@ impl Knowledge {
                 let seq: i64 = row.get(0)?;
                 let q: String = row.get(1)?;
                 let a: String = row.get(2)?;
-                if sensitive(&q) || sensitive(&a) {
+                if sensitive(&q) || sensitive(&a) || !chat::reusable(&tx, seq)? {
                     continue;
                 }
                 let turn = json!({"question":short(&q,300),"answer":short(&a,640)});

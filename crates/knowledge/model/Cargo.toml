@@ -6,3 +6,5 @@ publish = false
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+
+pulldown-cmark = { version = "0.13", default-features = false }

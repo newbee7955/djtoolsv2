@@ -112,7 +112,7 @@ pub fn developer_manifest(ver: &str, commands: Vec<Command>) -> Manifest {
 pub fn panel_manifest(id: &str) -> Result<Manifest> {
     let mut m = developer_manifest(
         if id == "knowledge-base" {
-            "2.0.1"
+            "2.0.2"
         } else {
             "2.0.0"
         },

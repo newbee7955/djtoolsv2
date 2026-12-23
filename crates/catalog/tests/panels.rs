@@ -1,6 +1,17 @@
 use dj_catalog::*;
 use ed25519_dalek::SigningKey;
 #[test]
+fn structured_preview_replaces_the_plain_text_worker() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let key = SigningKey::from_bytes(&[21; 32]);
+    let m = panel_manifest("knowledge-base")?;
+    pack(root.path(), &m, b"new-extractor", &key, now() + 300)?;
+    let newer = candidate_for(root.path(), &key.verifying_key(), Some("2.0.1"), &m.id);
+    assert_eq!(newer.map(|row| row.0), Some(m.version.clone()));
+    assert!(candidate_for(root.path(), &key.verifying_key(), Some(&m.version), &m.id).is_none());
+    Ok(())
+}
+#[test]
 fn panel_has_own_publisher_slot_and_permissions() {
     let root = tempfile::tempdir().unwrap();
     let key = SigningKey::from_bytes(&[7; 32]);

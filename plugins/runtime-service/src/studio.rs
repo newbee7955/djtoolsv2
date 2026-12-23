@@ -40,6 +40,9 @@ mod capture;
 #[path = "../../video-downloader/service/mod.rs"]
 pub(crate) mod downloader_svc;
 #[cfg(feature = "knowledge")]
+#[path = "../../knowledge-base/service/processing.rs"]
+pub(crate) mod processing;
+#[cfg(feature = "knowledge")]
 #[path = "../../knowledge-base/service/records/mod.rs"]
 pub(crate) mod records;
 #[cfg(feature = "samba")]
@@ -227,6 +230,8 @@ pub struct Studio {
     #[cfg(feature = "knowledge")]
     query_cache: Option<query::EmbeddingPage>,
     #[cfg(feature = "knowledge")]
+    fill_grant: Option<query::FillGrant>,
+    #[cfg(feature = "knowledge")]
     source_pending: Option<sources::Pending>,
     #[cfg(feature = "knowledge")]
     agent_runtime: agents::Runtime,
@@ -273,7 +278,7 @@ pub struct Studio {
     recorder: recorder_svc::Service,
 
     pending: Option<Pending>,
-    summary: Option<kb::Turn>,
+    summary: Option<(kb::Turn, Vec<(usize, usize)>)>,
 }
 include!("source_guard.rs");
 fn clean_title(s: &str) -> String {
@@ -337,6 +342,8 @@ impl Studio {
 
             #[cfg(feature = "knowledge")]
             query_cache: None,
+            #[cfg(feature = "knowledge")]
+            fill_grant: None,
             #[cfg(feature = "knowledge")]
             source_pending: None,
             #[cfg(feature = "knowledge")]
@@ -422,6 +429,9 @@ impl Studio {
         #[cfg(feature = "knowledge")]
         {
             self.source_pending = None;
+            self.query_cache = None;
+            self.summary = None;
+            self.fill_grant = None;
         }
         #[cfg(feature = "markdown")]
         self.md.stop();
@@ -580,6 +590,9 @@ impl Studio {
                     | AskModel { .. }
                     | IndexStatus
                     | Digest { .. }
+                    | DigestPage { .. }
+                    | CheckCoverage { .. }
+                    | FillVectors { .. }
                     | Rebuild(_)
                     | Hybrid { .. }
                     | Capture(_)
@@ -597,8 +610,31 @@ impl Studio {
                 self.ai.set_proxy(self.prefs.proxy()?);
             }
         }
-        if !matches!(op, ContinueDigest) {
+        if !op.keeps_digest() {
             self.summary = None;
+        }
+        #[cfg(feature = "knowledge")]
+        {
+            if !matches!(op, FillVectors { .. }) {
+                self.fill_grant = None;
+            }
+            if !matches!(
+                &op,
+                Hybrid { .. }
+                    | RelatedText { .. }
+                    | DigestPage { .. }
+                    | Knowledge(
+                        Note::List {
+                            filter: kb::Filter::Search,
+                            ..
+                        } | Note::Citation { .. }
+                    )
+                    | ChatPage(..)
+                    | Sources(_)
+                    | Records(_)
+            ) {
+                self.query_cache = None;
+            }
         }
         if !matches!(op, Commit(_)) {
             self.pending = None;
@@ -694,6 +730,10 @@ impl Studio {
             RenameChat(..)
             | ChatPage(..)
             | Digest { .. }
+            | DigestPage { .. }
+            | CheckCoverage { .. }
+            | FillVectors { .. }
+            | RelatedText { .. }
             | ContinueDigest
             | IndexStatus
             | Rebuild(_)

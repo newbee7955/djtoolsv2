@@ -28,11 +28,11 @@ const FORMATS:&str="txt md markdown json jsonl csv tsv xml yaml yml toml ini log
 pub(super) fn image(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
 }
-#[derive(Default)]
 pub(in crate::studio) struct Scan {
     pub(super) token: u64,
     pub(super) files: Vec<Entry>,
     pub(super) skipped: usize,
+    pub(super) preview: Option<preview::Trial>,
 }
 pub(super) struct Entry {
     pub path: PathBuf,
@@ -68,7 +68,21 @@ impl Entry {
         Ok(f)
     }
 }
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            token: rand::random::<u64>() | 1,
+            files: vec![],
+            skipped: 0,
+            preview: None,
+        }
+    }
+}
 impl Scan {
+    // A cloned library can share revision IDs, never the instance's nonce.
+    pub(in crate::studio) fn matches(&self, token: u64) -> bool {
+        token != 0 && token == self.token
+    }
     pub(super) fn collect(&mut self, home: &Path, paths: Vec<String>) -> Result<()> {
         let db = database(home)?;
         let mut seen = self
@@ -226,7 +240,8 @@ impl Scan {
                 hash,
             })
         }
-        self.token = rand::random();
+        self.preview = None;
+        self.token = rand::random::<u64>() | 1;
         Ok(())
     }
 }

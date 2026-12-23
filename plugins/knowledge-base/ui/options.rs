@@ -44,6 +44,7 @@ impl Desktop {
                 page_container(860.)
                     .child(title("知识库设置"))
                     .child(self.capture_settings(cx))
+                    .child(self.processing_settings(cx))
                     .child(
                         card()
                             .flex_none()
@@ -115,6 +116,7 @@ impl Desktop {
                                     },
                                 ),
                             ))
+                            .child(self.index_coverage(cx))
                             .child(card_divider())
                             .child(setting_row(
                                 "向量与全文索引",

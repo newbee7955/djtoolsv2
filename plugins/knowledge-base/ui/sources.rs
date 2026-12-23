@@ -8,8 +8,10 @@ use dj_studio::{
     Provider,
 };
 use std::collections::HashSet;
+mod details;
 mod editor;
 mod review;
+use dj_studio::processing::{choose, Policy, Recipe};
 
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -22,6 +24,10 @@ pub(crate) struct Panel {
     local: bool,
     selected: HashSet<i64>,
     spaces: Vec<(String, bool)>,
+    policies: Vec<(String, Policy)>,
+    detail_rows: Rows,
+    detail_pending: bool,
+    details: Option<dj_studio::sources::Details>,
     types: Vec<(String, String)>,
     refresh_ai: bool,
     groups: [bool; 4],
@@ -96,10 +102,26 @@ impl Desktop {
         self.notice = v.notice.clone();
         if v.reset {
             p.spaces = v.spaces.clone();
+            p.policies = v.policies.clone();
             p.types = v.types.clone();
             p.refresh_ai = false;
             p.set("find", "", w, cx);
         }
+        p.detail_pending = false;
+        if let Some(details) = &v.details {
+            if details.offset == 0 {
+                p.detail_rows.reset();
+                p.details = Some(details.clone());
+            } else if let Some(list) = p.details.as_mut().filter(|l| {
+                l.run == details.run
+                    && l.filter == details.filter
+                    && l.items.len() == details.offset
+            }) {
+                list.items.extend_from_slice(&details.items);
+            }
+            return;
+        }
+        p.details = None;
         if let Some(n) = v.remap {
             if p.nonce != n {
                 p.nonce = n;
@@ -163,6 +185,7 @@ impl Desktop {
                     p.polling = false;
                     if s.desk.page == Page::Connections
                         && !s.busy
+                        && p.details.is_none()
                         && !p.local
                         && p.edit.is_none()
                         && s.desk.sources.preview.is_none()
@@ -300,6 +323,11 @@ impl Desktop {
                 },
             ])));
         if let Some(s) = state {
+            body = body.child(hint(if s.project {
+                "项目资料 · 按来源结构分段 · 人工审核"
+            } else {
+                "原方式 · 人工审核"
+            }));
             if !s.last.is_empty() {
                 body = body.child(hint(format!(
                     "上次同步 {} · 增量游标 {} · 全量核对 {}",
@@ -328,6 +356,15 @@ impl Desktop {
                     ),
                 );
                 return row_card.into_any_element();
+            }
+            if let Some(run) = s.run {
+                body = body.child(kb_btn_bar().child(small(
+                    cx,
+                    format!("src-details-{id}"),
+                    "查看明细",
+                    false,
+                    move |s, _, cx| s.source_send(S::Details(run, String::new(), 0), cx),
+                )));
             }
         }
         let owner = cx.weak_entity();
@@ -515,7 +552,11 @@ impl Desktop {
     pub(crate) fn sources_view(&self, cx: &mut Ctx) -> impl IntoElement {
         let p = &self.desk.sources_panel;
         let v = &self.desk.sources;
-        let content = if p.edit.is_none() && v.preview.is_some() {
+        let content = if let Some(details) = &p.details {
+            p.detail_rows
+                .render(details.items.len() + 2, cx, Self::detail_cell)
+                .into_any_element()
+        } else if p.edit.is_none() && v.preview.is_some() {
             let count = v.preview.as_ref().map_or(0, |plan| plan.items.len());
             self.kb_rows(Feed::Plan)
                 .render(count + 1 + usize::from(count > 0), cx, Self::plan_cell)

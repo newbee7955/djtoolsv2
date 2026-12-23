@@ -151,7 +151,7 @@ try {
             continue
         }
         $parts = @()
-        $versions = switch ($mode) { 'knowledge' {'2.0.1'} 'markdown' {'2.0.0'} 'tools' {'2.0.0';'2.0.1'} }
+        $versions = switch ($mode) { 'knowledge' {'2.0.2'} 'markdown' {'2.0.0'} 'tools' {'2.0.0';'2.0.1'} }
         foreach ($v in $versions) {
             $parts += "$PSScriptRoot/build/bundled/$id-$v.djp", "$PSScriptRoot/build/bundled/$id-$v.djp.sig"
         }

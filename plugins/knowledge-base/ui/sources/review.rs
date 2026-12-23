@@ -38,8 +38,12 @@ impl Desktop {
         let Some(config) = self.desk.sources.configs.iter().find(|c| c.id == plan.id) else {
             return;
         };
-        let ai =
-            config.ai && !config.private && !self.desk.options.private_first && plan.counts[1] > 0;
+        let ai = plan.ask_ai
+            && self.desk.sources.ai_enabled
+            && config.ai
+            && !config.private
+            && !self.desk.options.private_first
+            && plan.counts[1] > 0;
         let mut msg=format!("确认在 {} 同步所选 {count} 项？\n\n新增和更新的资料进入待审核。选中的缺失项将设为私密并停止检索，保留本地副本。",config.name);
         if ai {
             let target = self
@@ -122,6 +126,7 @@ impl Desktop {
                         |s, _, cx| s.confirm_source_plan(cx),
                     )),
             ))
+            .child(hint(if plan.project{"项目资料 · 按来源结构分段，新增与更新项送审"}else{"原方式分段 · 新增与更新项送审"}))
             .child(hint(if plan.mode == PlanMode::Reconcile {
                 "仅列出本地已有但远端范围不再包含的资料。请先核对权限和范围，再决定是否停用。"
             } else {
@@ -261,6 +266,7 @@ impl Desktop {
             )
         };
         let approved = if !forget
+            && self.desk.sources.ai_enabled
             && self.desk.sources_panel.refresh_ai
             && !self.desk.options.private_first
         {
@@ -268,7 +274,7 @@ impl Desktop {
                 self.alert("请先在全局 AI 服务中配置归类总结模型，或关闭重跑摘要", cx);
                 return;
             };
-            msg.push_str(&format!("\n\n本次将发送每篇普通更新资料最多 5000 字给 {} · {}。私密、敏感和手工修改过的资料跳过 AI。",model.model,model.base_url));
+            msg.push_str(&format!("\n\n每篇允许整理的更新资料最多发送 5000 字给 {} · {}。空间策略关闭 AI 时跳过，私密、敏感、暂停或手工修改过的资料也会跳过。",model.model,model.base_url));
             Some(dj_studio::selection(model))
         } else {
             None
@@ -378,7 +384,7 @@ impl Desktop {
                     .flex_wrap()
                     .w_full()
                     .gap_3()
-                    .when(!self.desk.options.private_first, |r| {
+                    .when(v.ai_enabled && !self.desk.options.private_first, |r| {
                         r.child(checkbox(
                             cx,
                             "rerun-local-ai",

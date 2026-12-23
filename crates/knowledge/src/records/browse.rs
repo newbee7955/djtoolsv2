@@ -39,6 +39,7 @@ fn row(db: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         undo: db.get(17)?,
         score: 0,
         replaced: false,
+        affected_turns: 0,
     })
 }
 fn matches(c: &Card, filter: Filter) -> bool {
@@ -74,6 +75,12 @@ fn terms(c: &Card) -> HashSet<(char, char)> {
         })
         .collect()
 }
+// The first comparable window may start after a generated prefix.
+fn vector_start(db: &Connection, id: i64, v: i64) -> Result<Option<usize>> {
+    let c = store::eligible_card(db, id, v, true)?;
+    Ok(crate::evidence::raw_start(db, &c)?.map(|lo| c.body[..lo].chars().count()))
+}
+
 // Compare only locally available normalized vectors from the same model.
 // Never use a previous publication to score an unapproved edit.
 fn semantic(db: &Connection, anchor: &Card) -> Result<HashMap<i64, u8>> {
@@ -81,14 +88,26 @@ fn semantic(db: &Connection, anchor: &Card) -> Result<HashMap<i64, u8>> {
     let mut first = db.prepare(
         "SELECT v.model,v.embedding FROM vectors v JOIN eligible e
         ON v.id=e.id AND v.version=e.head AND e.published=e.head
-        WHERE e.id=? AND e.head=? AND v.start=0",
+        WHERE e.id=? AND e.head=? AND v.start=?",
     )?;
     let mut others = db.prepare(
-        "SELECT v.id,v.embedding FROM vectors v JOIN eligible e
+        "SELECT v.id,v.embedding,v.version,v.start FROM vectors v JOIN eligible e
         ON v.id=e.id AND v.version=e.head AND e.published=e.head
         WHERE v.model=? AND e.id<>?",
     )?;
-    let mut anchors = first.query([anchor.id, anchor.version])?;
+    if anchor.private
+        || anchor.paused
+        || anchor.archived
+        || anchor.trashed
+        || anchor.published != Some(anchor.version)
+    {
+        return Ok(scores);
+    }
+    let Some(start) = vector_start(db, anchor.id, anchor.version)? else {
+        return Ok(scores);
+    };
+    let mut anchors = first.query(params![anchor.id, anchor.version, start])?;
+    let mut starts = HashMap::new();
     while let Some(base) = anchors.next()? {
         let query = base.get_ref(1)?.as_blob()?;
         if query.is_empty() || query.len() > 32768 * 4 || !query.len().is_multiple_of(4) {
@@ -108,7 +127,17 @@ fn semantic(db: &Connection, anchor: &Card) -> Result<HashMap<i64, u8>> {
                 .map(|(&a, &b)| f64::from(f32::from_le_bytes(a)) * f64::from(f32::from_le_bytes(b)))
                 .sum::<f64>();
             if cos.is_finite() && cos > 0.65 {
-                let value = scores.entry(candidate.get(0)?).or_default();
+                let id = candidate.get(0)?;
+                let start: usize = candidate.get(3)?;
+                if let std::collections::hash_map::Entry::Vacant(entry) = starts.entry(id) {
+                    entry.insert(vector_start(db, id, candidate.get(2)?)?);
+                }
+                if !starts[&id]
+                    .is_some_and(|lo| start >= lo && (start - lo) % crate::vector::STRIDE == 0)
+                {
+                    continue;
+                }
+                let value = scores.entry(id).or_default();
                 *value = (*value).max((cos.min(1.) * 100.).round() as u8);
             }
         }
@@ -408,6 +437,7 @@ pub(super) fn list(db: &Connection, query: Query) -> Result<View> {
     v.tags.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     // In particular do not disclose private titles via a non-private neighbor.
     v.edges = relations::links(db, &rows)?;
+    v.disagreements = relations::disagreements(db, &rows)?;
     let replaced: BTreeSet<_> = v
         .edges
         .iter()
@@ -454,6 +484,8 @@ pub(super) fn list(db: &Connection, query: Query) -> Result<View> {
                 .filter(|e| e.relation == Relation::Conflict)
                 .flat_map(|e| [e.source.0, e.target.0])
                 .collect();
+            let mut relevant = relevant;
+            relevant.extend(v.disagreements.iter().flat_map(|d| [d.a.0, d.b.0]));
             rows.retain(|r| relevant.contains(&r.card.id));
         }
         _ => {
@@ -467,7 +499,17 @@ pub(super) fn list(db: &Connection, query: Query) -> Result<View> {
         .skip(v.query.offset)
         .take(PAGE_SIZE)
         .collect();
+    let mut count = db.prepare(
+        "SELECT COUNT(*) FROM (
+        SELECT turn FROM citations WHERE id=?1 UNION SELECT turn FROM context_sources WHERE id=?1
+        ) refs JOIN active_turns t ON t.seq=refs.turn",
+    )?;
+    for row in &mut v.rows {
+        row.affected_turns = count.query_row([row.card.id], |r| r.get(0))?;
+    }
     let visible: HashSet<_> = v.rows.iter().map(|r| r.card.id).collect();
+    v.disagreements
+        .retain(|d| visible.contains(&d.a.0) || visible.contains(&d.b.0));
     v.edges
         .retain(|e| visible.contains(&e.source.0) || visible.contains(&e.target.0));
     Ok(v)

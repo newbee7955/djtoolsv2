@@ -46,6 +46,18 @@ impl Desktop {
     ) {
         let mut query = self.desk.records.query.clone();
         query.offset = 0;
+        if matches!(edit, Edit::Link(Relation::Conflict | Relation::Replaces)) {
+            send(
+                self,
+                R::Apply {
+                    query,
+                    selected,
+                    edit,
+                },
+                cx,
+            );
+            return;
+        }
         match &edit {
             Edit::Rename(..) => query.category.clear(),
             Edit::Retag(..) => query.tag.clear(),
@@ -246,7 +258,23 @@ impl Desktop {
             .iter()
             .take(3)
             .enumerate()
-            .map(|(i, (key, name))| format!("{} · {} v{}", i + 1, short(name, 18), key.1))
+            .map(|(i, (key, name))| {
+                let details = self
+                    .desk
+                    .records
+                    .rows
+                    .iter()
+                    .find(|r| (r.card.id, r.card.version) == *key)
+                    .map(|r| {
+                        format!(
+                            " · {} · 涉及 {} 轮问答",
+                            date(r.card.updated_at),
+                            r.affected_turns
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("{} · {} v{}{}", i + 1, short(name, 36), key.1, details)
+            })
             .collect::<Vec<_>>()
             .join("     ");
         if !p.compact || p.section != Section::Manage {
@@ -451,9 +479,19 @@ impl Desktop {
                 );
                 let mut buttons = row().flex_wrap().gap_1();
                 for (i, (name, edit, tip)) in [
+                    (
+                        "记录分歧",
+                        Edit::NoteDisagreement,
+                        "仅绑定这两个版本，保留发布状态和原引用。",
+                    ),
+                    (
+                        "解除分歧",
+                        Edit::ClearDisagreement,
+                        "仅解除所选版本的分歧，不自动恢复暂停的资料。",
+                    ),
                     ("关联补充", Edit::Link(Relation::Related), "建立双向关联。"),
                     (
-                        "标记冲突",
+                        "确认冲突并暂停第二篇",
                         Edit::Link(Relation::Conflict),
                         "将第二篇标为过时并暂停使用，旧引用失效。解除冲突后可手动恢复。",
                     ),

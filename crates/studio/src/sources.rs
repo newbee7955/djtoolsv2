@@ -1,5 +1,8 @@
 //! Only the trusted desktop submits drafts. Credentials never appear in views.
-use super::Provider;
+use super::{
+    processing::{Policy, Recipe},
+    Provider,
+};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -28,6 +31,8 @@ pub struct Config {
     pub delay: u32,
     pub direct: bool,
     pub ai: bool,
+    #[serde(default)]
+    pub recipe: Option<Recipe>,
 }
 impl Config {
     pub fn new(provider: Provider) -> Self {
@@ -57,6 +62,7 @@ impl Config {
             delay: 150,
             direct: false,
             ai: false,
+            recipe: None,
         }
     }
 }
@@ -75,6 +81,8 @@ pub struct Status {
     pub progress: String,
     pub cursor: String,
     pub full: String,
+    pub run: Option<i64>,
+    pub project: bool,
 }
 #[derive(Clone, Debug, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Action {
@@ -102,6 +110,10 @@ pub struct Summary {
     pub version: String,
     pub updated: String,
     pub action: Action,
+    #[serde(skip)]
+    pub issue_key: Option<String>,
+    #[serde(skip)]
+    pub boundaries: Vec<(usize, String)>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Mode {
@@ -113,6 +125,8 @@ pub enum Mode {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Preview {
+    pub ask_ai: bool,
+    pub project: bool,
     pub id: u64,
     pub nonce: u64,
     pub mode: Mode,
@@ -137,7 +151,29 @@ pub struct Origin {
     pub replacement: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunItem {
+    pub number: usize,
+    pub external: String,
+    pub step: String,
+    pub status: String,
+    pub reason: String,
+    pub entry: Option<(i64, i64)>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Details {
+    pub run: i64,
+    pub connector: u64,
+    pub filter: String,
+    pub offset: usize,
+    pub total: usize,
+    pub failures: usize,
+    pub items: Vec<RunItem>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct View {
+    pub trial: Option<String>,
+    pub details: Option<Details>,
+    pub policies: Vec<(String, Policy)>,
     pub spaces: Vec<(String, bool)>,
     pub types: Vec<(String, String)>,
     pub counts: [usize; 5],
@@ -158,6 +194,8 @@ pub struct View {
     pub notice: String,
     pub saved: bool,
     pub changed: bool,
+    #[serde(default)]
+    pub ai_enabled: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Op {
@@ -185,6 +223,13 @@ pub enum Op {
     RemapPage(u64, usize),
     ApplyRemap(u64, Vec<i64>),
     Forget(Vec<i64>),
+    Details(i64, String, usize),
+    Retry(i64),
+    Trial {
+        id: u64,
+        space: String,
+        recipe: Option<Recipe>,
+    },
 }
 #[cfg(test)]
 mod tests {

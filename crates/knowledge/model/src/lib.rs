@@ -96,6 +96,15 @@ pub struct Draft {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct View {
+    #[serde(default)]
+    pub page_nonce: u64,
+    #[serde(default)]
+    pub hits: Vec<EvidenceHit>,
+    #[serde(default)]
+    pub positions: Vec<Vec<Option<(usize, usize)>>>,
+    #[serde(default)]
+    pub exact: bool,
+
     pub cards: Vec<Card>,
     pub total: usize,
     pub offset: usize,
@@ -236,7 +245,8 @@ impl Turn {
 }
 #[test]
 fn conflict_indices_are_checked() {
-    let turn=Turn{answer:"说明\n<!--CONFLICT:1->2|时间不同-->\n<!--CONFLICT:2->1|重复-->\n<!--CONFLICT:0->9|越界-->".into(),question:String::new(),created_at:0,citations:(1..=2).map(|id|Citation{id,version:1,title:String::new(),excerpt:String::new()}).collect()};
+    let turn=Turn{
+            retired: false,answer:"说明\n<!--CONFLICT:1->2|时间不同-->\n<!--CONFLICT:2->1|重复-->\n<!--CONFLICT:0->9|越界-->".into(),question:String::new(),created_at:0,citations:(1..=2).map(|id|Citation{id,version:1,title:String::new(),excerpt:String::new()}).collect()};
     assert_eq!(turn.visible_answer(), "说明");
     assert_eq!(turn.conflicts(), vec![(0, 1, "时间不同".into())]);
 }
@@ -292,4 +302,21 @@ pub fn sensitive(text: &str) -> bool {
                 || (w.bytes().all(|b| b.is_ascii_digit())
                     && (w.len() >= 16 || (w.len() == 11 && w.starts_with('1'))))
         })
+}
+
+mod markers;
+pub use markers::locate;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EvidenceHit {
+    pub id: i64,
+    pub version: i64,
+    /// Half-open UTF-8 byte offsets. Empty ranges are display-only.
+    pub lo: usize,
+    pub hi: usize,
+    pub excerpt: String,
+    pub label: String,
+    pub terms: Vec<String>,
+    pub lexical: Option<usize>,
+    pub semantic: Option<usize>,
 }

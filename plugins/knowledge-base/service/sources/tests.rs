@@ -1,6 +1,193 @@
 use super::*;
 
 #[test]
+fn blocked_credentials_cannot_be_rebound_by_switching_libraries() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    Knowledge::open(first.path())?;
+    Knowledge::open(second.path())?;
+    let a = connection(first.path())?;
+    let b = connection(second.path())?;
+    let mut store = Store::default();
+    let config = store.save_bound(&a, secret(cfg("https://example.org".into())))?;
+    let id = config.id;
+    let mut draft = Draft {
+        config,
+        token: None,
+    };
+    assert!(store.reused_credentials(&a, &draft)?.is_some());
+    assert!(store.reused_credentials(&b, &draft).is_err());
+    let revision = store.get(id)?.revision;
+    let run = runs::begin(&a, store.get(id)?, 0)?;
+    runs::finish(&a, id, run, true)?;
+    assert!(runs::authorized(&b, store.get(id)?)?);
+    for db in [&a, &b] {
+        assert!(store.reused_credentials(db, &draft).is_err());
+        assert!(store.save_bound(db, draft.clone()).is_err());
+        assert_eq!(store.get(id)?.revision, revision);
+        assert_eq!(store.get(id)?.scope, scope_id(&a)?);
+    }
+    draft.token = Some("   ".into());
+    assert!(store.save_bound(&b, draft.clone()).is_err());
+    draft.token = Some("synthetic-new-credential".into());
+    store.save_bound(&b, draft)?;
+    assert_eq!(store.get(id)?.scope, scope_id(&b)?);
+    assert_eq!(store.get(id)?.secret, "synthetic-new-credential");
+    Ok(())
+}
+
+#[test]
+fn paused_source_blocks_model_until_resumed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(temp.path())?;
+    let db = connection(temp.path())?;
+    let mut config = cfg("https://example.org".into());
+    config.private = false;
+    let conn = Store::default().resolve(secret(config), true)?;
+    let row = Summary {
+        id: "42".into(),
+        version: "2".into(),
+        ..Default::default()
+    };
+    let draft = kb::Draft {
+        reference: row.id.clone(),
+        title: "合成测试资料".into(),
+        body: "旧发布版".into(),
+        private: false,
+        ..Default::default()
+    };
+    jobs::record(&mut kb, &db, &conn, draft, &row, "")?;
+    let id = jobs::existing(&db, &conn)?[0].entry;
+    for (action, allowed) in [
+        (kb::Action::Publish, true),
+        (kb::Action::Pause, false),
+        (kb::Action::Resume, true),
+    ] {
+        kb.handle(kb::Op::Change { id, action })?;
+        assert_eq!(jobs::model_allowed(&db, &conn, &row.id)?, allowed);
+    }
+    assert!(!jobs::model_allowed(&db, &conn, "unknown")?);
+    Ok(())
+}
+
+#[test]
+fn manual_fetch_requires_the_approved_version() {
+    assert!(!jobs::approved_revision("42", "2", "3", None));
+    assert!(!jobs::approved_revision("42", "", "", None));
+    assert!(jobs::approved_revision("42", "2", "2", None));
+    assert!(!jobs::approved_revision(
+        "42",
+        "",
+        "3",
+        Some(&runs::digest("42", "2"))
+    ));
+}
+
+#[test]
+fn classification_requires_current_plugin_permission() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut prefs = crate::studio::capture::prefs(tmp.path())?;
+    prefs.ai = false;
+    vault::save(&tmp.path().join("capture.dat"), &prefs)?;
+    let mut draft = kb::Draft {
+        body: "合成测试资料".into(),
+        ..Default::default()
+    };
+    let err = jobs::classify(tmp.path(), None, &mut draft, "test").unwrap_err();
+    assert!(err.to_string().contains("知识库 AI 已关闭"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn privacy_is_rechecked_after_a_task_starts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("general.dat");
+    let mut settings = dj_studio::Options::default();
+    settings.private_first = false;
+    vault::save(&path, &settings)?;
+    jobs::privacy_gate(dir.path(), false)?;
+    settings.private_first = true;
+    vault::save(&path, &settings)?;
+    assert!(jobs::privacy_gate(dir.path(), false).is_err());
+    jobs::privacy_gate(dir.path(), true)?;
+    Ok(())
+}
+
+#[test]
+fn project_trial_reads_one_saved_source_without_writing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let mut conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    conn.scope = scope_id(&db)?;
+    let row = Summary {
+        id: "12".into(),
+        version: "4".into(),
+        issue_key: Some("ERP-12".into()),
+        ..Default::default()
+    };
+    let d = kb::Draft {
+        reference: "12".into(),
+        title: "ERP-12".into(),
+        body: "字段\n\n## 描述\n原文\n\n## 评论\n答复".into(),
+        ..Default::default()
+    };
+    jobs::record(&mut kb, &db, &conn, d, &row, "")?;
+    db.execute_batch("PRAGMA query_only=ON")?;
+    let text = jobs::trial(&db, &conn, Some(Recipe::Project))?;
+    assert!(text.contains("描述") && text.contains("评论") && text.contains("原文"));
+    assert!(text.contains("本地估算"), "{text}");
+    assert!(runs::latest(&db, conn.config.id)?.is_none());
+    conn.scope = "different".into();
+    assert!(jobs::trial(&db, &conn, Some(Recipe::Project)).is_err());
+    Ok(())
+}
+
+#[test]
+fn project_trial_reuses_recorded_boundaries_without_guessing_headings() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let mut conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    conn.scope = scope_id(&db)?;
+    let prefix = "模型摘要\n\n";
+    let raw = "字段\n\n## 描述\n原文\n\n## 评论\n正文中的标题\n- 附件 测试.txt";
+    let row = Summary {
+        id: "12".into(),
+        version: "4".into(),
+        issue_key: Some("ERP-12".into()),
+        boundaries: vec![
+            (0, "工单字段".into()),
+            (raw.find("\n\n## 描述").unwrap(), "描述".into()),
+            (raw.find("\n- 附件").unwrap(), "附件".into()),
+        ],
+        ..Default::default()
+    };
+    let draft = kb::Draft {
+        reference: "12".into(),
+        title: "ERP-12".into(),
+        body: format!("{prefix}{raw}"),
+        ..Default::default()
+    };
+    let info = jobs::info(&draft.body, &row, prefix.len(), true);
+    kb.sync_with_info(&conn.source(), vec![(draft, info)])?;
+    db.execute(
+        "INSERT INTO connector_items(connector,external,entry) SELECT ?,'12',id FROM entries",
+        [conn.config.id],
+    )?;
+    db.execute_batch("PRAGMA query_only=ON")?;
+    let text = jobs::trial(&db, &conn, Some(Recipe::Project))?;
+    assert!(
+        text.contains("第 3 段 附件") && !text.contains("第 3 段 评论"),
+        "{text}"
+    );
+    assert!(!text.contains("模型摘要") && !text.contains("估算"));
+    let legacy = jobs::trial(&db, &conn, None)?;
+    assert!(legacy.contains("共 1 段") && !legacy.contains("模型摘要"));
+    Ok(())
+}
+
+#[test]
 fn private_space_and_pending_credential_guards() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut kb = Knowledge::open(temp.path())?;
@@ -521,5 +708,325 @@ fn source_restore_uses_safe_defaults_and_preserves_existing_credentials_on_merge
     let (replaced, _) = prepare_restore(&current, &portable, RestoreMode::Overwrite)?;
     assert!(replaced.connectors[0].secret.is_empty());
     assert!(!replaced.connectors[0].config.enabled);
+    Ok(())
+}
+
+#[test]
+fn retry_is_partial() {
+    assert!(!jobs::finish_cursor(true, false, false, 0));
+    assert!(!jobs::finish_cursor(false, true, false, 0));
+    assert!(!jobs::finish_cursor(false, false, true, 0));
+    assert!(!jobs::finish_cursor(false, false, false, 1));
+    assert!(jobs::finish_cursor(false, false, false, 0));
+}
+
+#[test]
+fn failed_issue_retries_alone_and_preserves_cursor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let _kb = Knowledge::open(home)?;
+    let db = connection(home)?;
+    let sign = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let key = sign.verifying_key();
+    let manifest = dj_catalog::panel_manifest(dj_studio::KB)?;
+    let package = dj_catalog::pack(
+        home,
+        &manifest,
+        b"signed-synthetic-package",
+        &sign,
+        dj_catalog::now() + 3600,
+    )?;
+    let mut catalog = dj_catalog::Catalog::for_plugin(
+        &home.join("panels").join(dj_studio::KB),
+        &key,
+        dj_studio::KB,
+    )?;
+    catalog.install(&package, true, |_, _| Ok(()))?;
+
+    let issues:Vec<_>=(11..=20).map(|i|json!({"id":i.to_string(),"key":format!("ERP-{i}"),"fields":{"summary":"测试","updated":"2026-11-26T10:15:00.000+0800","description":"原文","project":{"key":"ERP"}}})).collect();
+    let mut replies = vec![json!({"total":7,"issues":issues[..7].to_vec()})];
+    replies.extend_from_slice(&issues[..7]);
+    replies.push(json!({"total":0,"issues":[]}));
+    replies.push(json!({"total":10,"issues":issues}));
+    replies.extend_from_slice(&issues[7..9]);
+    replies.push(json!({"error":"synthetic read failure"}));
+    replies.push(issues[9].clone());
+    let (base, t) = fixture(replies);
+    let mut store = Store::default();
+    let mut config = cfg(base);
+    config.enabled = true;
+    config.comments = false;
+    config.private = false;
+    config.ai = true;
+    config.recipe = Some(Recipe::Project);
+    let c = store.save(secret(config))?;
+    store.connectors[0].scope = scope_id(&db)?;
+    store.persist(home)?;
+    let wait = || -> Result<Status> {
+        for _ in 0..500 {
+            let v = jobs::statuses(&db, std::slice::from_ref(&c))?.remove(0);
+            if !v.running {
+                return Ok(v);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!("定时任务未完成")
+    };
+
+    jobs::tick(home, key)?;
+    let first = wait()?;
+    assert!(first.result.contains("新增 7"), "{}", first.result);
+    // Poll transfers ownership of a manual preview out of the timer registry.
+    jobs::start(
+        home,
+        home,
+        key,
+        store.get(c.id)?.clone(),
+        jobs::Run::List(Mode::Plan),
+        true,
+        None,
+    )?;
+    let mut preview = None;
+    for _ in 0..500 {
+        preview = jobs::take(c.id, home)?;
+        if preview.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let preview = preview.context("未取得手工预览")?;
+    assert_eq!(preview.page(0).counts[Action::Missing as usize], 7);
+    db.execute(
+        "UPDATE connector_runs SET started=0,cursor=1 WHERE connector=?",
+        [c.id],
+    )?;
+    jobs::tick(home, key)?;
+    let second = wait()?;
+    let run = second.run.unwrap();
+    let details = runs::details(&db, c.id, run, String::new(), 0)?;
+    assert_eq!(details.failures, 1);
+    assert_eq!(
+        details
+            .items
+            .iter()
+            .filter(|i| i.status == "已跳过")
+            .count(),
+        7
+    );
+    assert_eq!(
+        details
+            .items
+            .iter()
+            .filter(|i| i.status == "待审核")
+            .count(),
+        2
+    );
+    let conn = store.get(c.id)?.clone();
+    let retry = jobs::retry(&db, home, &conn, run)?;
+    let mut changed = conn.clone();
+    changed.revision += 1;
+    assert!(jobs::retry(&db, home, &changed, run).is_err());
+    jobs::start(
+        home,
+        home,
+        key,
+        conn,
+        jobs::Run::Apply(retry, None),
+        false,
+        None,
+    )?;
+    let last = wait()?;
+    assert!(last.result.contains("新增 1"), "{}", last.result);
+    let requests = t.join().unwrap();
+    assert_eq!(requests.len(), 14);
+    assert!(requests.last().unwrap().contains("/issue/20?"));
+    assert_eq!(
+        db.query_row(
+            "SELECT cursor FROM connector_runs WHERE connector=?",
+            [c.id],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))?,
+        10
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM kb_revision_info WHERE issue_key LIKE 'ERP-%' AND raw_start=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        10
+    );
+    assert!(jobs::retry(&db, home, store.get(c.id)?, run).is_err());
+    jobs::start(
+        home,
+        home,
+        key,
+        store.get(c.id)?.clone(),
+        jobs::Run::Apply(preview, None),
+        true,
+        None,
+    )?;
+    let stale = wait()?;
+    assert_eq!(stale.run, last.run, "旧预览不得覆盖定时和重试后的运行记录");
+    assert!(stale.result.contains("重新预览"), "{}", stale.result);
+    assert_eq!(
+        db.query_row(
+            "SELECT cursor FROM connector_runs WHERE connector=?",
+            [c.id],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM connector_items WHERE missing",
+            [],
+            |r| r.get::<_, usize>(0)
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_mapping_recovers_without_new_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    let row = Summary {
+        id: "12".into(),
+        version: "4".into(),
+        issue_key: Some("ERP-12".into()),
+        ..Default::default()
+    };
+    let d = kb::Draft {
+        reference: "12".into(),
+        title: "测试".into(),
+        body: "正文".into(),
+        ..Default::default()
+    };
+    db.execute_batch("CREATE TRIGGER stop_map BEFORE INSERT ON connector_items BEGIN SELECT RAISE(ABORT,'interruption');END;")?;
+    assert!(jobs::record(&mut kb, &db, &conn, d.clone(), &row, "").is_err());
+    db.execute_batch("DROP TRIGGER stop_map;")?;
+    let stats = jobs::record(&mut kb, &db, &conn, d, &row, "")?;
+    assert_eq!(stats.unchanged, 1);
+    assert_eq!(jobs::existing(&db, &conn)?.len(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn run_journal_bounds_resets_and_revocation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let _kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    let id = conn.config.id;
+    let run = runs::begin(&db, &conn, 4)?;
+    let rows: Vec<_> = (0..45)
+        .map(|i| Summary {
+            id: i.to_string(),
+            title: "fake-secret".into(),
+            version: "v1".into(),
+            ..Default::default()
+        })
+        .collect();
+    runs::pending(&db, run, &rows, &HashMap::new())?;
+    runs::mark(&db, run, 1, "获取", "失败", "读取失败")?;
+    runs::interrupt(&db, id)?;
+    let first = runs::details(&db, id, run, String::new(), 0)?;
+    assert_eq!(
+        (first.items.len(), first.total, first.failures),
+        (40, 45, 1)
+    );
+    assert!(!serde_json::to_string(&first)?.contains("fake-secret"));
+    assert_eq!(first.items[1].status, "已中断");
+    assert_eq!(
+        runs::details(&db, id, run, String::new(), 40)?.items.len(),
+        5
+    );
+    assert_eq!(
+        runs::details(&db, id, run, "获取".into(), 0)?.items.len(),
+        1
+    );
+    assert!(runs::failures(&db, &conn, run, 5).is_err());
+    for _ in 0..30 {
+        let next = runs::begin(&db, &conn, 4)?;
+        runs::finish(&db, id, next, false)?;
+    }
+    assert!(runs::owner(&db, run).is_err());
+    let denied = runs::begin(&db, &conn, 4)?;
+    runs::finish(&db, id, denied, true)?;
+    assert!(!runs::authorized(&db, &conn)?);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM kb_connector_run", [], |r| r
+            .get::<_, i64>(0))?,
+        30
+    );
+    runs::remove(&db, id)?;
+    assert!(runs::latest(&db, id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn trusted_project_boundaries_ignore_markdown_like_headers() {
+    let raw = "## AI 摘要\r\n原始字段\n## 描述\n原文";
+    let split = raw.find("## 描述").unwrap();
+    let row = Summary {
+        issue_key: Some("ERP-12".into()),
+        boundaries: vec![(0, "工单字段".into()), (split, "描述".into())],
+        ..Default::default()
+    };
+    let original = jobs::info(raw, &row, 0, true);
+    assert_eq!(original.raw_start, 0);
+    assert_eq!(original.source_kind, "original");
+    let prefix = "摘要\n";
+    let mixed = jobs::info(&format!("{prefix}{raw}"), &row, prefix.len(), true);
+    assert_eq!(mixed.raw_start, prefix.len());
+    assert_eq!(mixed.segments[1].range.start, prefix.len() + split - 1);
+    assert_eq!(mixed.segments[1].label, "描述");
+}
+
+#[test]
+fn optional_attachment_does_not_mask_revoked_access() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let site = TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("http://{}/site", site.local_addr()?);
+    let worker = std::thread::spawn(move || {
+        for code in ["200 OK", "403 Forbidden"] {
+            let (mut socket, _) = site.accept().unwrap();
+            let mut headers = [0; 4096];
+            socket.read(&mut headers).unwrap();
+            let body = json!({"id":"42","key":"ERP-42","fields":{
+                "description":"测试", "attachment":[{"filename":"test.png","content":"/site/secure/attachment/123/test.png"}]
+            }}).to_string();
+            write!(socket, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut config = cfg(base);
+    config.comments = false;
+    let conn = Store::default().resolve(secret(config), true)?;
+    let mut client = http::Client::new(&conn, None, None)?;
+    client.assets = Some((temp.path(), 1024));
+    assert!(client
+        .fetch("42")
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("授权已变化"));
+    worker.join().unwrap();
+    assert!(client
+        .check()
+        .unwrap_err()
+        .to_string()
+        .contains("授权已变化"));
     Ok(())
 }

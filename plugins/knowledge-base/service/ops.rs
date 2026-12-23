@@ -7,8 +7,37 @@ impl Studio {
         match op {
             Knowledge(cmd) => {
                 self.library.ensure_ready()?;
+                if let Note::List {
+                    filter: kb::Filter::Search,
+                    query,
+                    offset,
+                } = &cmd
+                {
+                    return note(self.search_page(
+                        query,
+                        *offset,
+                        None,
+                        &Default::default(),
+                        false,
+                    )?);
+                }
                 ensure!(!matches!(cmd, Note::Sync { .. }), "需预览并确认导入");
-                note(self.kb.handle(cmd)?)
+                let published = matches!(
+                    cmd,
+                    Note::Change {
+                        action: kb::Action::Publish,
+                        ..
+                    }
+                );
+                let mut view = self.kb.handle(cmd)?;
+                if published {
+                    if let Some(card) = view.selected.as_ref() {
+                        if self.remind_vectors(&[(card.id, card.version)]) {
+                            view.notice = "已发布。可在知识库设置检查语义覆盖并补建缺失片段".into();
+                        }
+                    }
+                }
+                note(view)
             }
             Propose { title, text } => {
                 self.library.ensure_ready()?;

@@ -1,4 +1,239 @@
 use super::*;
+
+#[test]
+fn model_confirmation_rechecks_current_settings_before_dispatch() -> Result<()> {
+    use dj_studio::ai::{Provider, Roles};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join(dj_profile::MODELS);
+    let provider = Provider {
+        id: "mock".into(),
+        model: "before".into(),
+        base_url: "http://127.0.0.1".into(),
+        vision: true,
+        ..Default::default()
+    };
+    let roles = Roles {
+        chat: provider.id.clone(),
+        ..Default::default()
+    };
+    let binding = dj_studio::selection(&provider);
+    let mut config = serde_json::json!({"providers": [{"provider": provider}], "roles": roles});
+    vault::save(&path, &config)?;
+    let cached = crate::ai::Service::public_view(root)?;
+    for scene in ["vision-ingest", "classify"] {
+        check_capture_model(root, root, &cached, scene, &binding)?;
+    }
+    config["providers"][0]["provider"]["model"] = "after".into();
+    vault::save(&path, &config)?;
+    for scene in ["vision-ingest", "classify"] {
+        assert!(check_capture_model(root, root, &cached, scene, &binding).is_err());
+    }
+    Ok(())
+}
+
+fn capture_studio() -> Result<(tempfile::TempDir, Studio)> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("profile");
+    fs::create_dir(&root)?;
+    let studio = Studio::new(
+        &root,
+        "capture-test",
+        &temp.path().join("bundle"),
+        dj_native::public_key()?,
+    )?;
+    studio.kb.portable_library()?;
+    Ok((temp, studio))
+}
+
+#[test]
+fn processing_another_file_discards_settings_preview() -> Result<()> {
+    let (temp, mut studio) = capture_studio()?;
+    let sample = temp.path().join("sample.unknown");
+    let file = temp.path().join("next.png");
+    fs::write(&sample, b"trial")?;
+    fs::write(&file, b"first")?;
+    studio.scan.collect(
+        &studio.home,
+        vec![
+            sample.to_string_lossy().into(),
+            file.to_string_lossy().into(),
+        ],
+    )?;
+    let input = dj_studio::processing::PreviewInput {
+        category: "工作".into(),
+        private: false,
+        once: None,
+    };
+    studio.preview_file(studio.scan.token, 0, input, true, None, None)?;
+    assert!(studio.scan.preview.is_some());
+    fs::write(&file, b"changed")?;
+    studio.process(1, None, None, None, &Metadata::default())?;
+    assert!(
+        studio.scan.preview.is_none(),
+        "旧的设置试跑不应阻塞批量队列"
+    );
+    Ok(())
+}
+
+#[test]
+fn sensitive_destination_is_private_in_preview() -> Result<()> {
+    let (temp, mut studio) = capture_studio()?;
+    let path = temp.path().join("sample.unknown");
+    fs::write(&path, b"sample")?;
+    studio
+        .scan
+        .collect(&studio.home, vec![path.to_string_lossy().into()])?;
+    let input = dj_studio::processing::PreviewInput {
+        category: "-----BEGIN PRIVATE KEY-----".into(),
+        private: false,
+        once: None,
+    };
+    studio.preview_file(studio.scan.token, 0, input, false, None, None)?;
+    assert!(studio.scan.preview.as_ref().unwrap().view.private);
+    Ok(())
+}
+
+#[test]
+fn damaged_image_waits_for_link_confirmation_without_writing() -> Result<()> {
+    let (temp, mut studio) = capture_studio()?;
+    let path = temp.path().join("broken.png");
+    fs::write(&path, b"invalid image")?;
+    studio
+        .scan
+        .collect(&studio.home, vec![path.to_string_lossy().into()])?;
+    let meta = Metadata {
+        tags: vec!["资料".into()],
+        classify: Some("must-not-send".into()),
+        ..Default::default()
+    };
+    studio.process(0, Some(true), None, Some(("工作".into(), false)), &meta)?;
+    let trial = studio
+        .scan
+        .preview
+        .as_ref()
+        .context("解析失败应等待用户确认")?;
+    assert_eq!(trial.view.status, Status::Failed);
+    assert_eq!(trial.view.category, "工作");
+    assert_eq!(trial.view.archive, Some(true));
+    assert!(trial.view.from_confirmation && trial.metadata.classify.is_none());
+    assert_eq!(trial.metadata.tags, meta.tags);
+    assert!(!studio.scan.files[0].card.blocked);
+    let db = database(&studio.home)?;
+    for table in ["capture_log", "entries", "revisions", "vectors"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, usize>(0))?,
+            0
+        );
+    }
+    assert!(!studio.home.join("assets").exists());
+    Ok(())
+}
+
+#[test]
+fn preview_scope_resets_even_if_the_library_was_copied() {
+    let first = Scan::default();
+    let restored = Scan::default();
+    assert_ne!(first.token, 0);
+    assert!(first.matches(first.token));
+    assert!(!restored.matches(first.token));
+    assert!(!restored.matches(0));
+}
+#[test]
+fn structured_sync_reuses_sheet_positions() -> Result<()> {
+    let raw=serde_json::json!({"status":"text","text":"甲\n乙\n","groups":[[0,4,"表 · 第 7 行"],[4,8,"表 · 第 8 行"]]}).to_string();
+    let (text, groups) = structured(&raw)?;
+    assert_eq!(groups[1].label, "表 · 第 8 行");
+    assert_eq!(&text[groups[1].range.clone()], "乙\n");
+    assert!(structured(r#"{"status":"text","text":"甲","groups":[[0,1,"越界"]]}"#).is_err());
+    assert!(structured(r#"{"status":"empty","reason":"需 OCR"}"#).is_err());
+    Ok(())
+}
+#[test]
+fn preview_is_bounded() -> Result<()> {
+    use super::preview::*;
+    use dj_studio::processing::{Recipe, Status};
+    assert!(needs_confirmation(Recipe::Document, false));
+    assert!(needs_confirmation(Recipe::Legacy, true));
+    assert!(!needs_confirmation(Recipe::Legacy, false));
+    assert!(samples(0).is_empty());
+    assert_eq!(samples(1), vec![0]);
+    assert_eq!(samples(2), vec![0, 1]);
+    assert_eq!(samples(10000), vec![0, 5000, 9999]);
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("library");
+    let mut k = Knowledge::open(&root)?;
+    let db = database(&root)?;
+    let path = d.path().join("demo.md");
+    let body = format!("# 政策\n{}\n# 标题\n中间\n# 末尾\n末", "条".repeat(801));
+    fs::write(&path, &body)?;
+    let mut scan = Scan::default();
+    scan.collect(&root, vec![path.to_string_lossy().into()])?;
+    let counts = || -> Result<Vec<i64>> {
+        ["entries", "revisions", "chunks", "vectors", "capture_log"]
+            .iter()
+            .map(|t| Ok(db.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))?))
+            .collect()
+    };
+    let before = counts()?;
+    let result = parse(&scan.files[0], Recipe::Document, |ext, _| {
+        assert_eq!(ext, "k2:txt");
+        Ok(serde_json::json!({"status":"text","text":body,"groups":[]}).to_string())
+    })?;
+    assert_eq!(result.status, Status::Text);
+    assert_eq!(result.segments, dj_knowledge::segments::document(&body));
+    assert_eq!(result.samples().len(), 3);
+    assert!(result
+        .samples()
+        .iter()
+        .all(|(_, s)| s.chars().count() <= 300));
+    assert_eq!(counts()?, before);
+    assert!(!root.join("assets").exists());
+    let draft = kb::Draft {
+        body: body.clone(),
+        reference: "doc.md".into(),
+        title: "政策".into(),
+        ..Default::default()
+    };
+    let info = dj_knowledge::RevisionInfo {
+        segments: result.segments.clone(),
+        ..Default::default()
+    };
+    k.sync_with_info("本地文件", vec![(draft.clone(), info.clone())])?;
+    let id = k.by_source("本地文件", "doc.md")?.unwrap().id;
+    assert_eq!(counts()?[2], 0);
+    k.handle(Note::Change {
+        id,
+        action: kb::Action::Publish,
+    })?;
+    let positions = db
+        .prepare("SELECT lo,hi,label FROM kb_chunks WHERE id=? ORDER BY lo")?
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, usize>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(positions.len(), result.segments.len());
+    for ((lo, hi, label), seg) in positions.iter().zip(&result.segments) {
+        assert_eq!(&body[*lo..*hi], body[seg.range.clone()].trim());
+        assert_eq!(label, &seg.label);
+    }
+    assert_eq!(
+        k.sync_with_info("本地文件", vec![(draft, info)])?
+            .sync
+            .unwrap()
+            .unchanged,
+        1
+    );
+    assert_eq!(counts()?[1], 1);
+    fs::write(&path, "changed")?;
+    assert!(parse(&scan.files[0], Recipe::Document, |_, _| panic!()).is_err());
+    Ok(())
+}
 #[test]
 fn selected_folder_scans_without_following_duplicates_or_build_output() -> Result<()> {
     let d = tempfile::tempdir()?;

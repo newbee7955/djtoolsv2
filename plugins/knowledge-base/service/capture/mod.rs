@@ -1,6 +1,14 @@
 use super::*;
 use rusqlite::Connection;
+mod preview;
+impl Scan {
+    pub(in crate::studio) fn scope_token(&self) -> u64 {
+        self.token
+    }
+}
+pub(in crate::studio) use preview::structured;
 mod scan;
+use dj_studio::processing::{may_send, Recipe, Status, Trigger};
 pub(super) mod storage;
 pub(super) use scan::Scan;
 use storage::select;
@@ -52,7 +60,7 @@ fn apply_metadata(draft: &mut kb::Draft, meta: &Metadata) -> Result<()> {
 use rusqlite::{params, OptionalExtension};
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{Read, Write},
 };
 pub fn prefs(root: &Path) -> Result<Prefs> {
     vault::load(&root.join("capture.dat"))
@@ -144,6 +152,30 @@ fn jobs(db: &Connection) -> Result<Vec<Job>> {
     v.sort_by_key(|j| std::cmp::Reverse(j.time));
     Ok(v)
 }
+fn check_capture_model(
+    root: &Path,
+    home: &Path,
+    models: &dj_studio::ai::View,
+    scene: &str,
+    binding: &str,
+) -> Result<()> {
+    crate::progress::check()?;
+    ensure!(
+        kb_home(root)? == home && prefs(root)?.ai && !dj_profile::options(root)?.private_first,
+        "知识库、AI 或私密设置已变化，请重新确认"
+    );
+    let current = crate::ai::Service::public_view(root)?;
+    ensure!(
+        [models, &current].into_iter().all(|view| view
+            .chat(scene)
+            .map(dj_studio::selection)
+            .as_deref()
+            == Some(binding)),
+        "模型授权失效"
+    );
+    crate::progress::check()
+}
+
 fn allow_image(db: &Connection, key: &str, text: &str, private: bool, enabled: bool) -> Result<()> {
     let restricted:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE source_key=? AND (private OR paused OR archived OR trashed))",[key],|r|r.get(0))?;
     ensure!(enabled, "知识库 AI 已停用");
@@ -226,7 +258,33 @@ pub(super) fn archive(home: &Path, hash: &str, ext: &str, bytes: &[u8]) -> Resul
 }
 impl Studio {
     pub(super) fn cap_view(&self, notice: String, switched: bool) -> Result<Update> {
-        let db = database(&self.home)?;
+        // Trials must not initialize or repair tables, even while refreshing the UI.
+        let db = if self.scan.preview.is_some() {
+            Connection::open_with_flags(
+                self.home.join("knowledge.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?
+        } else {
+            database(&self.home)?
+        };
+        let templates = if self.scan.preview.is_some() {
+            let mut q = db.prepare("SELECT template FROM record_types ORDER BY id")?;
+            let mut result = vec![];
+            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                let t: dj_knowledge::records::Template = serde_json::from_str(&row?)?;
+                if !t.builtin() {
+                    result.push((t.id, t.label))
+                }
+            }
+            result
+        } else {
+            self.kb
+                .portable_library()?
+                .templates
+                .into_iter()
+                .map(|t| (t.id, t.label))
+                .collect()
+        };
         let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, usize>(0));
         let mut p = prefs(&self.root)?;
         p.paused = count("SELECT paused FROM native_settings WHERE id=1")? != 0;
@@ -256,7 +314,8 @@ impl Studio {
             chunks:count("SELECT count(*) FROM chunks JOIN eligible ON entry=id AND version=published")?,
             vector_bytes:db.query_row("SELECT coalesce(sum(length(embedding)),0) FROM vectors",[],|r|r.get(0))?,
             vectors:self.kb.vector_count(&self.ai.view().embedding_id()).unwrap_or_default(),
-            templates:self.kb.portable_library()?.templates.into_iter().map(|t|(t.id,t.label)).collect(),
+            templates,
+            policies:processing::list(&db)?,preview:self.scan.preview.as_ref().map(|t|t.view.clone()),
             jobs:history,files,token:self.scan.token,skipped:self.scan.skipped,notice,switched
         })))
     }
@@ -267,72 +326,112 @@ impl Studio {
         vision: Option<&str>,
         destination: Option<(String, bool)>,
         meta: &Metadata,
-    ) -> Result<(Option<i64>, String, bool)> {
+        trial: Option<(&preview::Trial, bool)>,
+    ) -> Result<Option<(Option<i64>, String, bool)>> {
         let e = self.scan.files.get(index).context("文件没有预览")?;
         ensure!(!e.card.blocked, "文件不可收录");
-        let mut file = e.check()?;
         let p = prefs(&self.root)?;
-        let archive_pref = archive_this.unwrap_or(p.archive);
-        let mut copied = !e.link_only && archive_pref && e.card.size <= u64::from(p.limit_mb) << 20;
         let img = !e.link_only && scan::image(&e.ext);
-        let mut bytes = Vec::new();
-        if copied || img {
-            std::io::Read::by_ref(&mut file)
-                .take(104857601)
-                .read_to_end(&mut bytes)?;
-            ensure!(hex::encode(Sha256::digest(&bytes)) == e.hash, "文件已变化");
-            file.rewind()?;
-        }
-        let mut reference_only = e.link_only;
-        let mut body = if reference_only {
-            String::new()
+        let (category, private) = destination.unwrap_or_default();
+        let category = if !meta.category.trim().is_empty() {
+            meta.category.trim()
+        } else if !category.trim().is_empty() {
+            category.trim()
         } else if img {
-            match ocr_image(&bytes) {
-                Ok(text) => text,
-                Err(_) if vision.is_none() && decode_image(&bytes).is_err() => {
-                    copied = false;
-                    reference_only = true;
-                    String::new()
-                }
-                Err(_) if !bytes.is_empty() && vision.is_none() => {
-                    format!(
-                        "图片附件 {}（未识别文字，请手动补充）\n{}",
-                        clean_title(&e.card.name),
-                        e.hash
-                    )
-                }
-                Err(error) => return Err(error),
-            }
+            "图片"
         } else {
-            let ext = match e.ext.as_str() {
-                "docx" | "xlsx" | "xls" | "ods" | "pptx" | "pdf" | "html" | "htm" | "json"
-                | "jsonl" => e.ext.as_str(),
-                _ => "txt",
-            };
-            let result = self.library.run("extract", "", ext, Some(file));
-            let result = if result.is_err() && matches!(ext, "json" | "jsonl") {
-                self.library.run("extract", "", "txt", Some(e.check()?))
-            } else {
-                result
-            };
-            crate::progress::check()?;
-            match result {
-                Ok(text) if !text.trim().is_empty() && text.len() <= kb::MAX_BODY_BYTES => text,
-                _ => {
-                    reference_only = true;
-                    copied = false;
-                    String::new()
-                }
-            }
+            "本地资料"
         };
-        if reference_only {
-            body = format!(
-                "{}（{} 字节）\n文件超限、不支持解析或提取失败，仅保留链接。请从来源定位原文件。",
-                clean_title(&e.card.name),
-                e.card.size
+        let db = database(&self.home)?;
+        let policy = processing::policy(&db, category)?;
+        let requested_private = private;
+        let private = private
+            || self.options.private_first
+            || processing::private_space(&db, category)?
+            || kb::sensitive(category)
+            || meta.tags.iter().any(|t| kb::sensitive(t));
+        let recipe = trial.map(|(t, _)| t.view.recipe).unwrap_or_else(|| {
+            if policy.recipe == Some(Recipe::Document) {
+                Recipe::Document
+            } else {
+                Recipe::Legacy
+            }
+        });
+        ensure!(
+            trial.is_some() || recipe != Recipe::Document,
+            "请先预览制度文档并确认"
+        );
+        let mut parsed = preview::parse(e, recipe, |ext, file| {
+            self.library.run("extract", "", ext, Some(file))
+        })?;
+        let reference_only = trial.is_some_and(|(_, link)| link);
+        if let Some((t, _)) = trial {
+            ensure!(
+                t.rev == policy.rev && t.hash == parsed.hash()? && t.view.private == private,
+                "策略、权限或文件已变化，请重新预览"
             );
         }
-        e.check()?;
+        ensure!(parsed.status != Status::Blocked, "文件不可收录");
+        let body_is_empty = img && vision.is_some() && parsed.status == Status::Empty;
+        if trial.is_none() && parsed.status != Status::Text && !body_is_empty {
+            // Discovery can require the actual parser (e.g. an encrypted PDF).
+            // Keep the result and pause the batch without recording a failure.
+            self.preview_file(
+                self.scan.token,
+                index,
+                dj_studio::processing::PreviewInput {
+                    category: category.to_owned(),
+                    private: requested_private,
+                    once: None,
+                },
+                false,
+                Some((meta, archive_this)),
+                Some((parsed, policy)),
+            )?;
+            return Ok(None);
+        }
+        let mut body = if reference_only {
+            ensure!(parsed.status != Status::Text, "可解析的文件请按正文收录");
+            format!(
+                "{}（{} 字节）\n仅保留链接，请从来源定位原文件。",
+                clean_title(&e.card.name),
+                e.card.size
+            )
+        } else if body_is_empty {
+            format!("图片附件 {}", clean_title(&e.card.name))
+        } else {
+            ensure!(
+                parsed.status == Status::Text,
+                "{} · {}，请预览后明确选择是否仅保存链接",
+                parsed.status.label(),
+                parsed.reason
+            );
+            std::mem::take(&mut parsed.text)
+        };
+        let archive_pref = archive_this.unwrap_or(p.archive);
+        let copied = !reference_only && archive_pref && e.card.size <= u64::from(p.limit_mb) << 20;
+        let mut bytes = Vec::new();
+        let file = e.check()?;
+        if copied || vision.is_some() {
+            file.take(104857601).read_to_end(&mut bytes)?;
+            ensure!(hex::encode(Sha256::digest(&bytes)) == e.hash, "文件已变化");
+        }
+        if vision.is_some() || meta.classify.is_some() {
+            ensure!(
+                may_send(
+                    Trigger::Manual,
+                    policy.offers_capture_ai(),
+                    p.ai,
+                    true,
+                    private
+                        || reference_only
+                        || kb::sensitive(&body)
+                        || kb::sensitive(&clean_title(&e.card.name))
+                ),
+                "策略、私密或敏感限制禁止调用模型"
+            );
+            crate::progress::check()?;
+        }
         let path = e.path.to_string_lossy().to_string();
         let reference = hex::encode(Sha256::digest(path.to_lowercase()));
         let source = if reference_only {
@@ -347,19 +446,30 @@ impl Studio {
                 &database(&self.home)?,
                 &format!("{source}\n{reference}"),
                 &body,
-                self.options.private_first,
+                private,
                 p.ai,
             )?;
             let mut png = std::io::Cursor::new(Vec::new());
             decode_image(&bytes)?
                 .thumbnail(1280, 1280)
                 .write_to(&mut png, image::ImageFormat::Png)?;
+            ensure!(
+                !processing::private_space(&db, category)?
+                    && processing::policy(&db, category)? == policy,
+                "空间或处理策略已变化，请重新确认"
+            );
+            check_capture_model(
+                &self.root,
+                &self.home,
+                &self.ai.view(),
+                "vision-ingest",
+                binding,
+            )?;
             let description = self.ai.describe_document(binding, png.get_ref())?;
             e.check()?;
             body = format!("{body}\n\n## 图片说明（AI 生成，请复核）\n{description}");
         }
-        let (category, private) = destination.unwrap_or_default();
-        let category = category.trim();
+
         ensure!(
             category.is_empty()
                 || (category.len() <= 128
@@ -388,12 +498,23 @@ impl Studio {
         if copied {
             archive(&self.home, &e.hash, &e.ext, &bytes)?;
         }
+        e.check()?;
+        crate::progress::check()?;
+        ensure!(
+            processing::policy(&db, category)? == policy,
+            "处理策略已变化，请重新预览"
+        );
+        let mut info = dj_knowledge::RevisionInfo::default();
+        if reference_only {
+            info.source_kind = "link".into()
+        } else if vision.is_some() {
+            info.source_kind = "generated".into()
+        } else if recipe == Recipe::Document {
+            info.segments = parsed.segments
+        }
         let result = self
             .kb
-            .handle(Note::Sync {
-                source: source.clone(),
-                items: vec![draft],
-            })?
+            .sync_with_info(&source, vec![(draft, info)])?
             .sync
             .context("收录结果缺失")?;
         let db = database(&self.home)?;
@@ -427,7 +548,7 @@ impl Studio {
         {
             status.push_str(" · 来源追踪失败")
         }
-        Ok((id, status, undo))
+        Ok(Some((id, status, undo)))
     }
     fn process(
         &mut self,
@@ -437,7 +558,55 @@ impl Studio {
         destination: Option<(String, bool)>,
         meta: &Metadata,
     ) -> Result<String> {
-        let outcome = self.read_document(index, archive, vision, destination, meta);
+        let entry = self.scan.files.get(index).context("请重新扫描")?;
+        // An unrelated trial must not pause the batch or retain its grant.
+        let previewed = self
+            .scan
+            .preview
+            .take()
+            .is_some_and(|t| t.view.index == index);
+        let (category, private) = destination.clone().unwrap_or_default();
+        let category = if !meta.category.trim().is_empty() {
+            meta.category.trim()
+        } else if !category.trim().is_empty() {
+            category.trim()
+        } else if scan::image(&entry.ext) {
+            "图片"
+        } else {
+            "本地资料"
+        };
+        let policy = processing::policy(&database(&self.home)?, category)?;
+        if preview::needs_confirmation(policy.recipe.unwrap_or(Recipe::Legacy), entry.link_only)
+            || previewed
+        {
+            self.preview_file(
+                self.scan.token,
+                index,
+                dj_studio::processing::PreviewInput {
+                    category: category.to_owned(),
+                    private,
+                    once: None,
+                },
+                false,
+                Some((meta, archive)),
+                None,
+            )?;
+            return Ok("请核对解析结果后逐项确认，未发送给模型".into());
+        }
+        let Some(outcome) = self
+            .read_document(index, archive, vision, destination, meta, None)
+            .transpose()
+        else {
+            return Ok("未提取到正文，请核对后仅保存链接或跳过".into());
+        };
+        self.record_outcome(index, meta, outcome)
+    }
+    fn record_outcome(
+        &mut self,
+        index: usize,
+        meta: &Metadata,
+        outcome: Result<(Option<i64>, String, bool)>,
+    ) -> Result<String> {
         let (entry, mut status, undo) = match outcome {
             Ok(item) => item,
             Err(e) => (
@@ -468,27 +637,32 @@ impl Studio {
             return "";
         };
         let result = (|| -> Result<()> {
-            ensure!(
-                prefs(&self.root)?.ai
-                    && self
-                        .ai
-                        .view()
-                        .chat("classify")
-                        .map(dj_studio::selection)
-                        .as_ref()
-                        == Some(binding),
-                "模型授权失效"
-            );
             let c = self
                 .kb
                 .handle(Note::Open { id })?
                 .selected
                 .context("资料不存在")?;
             ensure!(c.review && !c.private, "仅普通待审资料可归类");
+            let db = database(&self.home)?;
+            let policy = processing::policy(&db, &c.category)?;
+            ensure!(policy.offers_capture_ai(), "当前空间不允许 AI 整理");
+            crate::progress::check()?;
             let selected = vec![(id, c.version)];
             let v = self
                 .kb
                 .record_assist(Default::default(), selected.clone(), |p| {
+                    ensure!(
+                        !processing::private_space(&db, &c.category)?
+                            && processing::policy(&db, &c.category)? == policy,
+                        "空间或处理策略已变化，请重新确认"
+                    );
+                    check_capture_model(
+                        &self.root,
+                        &self.home,
+                        &self.ai.view(),
+                        "classify",
+                        binding,
+                    )?;
                     self.ai.chat("classify", p)
                 })?;
             let suggestion = v.suggestion.context("归类失败")?;
@@ -555,6 +729,100 @@ impl Studio {
         let notice = match action {
             Confirm(..) => bail!("重复的确认指令"),
             Refresh => String::new(),
+            Preview {
+                settings,
+                token,
+                index,
+                category,
+                private,
+                once,
+            } => {
+                let input = dj_studio::processing::PreviewInput {
+                    category,
+                    private,
+                    once,
+                };
+                self.preview_file(token, index, input, settings, None, None)?;
+                "解析试跑完成，未入库、未调用模型".into()
+            }
+            ApplyPreview {
+                input,
+                vision,
+                token,
+                index,
+                nonce,
+                archive,
+                link,
+            } => {
+                ensure!(self.scan.token == token && token != 0, "请重新扫描");
+                let trial = self
+                    .scan
+                    .preview
+                    .take()
+                    .filter(|t| {
+                        t.view.index == index
+                            && t.view.nonce == nonce
+                            && !t.view.settings
+                            && t.view.input == input
+                    })
+                    .context("请重新预览")?;
+                let destination = Some((trial.view.category.clone(), trial.view.private));
+                let metadata = Metadata {
+                    classify: meta.classify.clone(),
+                    tags: trial.metadata.tags.clone(),
+                    kind: trial.metadata.kind.clone(),
+                    ..Default::default()
+                };
+                ensure!(
+                    vision.is_none()
+                        || (!link
+                            && metadata.classify.is_none()
+                            && self
+                                .ai
+                                .view()
+                                .chat("vision-ingest")
+                                .map(dj_studio::selection)
+                                == vision),
+                    "请重新确认视觉模型"
+                );
+                let result = self
+                    .read_document(
+                        index,
+                        trial.view.archive.or(archive),
+                        vision.as_deref(),
+                        destination,
+                        &metadata,
+                        Some((&trial, link)),
+                    )?
+                    .context("请重新预览")?;
+                self.record_outcome(index, &metadata, Ok(result))?
+            }
+            DismissPreview { token, nonce } => {
+                ensure!(
+                    self.scan.token == token
+                        && self
+                            .scan
+                            .preview
+                            .as_ref()
+                            .is_some_and(|t| t.view.nonce == nonce),
+                    "试跑已失效"
+                );
+                self.scan.preview = None;
+                "已跳过本次试跑".into()
+            }
+            SavePolicy {
+                token,
+                space,
+                policy,
+            } => {
+                ensure!(
+                    self.scan.matches(token),
+                    "知识库或文件选择已变化，请刷新后重新保存"
+                );
+                processing::save(&mut database(&self.home)?, &space, policy)?;
+                self.scan.preview = None;
+                "空间处理策略已更新".into()
+            }
             Save(p) => {
                 let paused: bool = database(&self.home)?.query_row(
                     "SELECT paused FROM native_settings WHERE id=1",

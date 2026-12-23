@@ -1967,6 +1967,7 @@ dependencies = [
 name = "dj-knowledge-model"
 version = "2.0.0"
 dependencies = [
+ "pulldown-cmark",
  "serde",
 ]
 

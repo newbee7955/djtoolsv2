@@ -130,6 +130,8 @@ pub(super) struct Client<'a> {
     agent: ureq::Agent,
     auth: Zeroizing<String>,
     last: Cell<Option<Instant>>,
+    denied: Cell<bool>,
+    pub(super) gate: Option<&'a dyn Fn() -> Result<()>>,
     cancel: Option<&'a AtomicBool>,
 }
 impl<'a> Client<'a> {
@@ -162,6 +164,8 @@ impl<'a> Client<'a> {
             agent,
             auth: Zeroizing::new(auth),
             last: Cell::new(None),
+            denied: Cell::new(false),
+            gate: None,
             cancel,
         })
     }
@@ -178,6 +182,7 @@ impl<'a> Client<'a> {
         }
     }
     fn active(&self) -> Result<()> {
+        ensure!(!self.denied.get(), "来源授权已变化，请重新授权");
         ensure!(
             !self.cancel.is_some_and(|x| x.load(Ordering::Acquire)),
             "已取消同步"
@@ -214,6 +219,9 @@ impl<'a> Client<'a> {
                 )?;
             }
             self.active()?;
+            if let Some(check) = self.gate {
+                check()?;
+            }
             self.last.set(Some(Instant::now()));
             let mut response = match self
                 .agent
@@ -223,8 +231,14 @@ impl<'a> Client<'a> {
                 .call()
             {
                 Ok(r) => r,
-                Err(ureq::Error::StatusCode(401)) => bail!("认证失败（401），请检查 PAT 或密码"),
-                Err(ureq::Error::StatusCode(403)) => bail!("访问被拒绝（403），请核对账号权限"),
+                Err(ureq::Error::StatusCode(401)) => {
+                    self.denied.set(true);
+                    bail!("认证失败（401），请检查 PAT 或密码")
+                }
+                Err(ureq::Error::StatusCode(403)) => {
+                    self.denied.set(true);
+                    bail!("访问被拒绝（403），请核对账号权限")
+                }
                 Err(ureq::Error::StatusCode(404)) => bail!("远程页面或接口不存在（404）"),
                 Err(ureq::Error::StatusCode(429 | 500 | 502 | 503 | 504)) if backoff > 0 => {
                     self.wait(Duration::from_secs(backoff))?;
@@ -333,7 +347,7 @@ impl<'a> Client<'a> {
         let (title, version, updated) = if self.jira() {
             let fields = &v["fields"];
             let key = text(&v["key"]);
-            ensure!(safe_key(&key), "问题编号无效");
+            ensure!(issue_key(&key), "问题编号无效");
             (
                 format!("{} {}", key, text(&fields["summary"])),
                 text(&fields["updated"]),
@@ -351,6 +365,7 @@ impl<'a> Client<'a> {
             )
         };
         Ok(Summary {
+            issue_key: self.jira().then(|| text(&v["key"]).to_ascii_uppercase()),
             id,
             title: clip(&title, 120),
             version: clip(&version, 80),
@@ -584,7 +599,7 @@ impl<'a> Client<'a> {
     }
     pub(super) fn fetch(&self, id: &str) -> Result<(kb::Draft, Summary, String)> {
         let raw = self.page(id, true)?;
-        let row = self.summary(&raw)?;
+        let mut row = self.summary(&raw)?;
         ensure!(row.id == id, "服务器返回的编号与所选条目不匹配");
         let mut tags = vec![format!("类型:{}", self.c.kind)];
         let (mut body, location, mut category) = if self.jira() {
@@ -594,17 +609,25 @@ impl<'a> Client<'a> {
             let url = format!("{}/browse/{key}", self.c.base);
             let mut md=format!("- 项目：{project} · 类型：{} · 状态：{} · 优先级：{}\n- 经办人：{} · 报告人：{}\n- 创建：{} · 更新：{}\n- 来源：{url}\n\n## 描述\n{}",
                 text(&f["issuetype"]["name"]),text(&f["status"]["name"]),text(&f["priority"]["name"]),person(&f["assignee"]),person(&f["reporter"]),text(&f["created"]),row.updated,remote::jira_markdown(&f["description"]));
+            row.boundaries.push((0, "工单字段".into()));
+            if let Some(start) = md.find("\n\n## 描述") {
+                row.boundaries.push((start, "描述".into()));
+            }
             for item in f["labels"].as_array().into_iter().flatten().take(5) {
                 tags.push(clip(&text(item), 24));
             }
             if self.c.comments {
                 let comments = self.comments(id)?;
                 if !comments.is_empty() {
+                    row.boundaries.push((md.len(), "评论".into()));
                     md.push_str("\n\n## 评论");
                     md.push_str(&comments);
                 }
             }
             for (i, file) in f["attachment"].as_array().into_iter().flatten().enumerate() {
+                if i == 0 {
+                    row.boundaries.push((md.len(), "附件".into()));
+                }
                 let name = clip(&text(&file["filename"]), 120);
                 let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                 if i < 20
@@ -694,6 +717,8 @@ impl<'a> Client<'a> {
                 cat,
             )
         };
+        // Optional attachment fallbacks must never mask revoked credentials.
+        self.active()?;
         if self.jira() && !self.c.category.trim().is_empty() {
             category = self.c.category.clone();
         }
@@ -703,7 +728,12 @@ impl<'a> Client<'a> {
             end -= 1;
         }
         category.truncate(end);
-        body.retain(|x| x != '\0');
+        if body.contains('\0') {
+            for (start, _) in &mut row.boundaries {
+                *start -= body[..*start].matches('\0').count();
+            }
+            body.retain(|x| x != '\0');
+        }
         ensure!(
             body.len() <= kb::MAX_BODY_BYTES,
             "正文超过 2 MiB，请缩小范围"

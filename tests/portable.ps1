@@ -1,5 +1,9 @@
 #requires -Version 5.1
-param([Parameter(Mandatory)][string]$Base,[Parameter(Mandatory)][string]$Packages)
+param(
+    [Parameter(Mandatory)][string]$Base,
+    [Parameter(Mandatory)][string]$Packages,
+    [string]$UiOnlyUpgrade
+)
 $ErrorActionPreference = 'Stop'
 $Base = (Resolve-Path -LiteralPath $Base).Path
 $Packages = (Resolve-Path -LiteralPath $Packages).Path
@@ -112,6 +116,7 @@ try {
     Set-Content -LiteralPath $marker -Value 'retain'
     $engine=Join-Path $Base 'runtime/2.2.2/dj-ui.exe'
     $runtimeHash=(Get-FileHash -LiteralPath $engine).Hash
+    $verifiedUiOnly = $false
     foreach ($id in 'dev-toys','file-workspace','knowledge-base','markdown-editor','settings','video-downloader','samba-manager','time-album','clipboard-history','lan-transfer','image-editor','drop-shelf','remote-assist','video-analyzer','object-storage','screen-recorder') {
         $prior=(Get-DoujiaoInstalled)[$id].current.version
         $parsed = [version]$prior
@@ -123,7 +128,8 @@ try {
         $peerHash=(Get-FileHash -LiteralPath $peer).Hash
         $priorHash=(Get-FileHash -LiteralPath "$root/native-v1/apps/$id/$prior/app.exe").Hash
         $view="$root/native-v1/apps/$id/$prior/view.dll"
-        if ((Get-DoujiaoInstalled)[$id].current.api -eq 3) {
+        $priorApi = (Get-DoujiaoInstalled)[$id].current.api
+        if ($priorApi -eq 3) {
             $viewHash=(Get-FileHash -LiteralPath $view).Hash
         }
         Invoke-DoujiaoFixture --upgrade $sample | Out-Null
@@ -132,7 +138,13 @@ try {
         Invoke-DoujiaoFixture --check-app $id | Out-Null
         Invoke-DoujiaoFixture --check-ui $id | Out-Null
         if ((Get-DoujiaoInstalled)[$id].current.version -ne $next) {throw 'Upgrade failed'}
-        if ((Get-FileHash -LiteralPath "$root/native-v1/apps/$id/$next/app.exe").Hash -eq $priorHash){throw 'Sample has not replaced the actual controller'}
+        $nextHash = (Get-FileHash -LiteralPath "$root/native-v1/apps/$id/$next/app.exe").Hash
+        if ($id -eq $UiOnlyUpgrade) {
+            if ($priorApi -ne 3 -or (Get-DoujiaoInstalled)[$id].current.api -ne 3) { throw 'A UI-only upgrade requires two signed API 3 views' }
+            if ($nextHash -ne $priorHash) { throw 'UI-only upgrade unexpectedly changed the controller' }
+            $verifiedUiOnly = $true
+            Write-Host "$id UI-only upgrade changed the signed view and retained the controller PASS"
+        } elseif ($nextHash -eq $priorHash) { throw 'Sample has not replaced the actual controller' }
         Invoke-DoujiaoFixture --rollback $id | Out-Null
         if ((Get-DoujiaoInstalled)[$id].current.api -eq 3 -and
            (Get-FileHash -LiteralPath $view).Hash -ne $viewHash) {throw 'UI module not restored'}
@@ -146,6 +158,7 @@ try {
         if ((Get-FileHash -LiteralPath $peer).Hash -ne $peerHash -or (Get-FileHash -LiteralPath $engine).Hash -ne $runtimeHash -or (Get-FileHash -LiteralPath "$root/native-v1/apps/$id/$prior/app.exe").Hash -ne $priorHash) {throw 'Unrelated program or engine changed'}
         Write-Host "$id actual binary upgrade / rollback / corrupt update rejection / unchanged peer and renderer PASS"
     }
+    if ($UiOnlyUpgrade -and !$verifiedUiOnly) { throw "Missing UI-only upgrade fixture for $UiOnlyUpgrade" }
     Invoke-DoujiaoFixture --uninstall markdown-editor | Out-Null
     Invoke-DoujiaoFixture --init | Out-Null
     Invoke-DoujiaoFixture --verify | Out-Null

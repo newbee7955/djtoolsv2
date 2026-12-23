@@ -22,6 +22,7 @@ fn toggle(
 }
 impl Desktop {
     pub(super) fn source_edit(&mut self, c: Config, w: &mut Window, cx: &mut Ctx) {
+        self.desk.sources.trial = None;
         let p = &mut self.desk.sources_panel;
         p.clear_token(w, cx);
         p.choices.clear();
@@ -102,6 +103,87 @@ impl Desktop {
     }
     pub(super) fn source_editor(&self, c: &Config, cx: &mut Ctx) -> Div {
         let p = &self.desk.sources_panel;
+        let mut templates = row().flex_wrap().gap_1().child(hint("处理模板"));
+        for (i, (name, recipe)) in [
+            ("继承空间", None),
+            ("项目资料", Some(Recipe::Project)),
+            ("原方式", Some(Recipe::Legacy)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            templates = templates.child(small(
+                cx,
+                format!("src-recipe-{i}"),
+                name,
+                c.recipe == recipe,
+                move |s, _, cx| {
+                    s.desk.sources.trial = None;
+                    if let Some(c) = s.desk.sources_panel.edit.as_mut() {
+                        c.recipe = recipe;
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        let space = p.val("space", cx);
+        let trial_id = c.id;
+        let trial_space = space.clone();
+        let trial_recipe = c.recipe.or_else(|| {
+            self.policy_draft()
+                .filter(|(name, _)| name == &space)
+                .and_then(|(_, p)| p.recipe)
+        });
+        templates = templates.child(small(
+            cx,
+            "src-trial",
+            "单条试跑",
+            false,
+            move |s, _, cx| {
+                s.desk.sources.trial = None;
+                if trial_id == 0 {
+                    s.alert("请打开已有同步原文的来源，再用未保存的模板试跑。", cx);
+                    return;
+                }
+                s.source_send(
+                    S::Trial {
+                        id: trial_id,
+                        space: trial_space.clone(),
+                        recipe: trial_recipe,
+                    },
+                    cx,
+                );
+            },
+        ));
+        let policy = p
+            .policies
+            .iter()
+            .find(|(name, _)| *name == space)
+            .map(|(_, p)| *p)
+            .unwrap_or_default();
+        let project = choose(policy.recipe, c.recipe, None) == Recipe::Project;
+        let blocked = c.private
+            || self.desk.options.private_first
+            || p.spaces
+                .iter()
+                .any(|(name, private)| *name == space && *private);
+        let rules = format!(
+            "{} · {} · 定时不调用模型，入库后需审核",
+            if project {
+                "按来源结构分段"
+            } else {
+                "原方式分段"
+            },
+            if blocked {
+                "私密资料不发送模型"
+            } else if !self.desk.sources.ai_enabled {
+                "知识库 AI 已关闭"
+            } else if c.ai && (policy.rev == 0 || policy.ask_ai) {
+                "手动同步更新项时询问 AI 摘要"
+            } else {
+                "AI 摘要关闭"
+            }
+        );
         let mut targets = row().flex_wrap().child(hint("现有空间"));
         for (i, (name, private)) in p.spaces.iter().enumerate() {
             let name = name.clone();
@@ -345,6 +427,12 @@ impl Desktop {
                     .gap_3()
                     .child(section_title("归档位置"))
                     .child(targets)
+                    .child(templates)
+                    .child(hint("试跑取此来源最近一条本地原文，使用当前模板草稿。不会读取新站点、调用模型或写入资料。"))
+                    .when_some(self.desk.sources.trial.as_ref(),|panel,text|{
+                        panel.child(col().gap_1().children(text.lines().map(|line|hint(line.to_owned()))))
+                    })
+                    .child(hint(rules))
                     .child(types)
                     .child(
                         row()
@@ -379,7 +467,7 @@ impl Desktop {
                                     |c| c.mirror = !c.mirror,
                                 ))
                             })
-                            .when(!c.private && !self.desk.options.private_first, |r| {
+                            .when(self.desk.sources.ai_enabled && !c.private && !self.desk.options.private_first, |r| {
                                 r.child(toggle(
                                     cx,
                                     "rerun",
@@ -391,6 +479,8 @@ impl Desktop {
                     )
                     .child(hint(if self.desk.options.private_first {
                         "全局私密开关已启用，所有新资料均按私密收录。"
+                    } else if !self.desk.sources.ai_enabled {
+                        "知识库 AI 已关闭，保留来源设置，同步时只收录原文。"
                     } else {
                         "普通资料仍须审核。AI 摘要仅在手动确认时使用全局归类总结模型，跳过私密或敏感内容。"
                     })),

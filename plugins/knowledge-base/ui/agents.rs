@@ -361,6 +361,38 @@ impl Desktop {
             )
         })
     }
+    fn distill(&mut self, items: Vec<Session>, space: String, rev: i64, model: bool, cx: &mut Ctx) {
+        let token = self.desk.agents.token;
+        let (target, consent, mode) = if model {
+            let Some((name, token)) = self.desk.agents.model.clone() else {
+                return self.alert("请配置可用的归类模型", cx);
+            };
+            (format!("向 {name} 发送脱敏的用户与助手片段，每个会话最多 12 条、2400 字。提炼、合并和复核会分别调用模型。"),Some(token),Ingest::Manual)
+        } else {
+            ("仅本机解析，不调用模型。".to_string(), None, Ingest::Local)
+        };
+        let prompt = format!(
+            "会话提炼 · {space}\n{}\n{target}\n将替换旧候选。需人工核实，普通资料仍须审核发布。",
+            scope(&items)
+        );
+        self.confirm(prompt, cx, move |s, _, cx| {
+            let queue = items
+                .into_iter()
+                .map(|t| {
+                    s.desk.agents_panel.approved.remove(&t.id);
+                    Command::Distill {
+                        token,
+                        item: t.id,
+                        space: space.clone(),
+                        rev,
+                        mode,
+                        consent: consent.clone(),
+                    }
+                })
+                .collect();
+            s.agent_batch(queue, cx)
+        })
+    }
     fn agent_publish(&mut self, items: Vec<Session>, cx: &mut Ctx) {
         let p = &self.desk.agents_panel;
         let private = p.private || items.iter().any(|t| t.private_only);
@@ -375,7 +407,7 @@ impl Desktop {
         let count: usize = items.iter().map(|t| p.approved[&t.id].len()).sum();
         self.confirm(
             format!(
-                "确认收录 {count} 条已核实的结论？\n{}\n\n{}",
+                "确认收录 {count} 条已核实的结论？会话提炼模板同时保存下方核实的证据片段，普通资料进入待审核。\n{}\n\n{}",
                 if private {
                     "私密保存，仅在本机管理"
                 } else {
@@ -1187,7 +1219,101 @@ impl Desktop {
                     )),
             );
         }
+        if selected.len() == 1 {
+            let draft = self.policy_draft();
+            let mut candidates = v.policies.clone();
+            if let Some((name, p)) = &draft {
+                candidates.retain(|(n, _)| n != name);
+                candidates.insert(0, (name.clone(), *p));
+            }
+            candidates
+                .retain(|(_, p)| p.recipe == Some(dj_studio::processing::Recipe::Conversation));
+            if !candidates.is_empty() {
+                let item = selected[0].id.clone();
+                let token = v.token;
+                let labels = candidates
+                    .iter()
+                    .map(|(n, _)| {
+                        if draft.as_ref().is_some_and(|(name, _)| name == n) {
+                            format!("{n}（未保存）")
+                        } else {
+                            n.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                bottom = bottom.child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(select(
+                            cx,
+                            "agent-try",
+                            "试跑会话",
+                            labels,
+                            None,
+                            move |s, i, _, cx| {
+                                let (space, policy) = &candidates[i];
+                                s.agent_send(
+                                    Command::TryDistill {
+                                        token,
+                                        item: item.clone(),
+                                        space: space.clone(),
+                                        policy: *policy,
+                                    },
+                                    cx,
+                                )
+                            },
+                        ))
+                        .child(hint("仅在本机预估，不调用模型、不入库")),
+                );
+            }
+            if v.notice.starts_with("会话试跑") {
+                bottom = bottom.child(label(v.notice.clone()))
+            }
+        }
         if !selected.is_empty() {
+            let targets = v
+                .policies
+                .iter()
+                .filter(|(_, p)| p.recipe == Some(dj_studio::processing::Recipe::Conversation))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !targets.is_empty() {
+                let mut actions = Vec::new();
+                for (name, policy) in targets {
+                    if !matches!(f.status, 6 | 9) {
+                        actions.push((
+                            format!("{name} · 本地提炼"),
+                            name.clone(),
+                            policy.rev,
+                            false,
+                        ));
+                    }
+                    if policy.ask_ai && v.model.is_some() {
+                        actions.push((format!("{name} · 询问模型"), name, policy.rev, true));
+                    }
+                }
+                if !actions.is_empty() {
+                    let items = selected.clone();
+                    bottom = bottom.child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(select(
+                                cx,
+                                "agent-distill",
+                                "会话提炼 · 选择空间",
+                                actions.iter().map(|a| a.0.clone()).collect::<Vec<_>>(),
+                                None,
+                                move |s, i, _, cx| {
+                                    let (_, space, rev, model) = &actions[i];
+                                    s.distill(items.clone(), space.clone(), *rev, *model, cx)
+                                },
+                            ))
+                            .child(hint("仅用户与助手片段，逐条核实后收录")),
+                    );
+                }
+            }
             let mut batch = row()
                 .flex_wrap()
                 .gap_2()

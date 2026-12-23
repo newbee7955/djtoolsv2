@@ -1,7 +1,10 @@
 use super::{layout::*, *};
+mod attribution;
 mod chrome;
 use chrome::*;
 mod continuation;
+mod evidence;
+mod processing;
 use continuation::{Feed, Rows};
 fn highlighted(text: &str, query: &str) -> StyledText {
     let mut ranges = Vec::new();
@@ -188,34 +191,6 @@ impl Desktop {
         } else {
             self.request(req, Some(Page::Article), cx)
         }
-    }
-    pub(crate) fn locate_citation(&mut self, w: &mut Window, cx: &mut Ctx) {
-        let Some((id, version, excerpt)) = self.desk.filters_panel.focal.take() else {
-            return;
-        };
-        let Some(card) = self.desk.lib.selected.as_ref().filter(|c| c.id == id) else {
-            return;
-        };
-        if card.version != version
-            || card.published != Some(version)
-            || card.paused
-            || card.trashed
-            || card.archived
-            || card.private
-        {
-            self.notice = "当前版本已变化或不可用，已打开资料供核对".into();
-            return;
-        }
-        let Some(pos) = card.body.find(&excerpt).filter(|_| !excerpt.is_empty()) else {
-            self.notice = "未找到原摘录，请核对正文".into();
-            return;
-        };
-        self.compose(true, w, cx);
-        self.desk.next = Some(Page::Compose);
-        self.desk.body.update(cx, |f, cx| {
-            f.set_selected_range(pos..pos + excerpt.len(), cx);
-            f.focus(w, cx);
-        });
     }
     fn compose(&mut self, edit: bool, w: &mut Window, cx: &mut Ctx) {
         let card = self.desk.lib.selected.clone().filter(|_| edit);
@@ -640,23 +615,31 @@ impl Desktop {
         let Some(model) = self.desk.ai.chat("chat-summary") else {
             return self.alert("请先在应用设置的 AI 服务中配置问答或摘要模型", cx);
         };
-        let items: Vec<_> = self
-            .desk
-            .lib
-            .cards
-            .iter()
-            .take(kb::PAGE_SIZE)
-            .map(|c| (c.id, c.version))
-            .collect();
+        if self.desk.lib.page_nonce == 0
+            || self.val("query", cx) != self.desk.query
+            || self.facets(cx) != self.desk.filters_panel.lists.scope()
+        {
+            return self.alert("检索条件已变化，请重新检索后生成摘要", cx);
+        }
+        let (items, count) = self.digest_selection();
+        if items.is_empty() {
+            return self.alert("请至少选择一篇有可核对原文的资料", cx);
+        }
+        let mode = if self.desk.query.trim().is_empty() {
+            "开头预览"
+        } else {
+            "命中原文"
+        };
+        let skipped = self.desk.lib.total.saturating_sub(items.len());
         let text = format!(
-            "允许向 {} 的 {} 发送本次检索词及前 {} 篇已发布结果的标题和正文摘录（共最多 12600 字，均分）并生成摘要？",
+            "向 {} 的 {} 发送检索词、所选 {} 篇的标题和{mode}，生成摘要？\n\n最多 {count} 段、共 12600 字。未选择或超出首批范围的 {skipped} 篇不会发送。可取消勾选缩小范围。",
             model.base_url,
             model.model,
             items.len()
         );
-        let op = Op::Digest {
+        let op = Op::DigestPage {
             selection: dj_studio::selection(model),
-            query: self.desk.query.clone(),
+            nonce: self.desk.lib.page_nonce,
             items,
         };
         self.confirm(text, cx, move |s, _, cx| s.request(op, None, cx))
@@ -669,6 +652,7 @@ impl Desktop {
         let id = c.id;
         let version = c.version;
         let is_search = d.filter == Filter::Search;
+        let unavailable = is_search && d.filters_panel.evidence.unavailable((id, version));
         let origin_status = is_search
             .then(|| d.sources.local.iter().find(|o| o.id == id))
             .flatten()
@@ -704,7 +688,11 @@ impl Desktop {
                     .when(has_update, |r| {
                         r.child(badge_tone("原文有更新", BadgeTone::Warning))
                     })
-                    .child(status_badge(c)),
+                    .child(if unavailable {
+                        badge_tone("不可核对", BadgeTone::Warning)
+                    } else {
+                        status_badge(c)
+                    }),
             )
             .child(
                 div()
@@ -726,7 +714,11 @@ impl Desktop {
                 }
             }));
 
-        let card_el = surface_card(format!("note-{id}"), false).child(body);
+        let card_el = surface_card(format!("note-{id}"), false)
+            .child(body)
+            .when(is_search && d.lib.page_nonce != 0, |el| {
+                el.child(self.hit_details(i, c, cx))
+            });
         if is_search {
             let owner = cx.weak_entity();
             let check_label = origin_status
@@ -846,6 +838,9 @@ impl Desktop {
                 .gap_3()
                 .child(kb_empty(
                     match d.filter {
+                        Filter::Search if v.exact => {
+                            "当前范围没有这张已发布的工单，可改查全文相关资料"
+                        }
                         Filter::Search => "没有匹配的已发布资料，试试其他关键词",
                         Filter::Review => "暂无待审核资料",
                         _ => "暂无资料，可新建或导入本地文件",
@@ -875,7 +870,11 @@ impl Desktop {
         };
         let heading_text = match d.filter {
             Filter::Search => {
-                if d.options.semantic {
+                if v.exact {
+                    "工单检索"
+                } else if d.filters_panel.lists.related() {
+                    "相关资料"
+                } else if d.options.semantic {
                     "混合检索"
                 } else {
                     "知识检索"
@@ -947,6 +946,7 @@ impl Desktop {
                             )),
                     )
                     .when(is_search, |v| v.child(self.filters_view(cx)))
+                    .when(is_search, |v| v.child(self.search_info(cx)))
                     .when(!d.partial.is_empty(), |v| {
                         v.child(banner(BadgeTone::Accent, short(&d.partial, 240)))
                     })
@@ -995,14 +995,26 @@ impl Desktop {
                                         )),
                                 ))
                                 .when(!d.filters_panel.folded, |card| {
-                                    card.child(card_divider()).child(md(&t.answer)).child(hint(
-                                        t.citations
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(i, c)| format!("[{}] {}", i + 1, c.title))
-                                            .collect::<Vec<_>>()
-                                            .join("  ·  "),
-                                    ))
+                                    let titles = t
+                                        .citations
+                                        .iter()
+                                        .map(|c| {
+                                            format!("{} · v{}", short(&c.title, 20), c.version)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let sources = attribution::digest_sources(
+                                        &titles,
+                                        t.source_indices().as_deref(),
+                                        self.digest_selection().1,
+                                    );
+                                    card.child(card_divider()).child(
+                                        col()
+                                            .id("summary-body")
+                                            .max_h(px(220.))
+                                            .overflow_y_scrollbar()
+                                            .child(md(&t.visible_answer()))
+                                            .child(hint(sources).flex_none()),
+                                    )
                                 }),
                         )
                     })
@@ -1041,6 +1053,9 @@ impl Desktop {
         panel.short = size.height < px(560.);
     }
     pub(super) fn library_view(&self, cx: &mut Ctx) -> AnyElement {
+        if let Some(readonly) = self.readonly_evidence(cx) {
+            return readonly;
+        }
         let d = &self.desk;
         let current = match d.page {
             Page::Ask => 1,
@@ -1131,29 +1146,29 @@ impl Desktop {
                 },
             ));
         } else {
-        tabs = tabs.child(compact_divider());
-        for (i, icon, t) in [
-            (4usize, "upload", capture_label),
-            (5, "tray", "AI 会话".to_string()),
-            (6, "server", "数据来源".to_string()),
-        ] {
-            tabs = tabs.child(nav_tab(
+            tabs = tabs.child(compact_divider());
+            for (i, icon, t) in [
+                (4usize, "upload", capture_label),
+                (5, "tray", "AI 会话".to_string()),
+                (6, "server", "数据来源".to_string()),
+            ] {
+                tabs = tabs.child(nav_tab(
+                    cx,
+                    format!("kb-tab-{i}"),
+                    icon,
+                    t,
+                    i == current,
+                    move |s, w, cx| s.knowledge_tab(i, w, cx),
+                ));
+            }
+            tabs = tabs.child(div().flex_1().min_w(px(8.))).child(nav_tab(
                 cx,
-                format!("kb-tab-{i}"),
-                icon,
-                t,
-                i == current,
-                move |s, w, cx| s.knowledge_tab(i, w, cx),
+                "kb-tab-7",
+                "settings",
+                "知识库设置",
+                current == 7,
+                |s, w, cx| s.knowledge_tab(7, w, cx),
             ));
-        }
-        tabs = tabs.child(div().flex_1().min_w(px(8.))).child(nav_tab(
-            cx,
-            "kb-tab-7",
-            "settings",
-            "知识库设置",
-            current == 7,
-            |s, w, cx| s.knowledge_tab(7, w, cx),
-        ));
         }
         let content = match d.page {
             Page::Compose => self.compose_view(cx).into_any_element(),

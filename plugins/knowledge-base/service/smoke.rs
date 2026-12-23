@@ -51,7 +51,20 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
             action: Action::Publish,
         },
     )?;
-    ensure!(!knowledge(&mut s, query())?.cards.is_empty());
+    let found = knowledge(&mut s, query())?;
+    ensure!(found.page_nonce != 0 && found.cards.first().map(|c| c.id) == Some(id));
+    let hit = found.hits.first().context("missing published evidence")?;
+    ensure!(hit.id == id && hit.lo < hit.hi);
+    let original = knowledge(
+        &mut s,
+        Note::Citation {
+            id,
+            version: hit.version,
+        },
+    )?
+    .selected
+    .context("missing published revision")?;
+    ensure!(original.body.get(hit.lo..hit.hi) == Some(hit.excerpt.as_str()));
     let a = knowledge(
         &mut s,
         Note::Ask {
@@ -59,9 +72,8 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
             question: "天蓝标记".into(),
         },
     )?;
-    ensure!(!a.chat.context("missing answer")?.turns[0]
-        .citations
-        .is_empty());
+    let conversation = a.chat.context("missing answer")?;
+    ensure!(!conversation.turns[0].citations.is_empty());
     knowledge(
         &mut s,
         Note::Change {
@@ -70,6 +82,27 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
         },
     )?;
     ensure!(knowledge(&mut s, query())?.cards.is_empty());
+    let Update::Knowledge(renamed) = s.apply(Op::RenameChat(conversation.id, "归档核对".into()))?
+    else {
+        bail!("missing renamed chat")
+    };
+    ensure!(
+        renamed
+            .chat
+            .context("missing local history")?
+            .turns
+            .first()
+            .is_some_and(|turn| turn.retired),
+        "重命名不能跳过已暂停的本地历史"
+    );
+    ensure!(knowledge(
+        &mut s,
+        Note::Citation {
+            id,
+            version: hit.version
+        }
+    )
+    .is_err());
     let json = temp.path().join("chat.jsonl");
     std::fs::write(&json, r#"{"role":"user","content":"test note"}"#)?;
     ensure!(matches!(

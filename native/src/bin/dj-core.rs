@@ -22,9 +22,10 @@ fn find(name: &str) -> HWND {
 // arbitrary upgrade candidate from the external plugin catalog.
 fn bundled(id: &str) -> &'static str {
     match id {
-        "markdown-editor" | "clipboard-history" | "video-downloader" | "knowledge-base"
-        | "object-storage" | "file-workspace" | "image-editor" | "lan-transfer" | "drop-shelf"
-        | "video-analyzer" | "screen-recorder" | "dev-toys" => "2.10.1",
+        "knowledge-base" => "2.11.2",
+        "markdown-editor" | "clipboard-history" | "video-downloader" | "object-storage"
+        | "file-workspace" | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer"
+        | "screen-recorder" | "dev-toys" => "2.10.1",
         "remote-assist" | "time-album" => "2.10.2",
         "samba-manager" | "settings" => "2.10.3",
         _ => "",

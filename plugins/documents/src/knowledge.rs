@@ -230,10 +230,124 @@ fn extract(kind: &str, b: &[u8]) -> Output {
     };
     cap(s)
 }
+type Group = (usize, usize, String);
+fn sheet_groups(
+    name: &str,
+    cells: &calamine::Range<calamine::Data>,
+    text: &mut String,
+    groups: &mut Vec<Group>,
+) -> Result<(), String> {
+    let first = cells.start().map_or(0, |(first, _)| first);
+    let name = name.replace("\r\n", "\n");
+    let mut start = text.len();
+    text.push_str(&format!("## {name}\n"));
+    let mut count = text[start..].chars().count();
+    let mut row_start = first as usize + 1;
+    let mut last = row_start;
+    let label = |a, b| {
+        if a == b {
+            format!("{name} · 第 {a} 行")
+        } else {
+            format!("{name} · 第 {a}–{b} 行")
+        }
+    };
+    let mut any = false;
+    for (i, row) in cells.rows().enumerate() {
+        let n = first as usize + i + 1;
+        let mut line = String::new();
+        for c in row {
+            line.push_str(&c.to_string().replace("\r\n", "\n"));
+            line.push('\t');
+            if line.len() + text.len() > MAX {
+                return Err("表格过大".into());
+            }
+        }
+        if line.trim().is_empty() {
+            text.push_str(&line);
+            text.push('\n');
+            if text.len() > MAX {
+                return Err("表格过大".into());
+            }
+            count += line.len() + 1;
+            continue;
+        }
+        line.push('\n');
+        let len = line.chars().count();
+        if any && (count + len > 600 || n > last + 1) {
+            groups.push((start, text.len(), label(row_start, last)));
+            start = text.len();
+            row_start = n;
+            count = 0;
+        }
+        if !any {
+            row_start = n;
+        }
+        any = true;
+        text.push_str(&line);
+        count += len;
+        last = n;
+    }
+    if any {
+        groups.push((start, text.len(), label(row_start, last)));
+    } else {
+        groups.push((start, text.len(), name));
+    }
+    Ok(())
+}
+fn structured(kind: &str, b: &[u8]) -> Output {
+    use calamine::Reader;
+    let mut groups = Vec::new();
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Output {
+        if matches!(kind, "xlsx" | "xls" | "ods") {
+            let mut x =
+                calamine::open_workbook_auto_from_rs(Cursor::new(b)).map_err(|_| "无法打开表格")?;
+            let mut text = String::new();
+            for name in x.sheet_names() {
+                let cells = x.worksheet_range(&name).map_err(|_| "读取工作表失败")?;
+                sheet_groups(&name, &cells, &mut text, &mut groups)?;
+            }
+            cap(text)
+        } else {
+            extract(kind, b).map(|s| s.replace("\r\n", "\n"))
+        }
+    }))
+    .unwrap_or_else(|_| Err("文件损坏，无法提取文字".into()));
+    let output = match read {
+        Ok(text) => serde_json::json!({"status":"text","text":text,"groups":groups}),
+        Err(reason) => {
+            let status = match reason.as_str() {
+                "未找到可提取的文字" => "empty",
+                "暂不支持该格式" | "不支持二进制文件" => "unsupported",
+                "不能处理自定义 XML 声明" => "blocked",
+                "文档文本过长"
+                | "表格过大"
+                | "内容过长"
+                | "提取的文本超过 512 KiB，请分片导入"
+                | "条目过多"
+                | "解压后超过 24 MiB" => "limit",
+                _ => "failed",
+            };
+            let reason = if status == "empty" && kind == "pdf" {
+                "PDF 无可提取文字，请先进行 OCR".to_owned()
+            } else {
+                reason
+            };
+            serde_json::json!({"status":status,"reason":reason})
+        }
+    }
+    .to_string();
+    if output.len() > 768 << 10 {
+        return Ok(
+            serde_json::json!({"status":"limit","reason":"提取结果和位置超过传输上限，请分片导入"})
+                .to_string(),
+        );
+    }
+    Ok(output)
+}
 fn main() {
     let _ = dj_plugin_sdk::serve(
         "knowledge-base",
-        "2.0.1",
+        "2.0.2",
         vec!["summarize".into(), "extract".into()],
         |action, s, _, _| {
             if action == "summarize" {
@@ -250,6 +364,9 @@ fn main() {
         |ext, reader| {
             let mut b = Vec::new();
             reader.read_to_end(&mut b).map_err(|_| "传输中断")?;
+            if let Some(kind) = ext.strip_prefix("k2:") {
+                return structured(kind, &b);
+            }
             std::panic::catch_unwind(|| extract(ext, &b))
                 .unwrap_or_else(|_| Err("文件损坏，无法提取文字".into()))
         },
@@ -262,6 +379,40 @@ mod tests {
     fn only_human_and_assistant_messages() {
         let text=extract("json",br#"{"messages":[{"role":"system","content":"hidden"},{"role":"user","content":"prompt"},{"role":"assistant","content":"reply"}]}"#).unwrap();
         assert!(text.contains("prompt") && text.contains("reply") && !text.contains("hidden"));
+    }
+    #[test]
+    fn sheets_preserve_legacy_whitespace() {
+        let mut cells = calamine::Range::new((6, 0), (8, 0));
+        cells.set_value((6, 0), calamine::Data::String("甲".into()));
+        cells.set_value((8, 0), calamine::Data::String("乙".into()));
+        let mut text = String::new();
+        let mut groups = vec![];
+        sheet_groups("工作", &cells, &mut text, &mut groups).unwrap();
+        sheet_groups("空", &calamine::Range::empty(), &mut text, &mut groups).unwrap();
+        assert_eq!(text, "## 工作\n甲\t\n\t\n乙\t\n## 空\n");
+        assert_eq!(groups[0].2, "工作 · 第 7 行");
+        assert_eq!(groups[1].2, "工作 · 第 9 行");
+        assert_eq!(groups[2].1, text.len());
+    }
+    #[test]
+    fn typed_status_and_row_numbers() {
+        let parse = |kind: &str, bytes: &[u8]| {
+            serde_json::from_str::<Value>(&structured(kind, bytes).unwrap()).unwrap()
+        };
+        assert_eq!(parse("txt", b"  ")["status"], "empty");
+        assert_eq!(parse("docx", b"bad")["status"], "failed");
+        assert_eq!(parse("xlsm", b"bad")["status"], "unsupported");
+        assert_eq!(parse("txt", &vec![b'a'; MAX + 1])["status"], "limit");
+        let mut text = String::new();
+        let mut groups = Vec::new();
+        let mut cells = calamine::Range::new((6, 2), (7, 2));
+        cells.set_value((6, 2), calamine::Data::String("甲".repeat(402)));
+        cells.set_value((7, 2), calamine::Data::String("乙".repeat(402)));
+        sheet_groups("样表", &cells, &mut text, &mut groups).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].2, "样表 · 第 7 行");
+        assert_eq!(groups[1].2, "样表 · 第 8 行");
+        assert!(text[groups[1].0..groups[1].1].starts_with('乙'));
     }
     #[test]
     fn no_scripts() {
