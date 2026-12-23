@@ -248,6 +248,23 @@ impl Desktop {
         let p = &self.desk.assist_panel;
         let v = &self.desk.assist;
         if viewer(v) {
+            if p.full {
+                return col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(label("远程桌面正在全屏显示"))
+                    .child(button(
+                        cx,
+                        "return-view",
+                        "退出全屏",
+                        Kind::Button,
+                        |s, w, cx| s.assist_full(w, cx),
+                    ))
+                    .child(disconnect(cx))
+                    .into_any_element();
+            }
             return self.assist_session(cx).into_any_element();
         }
         let mut heading = toolbar()

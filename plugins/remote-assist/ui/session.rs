@@ -22,13 +22,13 @@ fn normalized(
 fn jpeg(encoded: String) -> Option<Arc<RenderImage>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use image::{codecs::jpeg::JpegDecoder, ImageDecoder};
-    if encoded.len() > 20 * 1024 * 1024 {
+    if encoded.len() > 2 * 1024 * 1024 {
         return None;
     }
     let data = STANDARD.decode(encoded).ok()?;
     let decoder = JpegDecoder::new(std::io::Cursor::new(data)).ok()?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || w as u64 * h as u64 > 16_777_216 {
+    if w == 0 || h == 0 || w > 3840 || h > 3840 || w * h > 3840 * 2160 {
         return None;
     }
     let mut rgba = image::DynamicImage::from_decoder(decoder)
@@ -45,7 +45,7 @@ impl Desktop {
         if p.decoding {
             return;
         }
-        let Some((data, _, _)) = p.latest.take() else {
+        let Some((data, width, height)) = p.latest.take() else {
             return;
         };
         let session = p.session.clone();
@@ -56,9 +56,17 @@ impl Desktop {
             let _ = this.update_in(cx, |s, w, cx| {
                 let p = &mut s.desk.assist_panel;
                 p.decoding = false;
-                if p.session == session && viewer(&s.desk.assist) {
+                if p.session == session
+                    && viewer(&s.desk.assist)
+                    && (width, height) == (s.desk.assist.width, s.desk.assist.height)
+                {
                     p.decode_error = image.is_none();
                     if let Some(img) = image {
+                        // Route local shortcuts here on first frame. Control still
+                        // requires the user to explicitly click the picture.
+                        if p.image.is_none() && !p.full && !p.options {
+                            p.focus.focus(w, cx);
+                        }
                         if let Some(old) = p.image.replace(img) {
                             cx.drop_image(old, Some(w))
                         }
@@ -110,27 +118,6 @@ impl Desktop {
         }
         p.events.push(event);
         self.assist_flush(cx);
-    }
-    fn assist_full(&mut self, w: &mut Window, cx: &mut Ctx) {
-        self.assist_release(cx);
-        let p = &mut self.desk.assist_panel;
-        p.full = !p.full;
-        p.options = false;
-        p.show_controls = true;
-        p.interacted = Instant::now();
-        if p.full {
-            p.native_full = !windows::child(w) && !w.is_fullscreen();
-            if p.native_full {
-                w.toggle_fullscreen()
-            }
-        } else if p.native_full {
-            if w.is_fullscreen() {
-                w.toggle_fullscreen()
-            }
-            p.native_full = false;
-        }
-        p.focus.focus(w, cx);
-        cx.notify()
     }
     fn assist_key(&mut self, key: &Keystroke, down: bool, w: &mut Window, cx: &mut Ctx) {
         if key.key == "f11" || key.key == "escape" {
@@ -196,7 +183,7 @@ impl Desktop {
             .overflow_hidden()
             .bg(rgb(kit::tokens().sidebar))
             .track_focus(&p.focus)
-            .border_2()
+            .when(!p.full || p.armed, |el| el.border_2())
             .border_color(rgb(if p.armed {
                 kit::tokens().focus
             } else {
@@ -230,13 +217,15 @@ impl Desktop {
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let p = &mut s.desk.assist_panel;
-                if p.full && e.position.y - p.bounds.get().origin.y < px(45.) {
+                if p.full
+                    && e.position.y - p.bounds.get().origin.y
+                        < px(if p.show_controls { 48. } else { 5. })
+                {
                     p.interacted = Instant::now();
                     if !p.show_controls {
                         p.show_controls = true;
                         cx.notify()
                     }
-                    return;
                 }
                 if s.assist_live(w) {
                     if let Some((x, y)) = s.assist_point(e.position) {
@@ -379,25 +368,43 @@ impl Desktop {
                 Kind::Button,
                 |s, w, cx| s.assist_full(w, cx),
             ));
-        if !p.full || p.show_controls {
-            top = top.child(badge(msg)).child(hint(v.peer.clone()));
+        if !p.full || p.show_controls || p.options {
+            top = top.child(badge(msg));
             if !v.mobile {
                 top = top.child(button(
                     cx,
+                    "session-quality",
+                    format!("{} · {} 帧", sidebar::tier(v.quality), v.fps),
+                    Kind::Tab(p.options && p.pane == 3),
+                    |s, _, cx| {
+                        s.assist_release(cx);
+                        let p = &mut s.desk.assist_panel;
+                        p.options = !p.options || p.pane != 3;
+                        p.pane = 3;
+                        cx.notify();
+                    },
+                ));
+                top = top.child(button(
+                    cx,
                     "toggle-side",
-                    if p.options {
+                    if p.options && p.pane != 3 {
                         "收起侧栏"
                     } else {
                         "消息与文件"
                     },
-                    Kind::Tab(p.options),
+                    Kind::Tab(p.options && p.pane != 3),
                     |s, _, cx| {
                         s.assist_release(cx);
-                        s.desk.assist_panel.options = !s.desk.assist_panel.options;
+                        let p = &mut s.desk.assist_panel;
+                        p.options = !p.options || p.pane == 3;
+                        if p.pane == 3 {
+                            p.pane = 0;
+                        }
                         cx.notify()
                     },
                 ));
             }
+            top = top.child(hint(v.peer.clone()));
         }
         let mut center = row()
             .flex_1()
@@ -424,14 +431,17 @@ impl Desktop {
                 if e.keystroke.key == "f11"
                     || (e.keystroke.key == "escape" && s.desk.assist_panel.full)
                 {
-                    s.assist_full(w, cx);
+                    if !e.is_held {
+                        s.assist_full(w, cx);
+                    }
                     cx.stop_propagation();
                     w.prevent_default();
                 }
             }));
         if p.full {
-            root.child(center)
-                .child(top.absolute().top_0().left_0().max_w_full().occlude())
+            root.child(center).when(p.show_controls || p.options, |e| {
+                e.child(top.absolute().top_0().left_0().max_w_full().occlude())
+            })
         } else {
             root.child(top)
                 .child(kit::status(

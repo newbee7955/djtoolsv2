@@ -264,7 +264,7 @@ pub struct Studio {
     #[cfg(feature = "stash")]
     stash: stash_svc::Service,
     #[cfg(feature = "assist")]
-    assist: assist_svc::Service,
+    pub(super) assist: assist_svc::Service,
     #[cfg(feature = "analyzer")]
     analyzer: analyzer_svc::Service,
     #[cfg(feature = "storage")]

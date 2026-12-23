@@ -1,6 +1,6 @@
 //! Loopback using the production WebSocket client, signature validation and
 //! consent state machine. The accepted view-only connection uses a
-//! test-only 16-pixel synthetic image source, never the desktop.
+//! test-only synthetic image source, never the desktop.
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -95,8 +95,7 @@ fn wait_for(s: &mut Service, condition: impl Fn(&View) -> bool) -> Result<()> {
     }
 }
 
-#[test]
-fn authenticated_loopback_reject_rotate_view_disconnect() -> Result<()> {
+fn signed_hub() -> Result<(String, std::thread::JoinHandle<Result<()>>)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -136,6 +135,12 @@ fn authenticated_loopback_reject_rotate_view_disconnect() -> Result<()> {
         Ok::<_,anyhow::Error>(())
     })
     });
+    Ok((address, hub))
+}
+
+#[test]
+fn authenticated_loopback_reject_rotate_view_disconnect() -> Result<()> {
+    let (address, hub) = signed_hub()?;
     let dir = tempfile::tempdir()?;
     let mut a = Service::new(&dir.path().join("a"))?;
     let mut b = Service::new(&dir.path().join("b"))?;
@@ -228,5 +233,147 @@ fn authenticated_loopback_reject_rotate_view_disconnect() -> Result<()> {
     a.action(Op::Offline)?;
     b.action(Op::Offline)?;
     hub.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn desktop_defaults_tiers_and_rollback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    assert_eq!((s.view.quality, s.view.fps, s.view.fast), (2, 30, true));
+    let old: Config = serde_json::from_str(r#"{"quality":1,"fps":15}"#)?;
+    assert_eq!((old.preferred_quality(), old.fps), (2, 15));
+    let low: Config = serde_json::from_str(r#"{"quality":0,"fps":10}"#)?;
+    assert_eq!((low.preferred_quality(), low.fps), (0, 10));
+    assert!(!rates(30, 5));
+    for quality in [0, 1, 2, 3, 4] {
+        s.action(Op::Quality {
+            quality,
+            fps: 24,
+            fast: true,
+            relay: false,
+        })?;
+        let reopened = Service::new(dir.path())?;
+        assert_eq!(reopened.view.quality, quality);
+        assert!(reopened.cfg.quality <= 2, "must still open in 2.10.1");
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_active_share_does_not_wait_for_ui_refresh() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    assert!(s.pump_interval().is_none());
+    s.view.phase = "connected".into();
+    s.view.sharing = true;
+    s.view.session = "view-only-11".into();
+    s.view.display = "synthetic-display".into();
+    s.visible = Some(Instant::now());
+    assert!(s
+        .pump_interval()
+        .is_some_and(|ms| ms <= Duration::from_millis(10)));
+    s.visible = Some(Instant::now() - Duration::from_secs(5));
+    s.pump_background();
+    assert!(s.pump_interval().is_none() && s.view.session.is_empty());
+    Ok(())
+}
+
+#[test]
+fn desktop_legacy_peer_does_not_receive_uhd() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    s.view.session = "test-session".into();
+    s.view.sharing = true;
+    s.view.phase = "connected".into();
+    let bytes = serde_json::to_vec(&Control::Quality(30, 4, true))?;
+    s.receive_control(&bytes)?;
+    assert_eq!(s.view.quality, 2);
+    s.extended = true;
+    s.receive_control(&bytes)?;
+    assert_eq!(s.view.quality, 4);
+    s.stop("done");
+    assert!(!s.extended);
+    Ok(())
+}
+
+#[test]
+fn desktop_extended_frame_limits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    for (w, h) in [(3840, 2160), (2160, 3840), (3841, 2160), (3840, 2161)] {
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+            &vec![105; (w * h) as usize],
+            w,
+            h,
+            image::ExtendedColorType::L8,
+        )?;
+        assert_eq!(s.receive_frame(jpeg).is_ok(), w * h <= 3840 * 2160);
+    }
+    Ok(())
+}
+
+// Only a loopback, view-only test peer can use this synthetic camera.
+// The GUI runs the shipped signed plugin in a second, disposable profile.
+#[test]
+#[ignore = "started by tests/perf/assist_desktop.py"]
+fn desktop_view_fixture() -> Result<()> {
+    let root = PathBuf::from(std::env::var("DJ_ASSIST_FIXTURE")?);
+    ensure!(
+        root.is_dir()
+            && root
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("dj-assist-"))
+    );
+    let (address, _hub) = signed_hub()?;
+    let mut b = Service::new(&root)?;
+    b.action(Op::Online {
+        address: address.clone(),
+        clear: false,
+    })?;
+    wait_for(&mut b, |v| v.online)?;
+    let details =
+        json!({"url":address,"peer":account::clean(&b.view.device),"code":b.view.pairing});
+    std::fs::write(root.join("pending"), details.to_string())?;
+    std::fs::rename(root.join("pending"), root.join("fixture.json"))?;
+    let start = Instant::now();
+    let mut seen = false;
+    let mut last = None;
+    loop {
+        ensure!(
+            start.elapsed() < Duration::from_secs(135),
+            "desktop test timed out"
+        );
+        if b.view.phase == "consent" {
+            ensure!(b.view.paired && !b.view.control && !b.view.mobile);
+            b.action(Op::Respond {
+                session: b.view.session.clone(),
+                accept: true,
+                display: "synthetic-uhd".into(),
+            })?;
+        }
+        let v = b.handle(if b.view.sharing {
+            Op::Visible(b.view.session.clone())
+        } else {
+            Op::Refresh
+        })?;
+        if v.phase == "connected" {
+            assert!(b.held.is_none() && !v.control);
+            let mode = (v.fps, v.quality);
+            if last != Some(mode) {
+                println!("accepted fps {} tier {}", v.fps, v.quality);
+                last = Some(mode);
+            }
+            seen = true;
+            if root.join("finish").exists() {
+                b.action(Op::Disconnect)?;
+            }
+        } else if seen && v.phase == "idle" {
+            std::thread::sleep(Duration::from_millis(200));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
 }

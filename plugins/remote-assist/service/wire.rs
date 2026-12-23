@@ -211,6 +211,11 @@ async fn run(cfg: Config, mut cmds: channel::Receiver<Command>, out: Sink) -> Re
                     send=Some(json!({"v":1,"type":if refresh{"turn-refresh"}else{"ping"},"from":pretty(&me),"timestamp":now_ms()}));
                 }
             }
+            _=tokio::time::sleep(Duration::from_millis(8)),if link.as_ref().is_some_and(rtc::Peer::pending_video)=>{
+                if let Some(p)=link.as_mut(){
+                    if p.flush_video().await.is_err(){out.send(Event::Lost(p.sid.clone())).await?;}
+                }
+            }
             cmd=cmds.recv()=>match cmd{
                 None=>break,
                 Some(Command::Signal(kind,to,payload)) if ready=>send=Some(prepare(&cfg,kind,&to,payload)),

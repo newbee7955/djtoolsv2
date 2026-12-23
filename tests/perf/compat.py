@@ -61,7 +61,9 @@ def test(previous, current):
     album = expected.get("time-album") == "2.9.3"
     assert all(
         (
-            v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
+            v in {"2.10.1", "2.10.2"}
+            if k == "remote-assist" and expected.get("settings") == "2.10.3"
+            else v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
             if expected.get("settings") == "2.10.3"
             else v == ("2.10.2" if k == "settings" else "2.10.1")
             if expected.get("settings") == "2.10.2"
@@ -135,6 +137,7 @@ def test(previous, current):
             "2.10.0",
             "2.10.1",
             "2.10.2",
+            "2.10.3",
         }
         call("--verify")
         for name in sorted(original):

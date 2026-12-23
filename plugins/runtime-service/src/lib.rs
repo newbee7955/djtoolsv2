@@ -214,7 +214,26 @@ fn serve(
     #[cfg(feature = "knowledge")]
     let mut background = studio::agents::Background::default();
 
-    while let Ok(event) = rx.recv() {
+    loop {
+        #[cfg(feature = "assist")]
+        let event = if let Some((service, delay)) = window.as_mut().and_then(|w| {
+            let delay = w.docs.assist.pump_interval()?;
+            Some((&mut w.docs.assist, delay))
+        }) {
+            match rx.recv_timeout(delay) {
+                Ok(event) => Ok(event),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    service.pump_background();
+                    continue;
+                }
+                Err(_) => break,
+            }
+        } else {
+            rx.recv()
+        };
+        #[cfg(not(feature = "assist"))]
+        let event = rx.recv();
+        let Ok(event) = event else { break };
         match event {
             Event::Wake(handle) => {
                 if let Some(w) = window.as_mut() {

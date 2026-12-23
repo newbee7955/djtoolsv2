@@ -212,8 +212,9 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.8)
     state = json.loads((root / "native-v1/apps.json").read_bytes())
     version = state["remote-assist"]["current"]["version"]
-    compact = version in ("2.9.2", "2.10.0", "2.10.1")
-    assert version in ("2.8.2", "2.9.0", "2.9.2", "2.10.0", "2.10.1")
+    pinned = version == "2.10.2"
+    compact = pinned or version in ("2.9.2", "2.10.0", "2.10.1")
+    assert compact or version in ("2.8.2", "2.9.0")
 
     def pane():
         return next(
@@ -351,6 +352,15 @@ def scenario(start, job, root, profile, win, core, screens):
                 assert not showing(view) and not visible(PROMPT)
                 bar = top(INDICATOR)
                 snap(bar, "indicator")
+                if pinned:
+                    rect = w.RECT()
+                    expect(u.GetWindowRect(bar, c.byref(rect)))
+                    assert 0 <= rect.top <= 10 and box(bar)[1] <= 48, box(bar)
+                    assert box(bar)[0] < 320
+                    point(bar, box(bar)[0] - 95, box(bar)[1] // 2)
+                    wait(lambda: box(bar)[0] >= 400, "expand indicator")
+                    snap(bar, "indicator-details")
+                    assert top(INDICATOR) == bar
                 expect(u.PostMessageW(bar, POST_CLOSE, 0, 0))
                 wait(lambda: not visible(INDICATOR), "stale sharing indicator")
                 signal.response("disconnect")
@@ -388,7 +398,12 @@ def scenario(start, job, root, profile, win, core, screens):
                 assert repeated["accepted"] is True and repeated["permission"] == "view"
                 bar = top(INDICATOR)
                 snap(bar, "indicator-reused")
-                point(bar, *((430, 40) if compact else (535, 56)))
+                if pinned:
+                    width, height = box(bar)
+                    assert width < 320 and height <= 48
+                    point(bar, width - 38, height // 2)
+                else:
+                    point(bar, *((430, 40) if compact else (535, 56)))
                 signal.response("disconnect")
                 wait(
                     lambda: not visible(INDICATOR),
@@ -398,6 +413,8 @@ def scenario(start, job, root, profile, win, core, screens):
                     "Second manual view-only session and immediate Stop button PASS",
                     flush=True,
                 )
+    expect(u.PostMessageW(view, POST_CLOSE, 0, 0))
+    wait(lambda: not u.IsWindow(view), "close assist after signaling stops", 12)
 
 
 if __name__ == "__main__":

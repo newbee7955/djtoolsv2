@@ -1,5 +1,10 @@
 use super::*;
 
+const TIERS: [&str; 5] = ["540p", "720p", "1080p", "2K", "4K"];
+pub(super) fn tier(level: u8) -> &'static str {
+    TIERS.get(level as usize).copied().unwrap_or("1080p")
+}
+
 fn options(v: &State) -> A {
     A::Options {
         files: v.files,
@@ -33,8 +38,9 @@ impl Desktop {
                 },
             ));
         }
-        let mut levels = toolbar().child(label("画质"));
-        for (n, name) in [(0, "流畅"), (1, "均衡"), (2, "清晰")] {
+        let mut levels = toolbar().gap(kit::space(0.6));
+        for (n, name) in TIERS.into_iter().enumerate() {
+            let n = n as u8;
             levels = levels.child(button(
                 cx,
                 format!("quality-{n}"),
@@ -56,8 +62,12 @@ impl Desktop {
         card()
             .flex_none()
             .gap_2()
-            .child(rates)
+            .child(label("桌面分辨率上限"))
             .child(levels)
+            .child(hint(
+                "2K 为 2560 × 1440，4K 为 3840 × 2160。按比例传输，最高为共享屏幕原始分辨率。",
+            ))
+            .child(rates)
             .child(
                 toolbar()
                     .child(button(

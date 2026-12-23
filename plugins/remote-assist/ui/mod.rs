@@ -8,6 +8,7 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
 mod access;
 mod account;
 mod consent;
+mod fullscreen;
 mod lobby;
 mod projection;
 mod session;
@@ -32,6 +33,7 @@ pub(crate) struct Panel {
     bar: String,
     closing: bool,
     polling: bool,
+    pub(super) refreshing: bool,
     actions: VecDeque<A>,
     events: Vec<Event>,
     focus: FocusHandle,
@@ -44,7 +46,8 @@ pub(crate) struct Panel {
     decode_error: bool,
     latest: Option<(String, u32, u32)>,
     full: bool,
-    native_full: bool,
+    full_generation: u64,
+    projection: Option<AnyWindowHandle>,
     show_controls: bool,
     interacted: Instant,
     pane: u8,
@@ -84,6 +87,7 @@ impl Panel {
             bar: String::new(),
             closing: false,
             polling: false,
+            refreshing: false,
             actions: VecDeque::new(),
             events: vec![],
             focus,
@@ -96,7 +100,8 @@ impl Panel {
             decode_error: false,
             latest: None,
             full: false,
-            native_full: false,
+            full_generation: 0,
+            projection: None,
             show_controls: true,
             interacted: Instant::now(),
             pane: 0,
@@ -200,7 +205,7 @@ impl Desktop {
         }
         self.assist_dispatch(op, cx)
     }
-    fn assist_flush(&mut self, cx: &mut Ctx) -> bool {
+    pub(super) fn assist_flush(&mut self, cx: &mut Ctx) -> bool {
         if self.busy {
             return true;
         }
@@ -256,11 +261,9 @@ impl Desktop {
             }
             p.latest = None;
             p.decode_error = false;
-            if p.native_full && w.is_fullscreen() {
-                w.toggle_fullscreen()
-            }
-            p.native_full = false;
             p.full = false;
+            p.projection = None;
+            p.full_generation = p.full_generation.wrapping_add(1);
             p.show_controls = true;
         }
         if !v.displays.iter().any(|(id, _)| id == &p.display) {
@@ -319,19 +322,28 @@ impl Desktop {
                             return 0;
                         }
                         let p = &s.desk.assist_panel;
-                        if p.armed && (!p.focus.is_focused(w) || !windows::foreground(w)) {
+                        if p.armed && !p.full && (!p.focus.is_focused(w) || !windows::foreground(w))
+                        {
                             s.assist_release(cx)
                         }
                         let p = &mut s.desk.assist_panel;
                         if p.full
                             && p.show_controls
+                            && !p.options
                             && p.interacted.elapsed() > Duration::from_secs(3)
                         {
                             p.show_controls = false;
                             cx.notify()
                         }
                         let v = &s.desk.assist;
-                        let ms = if viewer(v) || sharing(v) {
+                        let ms = if viewer(v) && v.fast {
+                            // Receive independently of the camera period. An outstanding
+                            // refresh is never queued a second time.
+                            16
+                        } else if sharing(v) && !v.mobile && connected(v) {
+                            // The controller pumps the desktop stream independently.
+                            100
+                        } else if viewer(v) || sharing(v) {
                             1000 / v.fps.clamp(5, 30) as u64
                         } else {
                             300

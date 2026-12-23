@@ -12,6 +12,15 @@ fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 impl Service {
+    pub(super) fn session_quality(&mut self, quality: u8) -> u8 {
+        if quality > 2 && !self.extended && !self.view.session.is_empty() {
+            self.view.message =
+                "伙伴端暂不支持超高清，本次最高 1080p。请双方更新远程协助插件。".into();
+            2
+        } else {
+            quality
+        }
+    }
     fn phase(&mut self, name: &str) {
         self.view.phase = name.into();
         self.since = Instant::now()
@@ -73,7 +82,7 @@ impl Service {
         let nonce = format!("{:032x}", rand::random::<u128>());
         let v = &self.view;
         let mut data = json!({"sessionId":v.session,"nonce":nonce,"timestamp":now_ms(),"permission":permission(v.control),
-            "transport":VERSION,"fromDisplayName":"豆角 Windows"});
+            "transport":VERSION,"desktopUhd":true,"fromDisplayName":"豆角 Windows"});
         if let Some(lease) = &self.lease {
             data["accountLeaseId"] = json!(lease.id);
         } else {
@@ -162,6 +171,11 @@ impl Service {
         }
         self.recent.push_back((sid.clone(), Instant::now()));
         self.view.mobile = mobile;
+        self.extended = !mobile && data["desktopUhd"] == true;
+        if mobile {
+            // The phone uses negotiated RTP profiles, never the desktop JPEG tiers.
+            self.view.quality = self.cfg.quality.min(2);
+        }
         self.view.paired = paired;
         self.view.requester = data["fromDisplayName"]
             .as_str()
@@ -226,6 +240,7 @@ impl Service {
                 json!({"sessionId":sid,"accepted":true,"permission":permission(v.control)});
             if !v.mobile {
                 data["transport"] = json!(VERSION);
+                data["desktopUhd"] = json!(true);
             }
             if let Some(l) = &self.lease {
                 data["accountLeaseId"] = json!(l.id);
@@ -312,6 +327,7 @@ impl Service {
                             == self.lease.as_ref().map(|l| l.id.as_str()),
                     "伙伴返回了不匹配的授权"
                 );
+                self.extended = data["desktopUhd"] == true;
                 self.peer_key = key;
                 self.phase("connecting");
                 self.view.message = "正在协商直连和中继路径…".into();
@@ -354,6 +370,7 @@ impl Service {
             self.camera = Some(screen::Camera::start(
                 area,
                 self.mobile.codec.clone(),
+                self.extended,
                 self.path
                     .parent()
                     .and_then(|p| p.parent())
@@ -366,6 +383,7 @@ impl Service {
         }
         self.view.route = route;
         self.view.message = "协助已连接".into();
+        self.view.quality = self.session_quality(self.view.quality);
         self.meter = Meter::new();
         self.phase("connected");
         if !self.view.sharing {
@@ -376,6 +394,17 @@ impl Service {
             ))?
         }
         Ok(())
+    }
+    // A completed frame or remote input must not wait for the next GPUI redraw.
+    // Keep the same permission, display, lease and heartbeat checks on every turn.
+    pub(crate) fn pump_interval(&self) -> Option<Duration> {
+        (self.view.phase == "connected" && self.view.sharing && !self.view.mobile)
+            .then(|| Duration::from_millis(if self.view.fast { 6 } else { 12 }))
+    }
+    pub(crate) fn pump_background(&mut self) {
+        if let Err(e) = self.pump() {
+            self.stop(&e.to_string());
+        }
     }
     pub(super) fn pump(&mut self) -> Result<()> {
         if let Err(e) = self.check_lease() {

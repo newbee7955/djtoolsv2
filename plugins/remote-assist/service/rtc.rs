@@ -17,9 +17,31 @@ pub(super) struct Peer {
     pc: Arc<RTCPeerConnection>,
     lanes: Vec<Arc<RTCDataChannel>>,
     seq: u32,
+    latest: Latest,
 }
 const STEP: usize = 12 * 1024;
-const LIMIT: usize = 1536 * 1024;
+pub(super) const LIMIT: usize = 1536 * 1024;
+
+// Keep the last change when the desktop becomes still during a short stall.
+// The slot lives on the peer so neither a close nor a new session can reuse it.
+#[derive(Default)]
+struct Latest(Option<(Instant, Vec<u8>)>);
+impl Latest {
+    fn replace(&mut self, data: Vec<u8>) {
+        if !data.is_empty() && data.len() <= LIMIT {
+            self.0 = Some((Instant::now(), data));
+        }
+    }
+    fn ready(&mut self, buffered: usize) -> Option<Vec<u8>> {
+        if self.0.as_ref()?.0.elapsed() > Duration::from_millis(500) {
+            self.0 = None;
+        }
+        if buffered > 96 * 1024 {
+            return None;
+        }
+        self.0.take().map(|(_, data)| data)
+    }
+}
 #[derive(Default)]
 struct Parts {
     seq: u32,
@@ -187,6 +209,7 @@ impl Peer {
                 sid: sid.into(),
                 lanes,
                 seq: 0,
+                latest: Latest::default(),
             },
             sdp,
         ))
@@ -208,9 +231,17 @@ impl Peer {
             }
             target.send(&data.into()).await?;
         } else {
-            if target.buffered_amount().await > 96 * 1024 || data.len() > LIMIT {
-                return Ok(());
-            }
+            self.latest.replace(data);
+            self.flush_video().await?;
+        }
+        Ok(())
+    }
+    pub fn pending_video(&self) -> bool {
+        self.latest.0.is_some()
+    }
+    pub async fn flush_video(&mut self) -> Result<()> {
+        let target = &self.lanes[VIDEO as usize];
+        if let Some(data) = self.latest.ready(target.buffered_amount().await) {
             self.seq = self.seq.wrapping_add(1);
             let count = data.len().div_ceil(STEP) as u16;
             for (i, part) in data.chunks(STEP).enumerate() {
@@ -232,6 +263,19 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn congestion_keeps_only_the_last_desktop_update() {
+        let mut video = Latest::default();
+        video.replace(vec![1]);
+        video.replace(vec![2]);
+        assert!(video.ready(128 * 1024).is_none());
+        assert_eq!(video.ready(0), Some(vec![2]));
+        assert!(video.ready(0).is_none());
+        video.replace(vec![3]);
+        video.0.as_mut().unwrap().0 -= Duration::from_secs(2);
+        assert!(video.ready(0).is_none());
+        assert!(video.0.is_none());
+    }
     #[test]
     fn local_channel_roundtrip() -> Result<()> {
         tokio::runtime::Builder::new_current_thread()

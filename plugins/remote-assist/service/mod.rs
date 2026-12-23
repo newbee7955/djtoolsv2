@@ -46,7 +46,7 @@ fn pairing() -> String {
 }
 const VERSION: &str = "dj2-channel-1";
 fn rates(fps: u8, q: u8) -> bool {
-    matches!(fps, 5 | 10 | 15 | 24 | 30) && q <= 2
+    matches!(fps, 5 | 10 | 15 | 24 | 30) && q <= 4
 }
 
 pub(crate) struct Service {
@@ -60,6 +60,7 @@ pub(crate) struct Service {
     since: Instant,
     visible: Option<Instant>,
     answered: bool,
+    extended: bool,
     mobile: mobile::State,
     // A late UI reply must never match a reused session id.
     recent: std::collections::VecDeque<(String, Instant)>,
@@ -75,7 +76,9 @@ impl Service {
         let path = root.join("remote-assist").join("device.dat");
         let cfg: Config = crate::vault::load(&path)?;
         ensure!(
-            account::normalize(&cfg.url)? == cfg.url && rates(cfg.fps, cfg.quality),
+            account::normalize(&cfg.url)? == cfg.url
+                && cfg.quality <= 2
+                && rates(cfg.fps, cfg.preferred_quality()),
             "本地协助配置无效"
         );
         let view = View {
@@ -85,7 +88,7 @@ impl Service {
             status: "离线 · 点击上线后才接受请求".into(),
             folder: cfg.folder.clone(),
             fps: cfg.fps,
-            quality: cfg.quality,
+            quality: cfg.preferred_quality(),
             fast: cfg.fast,
             relay: cfg.relay,
             ..View::default()
@@ -101,6 +104,7 @@ impl Service {
             since: Instant::now(),
             visible: None,
             answered: false,
+            extended: false,
             mobile: Default::default(),
             recent: Default::default(),
             camera: None,
@@ -181,7 +185,7 @@ impl Service {
         v.text = false;
         v.sync.clear();
         v.fps = self.cfg.fps;
-        v.quality = self.cfg.quality;
+        v.quality = self.cfg.preferred_quality();
         v.fast = self.cfg.fast;
         v.width = 0;
         v.height = 0;
@@ -199,6 +203,7 @@ impl Service {
         v.requester.clear();
         self.mobile = Default::default();
         self.answered = false;
+        self.extended = false;
         self.visible = None;
     }
     pub fn handle(&mut self, op: Op) -> Result<View> {
@@ -353,16 +358,17 @@ impl Service {
             } => {
                 ensure!(rates(fps, quality), "无效画质或帧率");
                 self.cfg.fps = fps;
-                self.cfg.quality = quality;
+                self.cfg.quality = quality.min(2);
+                self.cfg.desktop_quality = Some(quality);
                 self.cfg.fast = fast;
                 self.cfg.relay = relay;
                 self.save()?;
                 self.view.fps = fps;
-                self.view.quality = quality;
+                self.view.quality = self.session_quality(quality);
                 self.view.fast = fast;
                 self.view.relay = relay;
                 if self.view.phase == "connected" && !self.view.mobile {
-                    self.control(Control::Quality(fps, quality, fast))?
+                    self.control(Control::Quality(fps, self.view.quality, fast))?
                 }
             }
             Op::OpenFolder => {

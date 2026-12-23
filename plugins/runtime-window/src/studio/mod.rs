@@ -871,6 +871,11 @@ impl Desktop {
             }
             _ => {}
         }
+        #[cfg(feature = "assist")]
+        {
+            self.desk.assist_panel.refreshing = self.desk.assist.phase == "connected"
+                && matches!(&op, Op::Assist(action) if matches!(**action, dj_studio::assist::Op::Refresh));
+        }
         let request = Client::Studio(Box::new(op));
         if dj_studio::write(&mut std::io::sink(), &request).is_err() {
             self.failed("内容过长，请拆分".into(), cx);
@@ -881,6 +886,12 @@ impl Desktop {
         self.notice = busy_msg.into();
         if self.tx.send(request).is_err() {
             self.failed("核心连接已断开".into(), cx);
+            return;
+        }
+        // Frame polling uses the same single in-flight request but does not
+        // need a busy animation and a separate timer for every poll.
+        #[cfg(feature = "assist")]
+        if self.desk.assist_panel.refreshing {
             return;
         }
         if !immediate {
@@ -1156,6 +1167,12 @@ impl Desktop {
             }
             #[cfg(feature = "assist")]
             Update::Assist(view) => {
+                if std::mem::take(&mut self.desk.assist_panel.refreshing)
+                    && *view == self.desk.assist
+                {
+                    self.assist_flush(cx);
+                    return;
+                }
                 self.desk.assist = *view;
                 self.received_assist(w, cx);
             }

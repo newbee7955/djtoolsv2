@@ -55,14 +55,14 @@ impl Service {
     }
     pub(super) fn receive_frame(&mut self, bytes: Vec<u8>) -> Result<()> {
         ensure!(
-            bytes.len() <= 1536 * 1024 && bytes.starts_with(&[0xff, 0xd8]),
+            bytes.len() <= rtc::LIMIT && bytes.starts_with(&[0xff, 0xd8]),
             "无效画面"
         );
         let (w, h) =
             image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Jpeg)
                 .into_dimensions()?;
         ensure!(
-            (1..=1920).contains(&w) && (1..=1200).contains(&h),
+            (1..=3840).contains(&w) && (1..=3840).contains(&h) && w * h <= 3840 * 2160,
             "超出画面上限"
         );
         self.view.width = w;
@@ -95,9 +95,9 @@ impl Service {
                 self.view.cursor = s;
                 self.view.pointer = (x, y)
             }
-            Control::Quality(fps, q, fast) if rates(fps, q) => {
+            Control::Quality(fps, q, fast) if !self.view.mobile && rates(fps, q) => {
                 self.view.fps = fps;
-                self.view.quality = q;
+                self.view.quality = self.session_quality(q);
                 self.view.fast = fast;
             }
             Control::Ping(t) => self.control(Control::Pong(t))?,

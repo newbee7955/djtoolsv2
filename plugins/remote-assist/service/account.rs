@@ -21,6 +21,8 @@ pub(super) struct Config {
     pub token: String,
     pub fps: u8,
     pub quality: u8,
+    // Keep quality readable by 2.10.1 if a user rolls back the plugin.
+    pub desktop_quality: Option<u8>,
     pub fast: bool,
     pub relay: bool,
     pub approvals: BTreeMap<String, Consent>,
@@ -34,14 +36,24 @@ impl Default for Config {
             seed: rand::random(),
             email: String::new(),
             token: String::new(),
-            fps: 15,
-            quality: 1,
+            fps: 30,
+            quality: 2,
+            desktop_quality: None,
             fast: true,
             relay: false,
             approvals: BTreeMap::new(),
             paused: false,
             folder: String::new(),
         }
+    }
+}
+impl Config {
+    pub fn preferred_quality(&self) -> u8 {
+        // The old unnamed Balanced preset was also the first-run default.
+        self.desktop_quality.unwrap_or(match self.quality {
+            1 => 2,
+            value => value,
+        })
     }
 }
 pub(super) const PREFIX: &[u8] = &[48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0];

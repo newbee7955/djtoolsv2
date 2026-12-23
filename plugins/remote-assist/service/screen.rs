@@ -2,6 +2,7 @@
 //! samples on request from a live, visible sharing session. No queued desktop
 //! history, no hooks and no capture while waiting for consent.
 use super::*;
+mod jpeg;
 use std::{
     hash::{DefaultHasher, Hasher},
     ptr::null_mut,
@@ -28,11 +29,20 @@ impl Area {
         )
     }
     pub fn size(&self, quality: u8) -> (i32, i32) {
-        let (max, limit) = match quality {
-            0 => (960, 600),
-            2 => (1920, 1200),
-            _ => (1366, 800),
+        let (long, short) = match quality {
+            0 => (960, 540),
+            1 => (1280, 720),
+            3 => (2560, 1440),
+            4 => (3840, 2160),
+            _ => (1920, 1080),
         };
+        if self.h > self.w {
+            self.fit(short, long)
+        } else {
+            self.fit(long, short)
+        }
+    }
+    fn fit(&self, max: i32, limit: i32) -> (i32, i32) {
         let scale = (max as f64 / self.w as f64)
             .min(limit as f64 / self.h as f64)
             .min(1.);
@@ -100,6 +110,16 @@ pub(super) fn displays() -> Vec<Area> {
 }
 pub(super) fn find(id: &str) -> Result<Area> {
     #[cfg(test)]
+    if id == "synthetic-uhd" {
+        return Ok(Area {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2160,
+            ordinal: u32::MAX,
+        });
+    }
+    #[cfg(test)]
     if id == "synthetic-display" {
         return Ok(Area {
             x: 0,
@@ -145,31 +165,25 @@ impl Drop for Dib {
         }
     }
 }
-fn encode(pixels: &mut [u8], w: i32, h: i32, q: u8) -> Result<Vec<u8>> {
+fn encode(pixels: &[u8], w: i32, h: i32, q: u8) -> Result<Vec<u8>> {
     ensure!(
         pixels.len() == w as usize * h as usize * 3,
         "帧缓冲尺寸无效"
     );
-    for p in pixels.chunks_exact_mut(3) {
-        p.swap(0, 2);
-    }
-    let mut jpeg = Vec::with_capacity(pixels.len() / 8);
-    image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut jpeg,
-        match q {
-            0 => 46,
-            2 => 84,
-            _ => 66,
-        },
-    )
-    .encode(pixels, w as _, h as _, image::ExtendedColorType::Rgb8)?;
-    ensure!(jpeg.len() <= 1536 * 1024, "画面数据过大，请降低画质");
-    Ok(jpeg)
+    jpeg::encode(pixels, w as u32, h as u32, q)
 }
 impl Dib {
-    fn new(area: Area, quality: u8, mobile: bool) -> Result<Self> {
+    fn new(area: Area, quality: u8, mobile: bool, extended: bool) -> Result<Self> {
         let (w, h) = if mobile {
             mobile_size(area, quality)
+        } else if !extended && area.h > area.w {
+            // Original receivers impose a hard 1200-pixel height limit.
+            let (w, h) = area.size(quality);
+            if h > 1200 {
+                area.fit(w, 1200)
+            } else {
+                (w, h)
+            }
         } else {
             area.size(quality)
         };
@@ -314,7 +328,12 @@ pub(super) struct Camera {
     pub last_cursor: (String, u16, u16),
 }
 impl Camera {
-    pub fn start(area: Area, codec: Option<phone_video::Codec>, root: PathBuf) -> Result<Self> {
+    pub fn start(
+        area: Area,
+        codec: Option<phone_video::Codec>,
+        extended: bool,
+        root: PathBuf,
+    ) -> Result<Self> {
         let (trigger, rx) = sync_channel::<(u8, u8, bool)>(0);
         let (send, result) = sync_channel(1);
         std::thread::Builder::new()
@@ -344,18 +363,51 @@ impl Camera {
                         }
                         #[cfg(test)]
                         if area.ordinal == u32::MAX {
+                            let (w, h) = area.size(quality);
                             return Ok(Frame {
                                 bytes: if let Some(enc) = &mut encoder {
                                     enc.encode(&vec![120; 160 * 96 * 3], keyframe)?
                                 } else {
-                                    Some(encode(&mut [120; 16 * 16 * 3], 16, 16, quality)?)
+                                    // The window test can distinguish actual decoded
+                                    // sizes without relying on the requested tier label.
+                                    let gray = match (w, h) {
+                                        (2560, 1440) => 108,
+                                        (3840, 2160) => 132,
+                                        _ => 120,
+                                    };
+                                    let mut bgr = vec![gray; (w * h * 3) as usize];
+                                    if w > 16 {
+                                        for y in 0..h {
+                                            for x in 0..w {
+                                                let i = ((y * w + x) * 3) as usize;
+                                                let tile = (x * 12 / w, y * 8 / h);
+                                                if tile.0 == 0
+                                                    || tile.0 == 11
+                                                    || tile.1 == 0
+                                                    || tile.1 == 7
+                                                {
+                                                    let light = if (tile.0 + tile.1) % 2 == 0 {
+                                                        48
+                                                    } else {
+                                                        12
+                                                    };
+                                                    bgr[i..i + 3].copy_from_slice(&[
+                                                        115 + light,
+                                                        120 + light,
+                                                        27 + light,
+                                                    ]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(encode(&bgr, w, h, quality)?)
                                 },
                                 cursor: ("hand".into(), 32768, 32768),
                                 cost: 0,
                             });
                         }
                         if dib.as_ref().is_none_or(|d| d.quality != quality) {
-                            dib = Some(Dib::new(area, quality, codec.is_some())?)
+                            dib = Some(Dib::new(area, quality, codec.is_some(), extended)?)
                         }
                         let bytes = dib.as_mut().unwrap().capture(&mut encoder, keyframe)?;
                         Ok(Frame {
@@ -414,6 +466,111 @@ mod tests {
             begin.elapsed(),
             len
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    fn monitor(w: i32, h: i32) -> Area {
+        Area {
+            x: -w,
+            y: 0,
+            w,
+            h,
+            ordinal: 1,
+        }
+    }
+
+    #[test]
+    fn desktop_tiers_fit_source_and_rotated_monitors() {
+        let a = monitor(3840, 2160);
+        for (level, size) in [
+            (0, (960, 540)),
+            (1, (1280, 720)),
+            (2, (1920, 1080)),
+            (3, (2560, 1440)),
+            (4, (3840, 2160)),
+        ] {
+            assert_eq!(a.size(level), size, "desktop tier {level}");
+            assert_eq!(monitor(a.h, a.w).size(level), (size.1, size.0));
+        }
+        assert_eq!(monitor(1280, 720).size(4), (1280, 720));
+        assert_eq!(monitor(5120, 1440).size(4), (3840, 1080));
+        assert_eq!(mobile_size(a, 1), (1280, 720));
+    }
+
+    #[test]
+    fn synthetic_camera_switches_tiers_without_restart() -> Result<()> {
+        let camera = Camera::start(find("synthetic-uhd")?, None, true, PathBuf::new())?;
+        for (q, size, gray) in [
+            (2, (1920, 1080), 120),
+            (3, (2560, 1440), 108),
+            (4, (3840, 2160), 132),
+        ] {
+            camera.trigger.send((q, 30, false))?;
+            let bytes = camera
+                .result
+                .recv_timeout(Duration::from_secs(5))??
+                .bytes
+                .unwrap();
+            let image = image::load_from_memory(&bytes)?.to_rgb8();
+            assert_eq!(image.dimensions(), size);
+            let value = image.get_pixel(size.0 / 2, size.1 / 2).0;
+            assert!(value.iter().all(|c| c.abs_diff(gray) <= 2), "{value:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noisy_uhd_stays_inside_frame_budget() -> Result<()> {
+        let mut state = 17u32;
+        let mut sample: Vec<u8> = (0..3840 * 2160 * 3)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let data = encode(&mut sample, 3840, 2160, 4)?;
+        assert!(data.len() <= 1536 * 1024);
+        let decoded = image::load_from_memory(&data)?;
+        assert_eq!((decoded.width(), decoded.height()), (3840, 2160));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "deterministic release-mode timing, no screen access"]
+    fn desktop_timings() -> Result<()> {
+        for (w, h, q) in [(1920, 1080, 2), (2560, 1440, 3), (3840, 2160, 4)] {
+            let sample: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let v = if y % 48 < 3 || x % 237 < 2 {
+                        44
+                    } else if x % 13 < 8 && y % 48 > 20 && y % 48 < 30 && x % 237 < 100 {
+                        88
+                    } else {
+                        241
+                    };
+                    [v, v, v]
+                })
+                .collect();
+            let mut values = vec![];
+            let mut bytes = 0;
+            for _ in 0..11 {
+                let mut buf = sample.clone();
+                let start = Instant::now();
+                let jpeg = encode(&mut buf, w, h, q)?;
+                values.push(start.elapsed().as_micros());
+                bytes = jpeg.len();
+            }
+            values.sort_unstable();
+            println!(
+                "{w}x{h} JPEG {bytes} bytes median {} us, 11 samples {values:?}",
+                values[5]
+            );
+        }
         Ok(())
     }
 }

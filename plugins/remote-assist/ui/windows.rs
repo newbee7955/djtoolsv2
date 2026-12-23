@@ -2,7 +2,10 @@ use super::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTONULL,
+    },
     UI::WindowsAndMessaging::*,
 };
 pub(super) fn hwnd(w: &Window) -> HWND {
@@ -16,9 +19,6 @@ pub(super) fn foreground(w: &Window) -> bool {
     unsafe {
         !h.is_null() && IsWindowVisible(h) != 0 && GetAncestor(h, GA_ROOT) == GetForegroundWindow()
     }
-}
-pub(super) fn child(w: &Window) -> bool {
-    unsafe { GetWindowLongW(hwnd(w), GWL_STYLE) as u32 & WS_CHILD != 0 }
 }
 fn visible(w: &Window) -> bool {
     // Heartbeats are evidence of a live, visible, topmost sharing indicator.
@@ -72,6 +72,64 @@ struct Indicator {
     owner: WeakEntity<Desktop>,
     session: String,
     ready: bool,
+    details: bool,
+}
+
+fn indicator_size(details: bool) -> Size<Pixels> {
+    let font = kit::tokens().font_size as f32;
+    if details {
+        size(px((font * 36.).max(500.)), px((font * 5.5).max(78.)))
+    } else {
+        // Win32 includes the invisible resize margins in the outer bounds.
+        size(px((font * 21.).max(286.)), px((font + 36.).max(50.)))
+    }
+}
+
+// Expand around the current centre after a drag, but start each session at
+// the top edge. Keep the stop button within the monitor's working area.
+fn place_indicator(w: &Window, details: bool, reset: bool) {
+    let handle = hwnd(w) as isize;
+    let extent = indicator_size(details);
+    let width = (f32::from(extent.width) * w.scale_factor()).round() as i32;
+    let height = (f32::from(extent.height) * w.scale_factor()).round() as i32;
+    std::thread::spawn(move || unsafe {
+        let h = handle as HWND;
+        let mut pid = 0;
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if GetWindowThreadProcessId(h, &mut pid) == 0
+            || pid != std::process::id()
+            || GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+            || GetWindowRect(h, &mut rect) == 0
+        {
+            return;
+        }
+        let area = info.rcWork;
+        let centre = if reset {
+            (area.left + area.right) / 2
+        } else {
+            (rect.left + rect.right) / 2
+        };
+        let x = (centre - width / 2).clamp(area.left, (area.right - width).max(area.left));
+        let y = if reset {
+            area.top + 4
+        } else {
+            rect.top
+                .clamp(area.top, (area.bottom - height).max(area.top))
+        };
+        SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    });
 }
 impl Desktop {
     pub(super) fn assist_bar(&mut self, session: String, cx: &mut Ctx) {
@@ -80,8 +138,8 @@ impl Desktop {
         }
         self.desk.assist_panel.indicator_open = true;
         let owner = cx.weak_entity();
-        let mut b = Bounds::centered(None, size(px(484.), px(80.)), cx);
-        b.origin.y = px(20.);
+        let mut b = Bounds::centered(None, indicator_size(false), cx);
+        b.origin.y = px(4.);
         let task = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(b)),
@@ -107,6 +165,7 @@ impl Desktop {
                         owner,
                         session: String::new(),
                         ready: false,
+                        details: false,
                     };
                     if let Some(parent) = indicator.owner.upgrade() {
                         cx.observe_release_in(&parent, w, |_, _, w, _| w.remove_window())
@@ -153,7 +212,9 @@ impl Indicator {
         if self.session != panel.bar {
             self.ready = false;
             self.session = panel.bar.clone();
+            self.details = false;
             pin(w);
+            place_indicator(w, false, true);
             let session = self.session.clone();
             cx.spawn_in(w, async move |this, cx| {
                 let mut interval = 220;
@@ -218,8 +279,8 @@ impl Render for Indicator {
         let mut root = kit::root()
             .flex()
             .items_center()
-            .gap(kit::space(1.))
-            .px(kit::space(1.5))
+            .gap(kit::space(0.7))
+            .px(kit::space(0.75))
             .bg(rgb(t.panel))
             .border_1()
             .border_l_4()
@@ -233,58 +294,67 @@ impl Render for Indicator {
                     .find(|(id, _)| id == &v.display)
                     .map(|d| d.1.as_str())
                     .unwrap_or(&v.display);
-                let info = row()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .id("share-move")
-                    .cursor_move()
-                    .tooltip(|w, cx| {
-                        gpui::component::tooltip::Tooltip::new("按住拖动共享栏").build(w, cx)
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(9.))
-                            .rounded_full()
-                            .bg(rgb(t.danger)),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                row()
+                let info =
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .id("share-move")
+                        .cursor_move()
+                        .tooltip(|w, cx| {
+                            gpui::component::tooltip::Tooltip::new("按住拖动共享栏").build(w, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move())
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(rgb(t.danger)),
+                        )
+                        .when(!self.details, |el| {
+                            el.child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(
+                                if v.control {
+                                    "共享中 · 可控制"
+                                } else {
+                                    "共享中 · 仅查看"
+                                },
+                            ))
+                        })
+                        .when(self.details, |el| {
+                            el.child(
+                                col()
+                                    .flex_1()
+                                    .gap_1()
                                     .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("正在共享屏幕"),
+                                        row()
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("正在共享屏幕"),
+                                            )
+                                            .child(
+                                                badge(if v.control {
+                                                    "对方可控制"
+                                                } else {
+                                                    "仅查看"
+                                                })
+                                                .when(v.control, |el| {
+                                                    el.bg(rgb(kit::warning_bg()))
+                                                        .text_color(rgb(kit::readable(t.danger)))
+                                                }),
+                                            ),
                                     )
                                     .child(
-                                        badge(if v.control {
-                                            "对方可控制"
-                                        } else {
-                                            "仅查看"
-                                        })
-                                        .when(
-                                            v.control,
-                                            |el| {
-                                                el.bg(rgb(kit::warning_bg()))
-                                                    .text_color(rgb(kit::readable(t.danger)))
-                                            },
-                                        ),
+                                        label(format!(
+                                            "{}　{}",
+                                            consent::peer_number(&v.peer),
+                                            consent::screen_label(screen)
+                                        ))
+                                        .truncate(),
                                     ),
                             )
-                            .child(
-                                label(format!(
-                                    "{}　{}",
-                                    consent::peer_number(&v.peer),
-                                    consent::screen_label(screen)
-                                ))
-                                .truncate(),
-                            ),
-                    );
+                        });
                 let ink = if dj_visual::contrast(t.danger, t.panel)
                     >= dj_visual::contrast(t.danger, t.text)
                 {
@@ -293,8 +363,31 @@ impl Render for Indicator {
                     t.text
                 };
                 let current = self.session.clone();
-                root = root.child(info).child(
-                    control("stop-sharing", "结束共享", Kind::Primary)
+                root = root
+                    .child(info)
+                    .child(
+                        control(
+                            "share-details",
+                            if self.details { "收起" } else { "详情" },
+                            Kind::Ghost,
+                        )
+                        .px(kit::space(0.7))
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.details = !s.details;
+                            place_indicator(w, s.details, false);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control(
+                            "stop-sharing",
+                            if self.details {
+                                "结束共享"
+                            } else {
+                                "停止"
+                            },
+                            Kind::Primary,
+                        )
                         .bg(rgb(t.danger))
                         .text_color(rgb(ink))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -306,7 +399,7 @@ impl Render for Indicator {
                                 hide(w);
                             }
                         })),
-                );
+                    );
                 self.ready = true;
             }
         }

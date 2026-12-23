@@ -87,7 +87,7 @@ pub enum Input {
     Text(String),
     Release,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub key: String,
     pub code: String,
@@ -99,7 +99,7 @@ pub struct Device {
     pub grant: String,
     pub can_control: bool,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Transfer {
     pub id: String,
     pub name: String,
@@ -110,7 +110,7 @@ pub struct Transfer {
     pub terminal: bool,
     pub ask: bool,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub address: String,
     pub status: String,
