@@ -19,7 +19,7 @@ pub struct DetectedFace {
     pub embedding: Vec<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FaceSample {
     pub id: i64,
     pub photo_id: i64,
@@ -414,13 +414,13 @@ fn score(a: &[f32], b: &[f32]) -> f32 {
 pub fn cluster_auto_faces(samples: &[FaceSample], threshold: f32) -> Vec<(usize, Vec<i64>)> {
     cluster_cancellable(samples, threshold, &|| false).unwrap_or_default()
 }
-pub(crate) fn cluster_cancellable(
-    samples: &[FaceSample],
+pub(crate) fn cluster_cancellable<'a>(
+    samples: impl IntoIterator<Item = &'a FaceSample>,
     threshold: f32,
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<(usize, Vec<i64>)>> {
     let mut auto = samples
-        .iter()
+        .into_iter()
         .filter(|s| !s.is_manual && usable(&s.embedding))
         .collect::<Vec<_>>();
     auto.sort_unstable_by_key(|s| (s.photo_id, s.id));

@@ -3,7 +3,7 @@
 use super::{thumb::load_photo_bytes, Service};
 use anyhow::{ensure, Result};
 use dj_studio::album::{Event, JobProgress, PhotoFilter};
-use dj_time_album::{exif, face, fingerprint, geo, s3, AlbumDb, PhotoMetaRow};
+use dj_time_album::{db::RegroupMode, exif, face, fingerprint, geo, s3, AlbumDb, PhotoMetaRow};
 use image::ImageReader;
 use std::{
     fs::File,
@@ -173,9 +173,21 @@ impl Service {
                         0,
                         "正在核对重复人脸和已确认的分组…".into(),
                     );
-                    let n = db.regroup_faces(&source_id, threshold, true, || {
-                        !wait_if_paused(source_gen, &gen_ref, &cancel, &pause)
-                    })?;
+                    let mode = if repair {
+                        RegroupMode::Repair
+                    } else {
+                        RegroupMode::Manual
+                    };
+                    let n = db.regroup_job(
+                        &source_id,
+                        threshold,
+                        mode,
+                        || !wait_if_paused(source_gen, &gen_ref, &cancel, &pause),
+                        || {
+                            cancel.load(Ordering::Acquire)
+                                || gen_ref.load(Ordering::Acquire) != source_gen
+                        },
+                    )?;
                     Ok(format!(
                         "已整理为 {n} 个自动分组（阈值 {threshold:.2}），手动归属已保留"
                     ))
@@ -1041,9 +1053,13 @@ fn run_face_job(
             "用户已返回，闲时扫描让行，已处理 {done} 张，失败 {failures} 张"
         ));
     }
-    let groups = db.regroup_faces(source_id, db.face_threshold(source_id), false, || {
-        !wait_if_paused(source_gen, gen_ref, cancel, pause)
-    })?;
+    let groups = db.regroup_job(
+        source_id,
+        db.face_threshold(source_id),
+        RegroupMode::AfterScan,
+        || !wait_if_paused(source_gen, gen_ref, cancel, pause),
+        || cancel.load(Ordering::Acquire) || gen_ref.load(Ordering::Acquire) != source_gen,
+    )?;
     Ok(format!(
         "人脸识别扫描完成：扫描 {done} 张照片，检出 {found_faces} 处人脸，聚为 {groups} 个自动分组，失败 {failures} 张"
     ))

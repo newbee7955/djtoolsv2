@@ -10,12 +10,14 @@ use dj_studio::album::{
     ClusterBackupView, FaceBadge, PersonView, PhotoCard, PhotoDetail, SourceKind, SourceView,
     VideoSourceView,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 mod anchors;
 mod people;
+pub use people::RegroupMode;
 #[cfg(test)]
 mod people_tests;
 mod scan;
@@ -44,14 +46,65 @@ pub struct PhotoMetaRow {
     pub place_name: String,
 }
 
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// SQLite can skip its busy handler when concurrent initializers both hold
+// read locks. Retry only these idempotent steps, after dropping the statement
+// or rolling back the entire schema transaction. Never replay business writes.
+fn retry_init<T>(mut init: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match init() {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 impl AlbumDb {
+    fn begin_write(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+    }
+
+    // Some operations also run as part of an atomic restore or regroup.
+    fn write_if_needed(&self) -> rusqlite::Result<Option<Transaction<'_>>> {
+        self.conn
+            .is_autocommit()
+            .then(|| self.begin_write())
+            .transpose()
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let dir = root.join("time-album");
         std::fs::create_dir_all(&dir)?;
         let conn = Connection::open(dir.join("album.db"))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let mode = retry_init(|| {
+            let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            if mode == "wal" {
+                Ok(mode)
+            } else {
+                conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            }
+        })
+        .context("启用相册 WAL")?;
+        anyhow::ensure!(mode == "wal", "相册数据库无法启用 WAL");
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        retry_init(|| Self::ensure_schema(&conn)).context("初始化相册表结构")?;
+        Ok(Self { conn })
+    }
+
+    fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+        // DEFERRED stays read-only on an up-to-date database. A fresh or
+        // incomplete schema becomes visible atomically in a single commit.
+        let tx = conn.unchecked_transaction()?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS album_kv (
@@ -221,7 +274,7 @@ impl AlbumDb {
             );
             "#,
         )?;
-        Ok(Self { conn })
+        tx.commit()
     }
 
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
@@ -339,16 +392,7 @@ impl AlbumDb {
         fp: Option<&ImageFingerprint>,
         thumb_rel: Option<&str>,
     ) -> Result<i64> {
-        let tx = self
-            .conn
-            .is_autocommit()
-            .then(|| {
-                rusqlite::Transaction::new_unchecked(
-                    &self.conn,
-                    rusqlite::TransactionBehavior::Immediate,
-                )
-            })
-            .transpose()?;
+        let tx = self.write_if_needed()?;
         let id = self.write_photo(
             source_id,
             &PhotoMetaRow {
@@ -702,12 +746,14 @@ impl AlbumDb {
     }
 
     pub fn delete_person(&self, person_id: i64) -> Result<()> {
+        let tx = self.begin_write()?;
         self.conn.execute(
             "UPDATE faces SET person_id=NULL,is_manual=1 WHERE person_id=?1",
             [person_id],
         )?;
         self.conn
             .execute("DELETE FROM people WHERE id=?1", [person_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -733,6 +779,7 @@ impl AlbumDb {
         photo_id: i64,
         person_id: i64,
     ) -> Result<()> {
+        let tx = self.write_if_needed()?;
         anyhow::ensure!(
             self.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM people p JOIN photos ph ON p.source_id=ph.source_id
@@ -761,6 +808,9 @@ impl AlbumDb {
                 params![source_id, photo_id, person_id],
             )?;
         }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -773,6 +823,7 @@ impl AlbumDb {
     }
 
     pub fn create_cluster_backup(&self, source_id: &str) -> Result<()> {
+        let tx = self.write_if_needed()?;
         let mut stmt = self.conn.prepare(
             "SELECT f.photo_id, p.name, f.is_manual FROM faces f JOIN people p ON f.person_id=p.id WHERE f.source_id=?1",
         )?;
@@ -800,6 +851,9 @@ impl AlbumDb {
             "INSERT INTO cluster_backups(source_id, created_at, summary, snapshot_json) VALUES(?1,?2,?3,?4)",
             params![source_id, now, summary, json],
         )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -820,6 +874,7 @@ impl AlbumDb {
     }
 
     pub fn restore_cluster_backup(&self, backup_id: i64) -> Result<String> {
+        let tx = self.begin_write()?;
         let (source_id, json): (String, String) = self
             .conn
             .query_row(
@@ -829,6 +884,7 @@ impl AlbumDb {
             )
             .context("备份快照不存在")?;
         if let Some(result) = self.restore_exact_groups(backup_id, &source_id)? {
+            tx.commit()?;
             return Ok(result);
         }
         let items: Vec<BackupSnapshotItem> = serde_json::from_str(&json)?;
@@ -840,7 +896,17 @@ impl AlbumDb {
             .execute("DELETE FROM people WHERE source_id=?1", [&source_id])?;
         let mut name_to_id: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
+        let mut restored = 0;
         for item in &items {
+            // Like exact snapshots, old JSON backups can reference a removed
+            // photo. Only that case may be skipped, never an SQL write error.
+            if !self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM photos WHERE source_id=?1 AND id=?2)",
+                params![source_id, item.photo_id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
             let pid = if let Some(&id) = name_to_id.get(&item.person_name) {
                 id
             } else {
@@ -849,13 +915,15 @@ impl AlbumDb {
                 name_to_id.insert(item.person_name.clone(), id);
                 id
             };
-            let _ = self.assign_photo_to_person(&source_id, item.photo_id, pid);
+            self.assign_photo_to_person(&source_id, item.photo_id, pid)?;
+            restored += 1;
         }
-        Ok(format!("已从快照恢复 {} 条人物关联", items.len()))
+        tx.commit()?;
+        Ok(format!("已从快照恢复 {restored} 条人物关联"))
     }
 
     pub fn reset_auto_faces(&self, source_id: &str) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_write()?;
         self.backup_exact_groups(source_id)?;
         self.protect_people(source_id)?;
         self.conn.execute(

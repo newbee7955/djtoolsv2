@@ -10,7 +10,7 @@ struct Profile<'a> {
     photos: HashSet<i64>,
 }
 pub(super) fn attach(
-    samples: &[FaceSample],
+    samples: &[&FaceSample],
     inferred: &HashSet<i64>,
     threshold: f32,
     stop: &impl Fn() -> bool,
@@ -87,66 +87,55 @@ impl AlbumDb {
             .collect::<rusqlite::Result<_>>()?;
         Ok(out)
     }
-    pub(super) fn rebuild_review(
-        &self,
-        sid: &str,
-        samples: &[FaceSample],
-        threshold: f32,
-        stop: &impl Fn() -> bool,
-    ) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM face_review WHERE source_id=?1", [sid])?;
-        let mut people = BTreeMap::<i64, (bool, Vec<f32>, HashSet<i64>)>::new();
-        let owners = self
-            .conn
-            .prepare("SELECT id,person_id FROM faces WHERE source_id=?1 AND person_id IS NOT NULL")?
-            .query_map([sid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        for f in samples {
-            let Some(&id) = owners.get(&f.id) else {
-                continue;
-            };
-            let p = people.entry(id).or_default();
-            p.0 |= f.is_manual;
-            p.2.insert(f.photo_id);
-            if !crate::face::usable(&f.embedding) {
-                continue;
-            }
-            if p.1.is_empty() {
-                p.1.resize(f.embedding.len(), 0.);
-            }
-            if p.1.len() == f.embedding.len() {
-                for (v, x) in p.1.iter_mut().zip(&f.embedding) {
-                    *v += x;
-                }
+}
+
+// Compare group centers during planning, without holding SQLite's writer.
+// New people have stable relative order before their row IDs are allocated.
+pub(super) fn review<'a, K: Ord + Copy>(
+    assignments: impl Iterator<Item = (&'a FaceSample, K, bool)>,
+    threshold: f32,
+    stop: &impl Fn() -> bool,
+) -> Result<Vec<(K, K, f32)>> {
+    let mut people = BTreeMap::<K, (bool, Vec<f32>, HashSet<i64>)>::new();
+    for (f, id, manual) in assignments {
+        let p = people.entry(id).or_default();
+        p.0 |= manual;
+        p.2.insert(f.photo_id);
+        if !crate::face::usable(&f.embedding) {
+            continue;
+        }
+        if p.1.is_empty() {
+            p.1.resize(f.embedding.len(), 0.);
+        }
+        if p.1.len() == f.embedding.len() {
+            for (v, x) in p.1.iter_mut().zip(&f.embedding) {
+                *v += x;
             }
         }
-        let mut insert = self
-            .conn
-            .prepare("INSERT INTO face_review VALUES(?1,?2,?3,?4)")?;
-        for (&id, (locked, center, photos)) in &people {
-            anyhow::ensure!(!stop(), "人物整理已取消");
-            if *locked || center.is_empty() {
-                continue;
-            }
-            let mut best = (threshold.clamp(0.35, 0.44) - 0.055, None);
-            for (&other, (manual, v, seen)) in &people {
-                if id == other
-                    || (!*manual
-                        && (seen.len(), std::cmp::Reverse(other))
-                            <= (photos.len(), std::cmp::Reverse(id)))
-                {
-                    continue;
-                }
-                let score = cosine_similarity(center, v);
-                if score > best.0 && photos.is_disjoint(seen) {
-                    best = (score, Some(other));
-                }
-            }
-            if let (score, Some(other)) = best {
-                insert.execute(params![sid, id, other, score])?;
-            }
-        }
-        Ok(())
     }
+    let mut proposals = Vec::new();
+    for (&id, (locked, center, photos)) in &people {
+        anyhow::ensure!(!stop(), "人物整理已取消");
+        if *locked || center.is_empty() {
+            continue;
+        }
+        let mut best = (threshold.clamp(0.35, 0.44) - 0.055, None);
+        for (&other, (manual, v, seen)) in &people {
+            if id == other
+                || (!*manual
+                    && (seen.len(), std::cmp::Reverse(other))
+                        <= (photos.len(), std::cmp::Reverse(id)))
+            {
+                continue;
+            }
+            let score = cosine_similarity(center, v);
+            if score > best.0 && photos.is_disjoint(seen) {
+                best = (score, Some(other));
+            }
+        }
+        if let (score, Some(other)) = best {
+            proposals.push((id, other, score));
+        }
+    }
+    Ok(proposals)
 }

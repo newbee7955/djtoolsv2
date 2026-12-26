@@ -10,7 +10,9 @@ import sqlite3
 import statistics
 import struct
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -42,7 +44,39 @@ def cpu_ms(job):
     return (buf[0] + buf[1]) / 10000
 
 
-def scenario(start, job, root, profile, win, core, screens):
+def metadata_writer(path, started, finished):
+    # Only write image metadata, never the inputs used to group people.
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        assert writer.execute("SELECT COUNT(*) FROM people").fetchone() == (31,)
+        writer.execute("PRAGMA synchronous=NORMAL")
+        commits = 0
+        while not finished.is_set():
+            commits += 1
+            writer.execute(
+                "UPDATE photos SET dominant_color=? WHERE id=72", (f"#{commits:06x}",)
+            )
+            writer.commit()
+            started.set()
+            if writer.execute("SELECT COUNT(*) FROM people").fetchone() == (1,):
+                break
+            finished.wait(0.001)
+        print(f"Committed {commits} image metadata updates", flush=True)
+        return commits
+
+
+def scenario(*args):
+    # Stop and close the writer before demo tears down its private profile,
+    # including when a window assertion fails.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        finished = threading.Event()
+        try:
+            check_plugins(*args, pool, finished)
+        finally:
+            finished.set()
+
+
+def check_plugins(start, job, root, profile, win, core, screens, pool, finished):
     main = win()
     assert u.GetDpiForWindow(main) == 96, "96 DPI required for fixture pixel checks"
     resize = fn(u, "SetWindowPos", B, H, H, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
@@ -101,6 +135,7 @@ def scenario(start, job, root, profile, win, core, screens):
         "2.10.1",
         "2.10.2",
         "2.10.3",
+        "2.10.4",
     )
     path = seed(root)
     now = dt.date.today()
@@ -135,6 +170,19 @@ def scenario(start, job, root, profile, win, core, screens):
             "INSERT INTO faces(source_id,photo_id,person_id,x,y,w,h,embedding) "
             "SELECT source_id,photo_id,person_id,x+0.001,y,w,h,embedding FROM faces WHERE photo_id=1"
         )
+        if options.album_contention:
+            # Widen the read/compute window with repeated detections and
+            # realistic vector sizes. Keep the same expected 31 survivors.
+            db.execute(
+                "UPDATE faces SET embedding=CAST(embedding || zeroblob(509*4) AS BLOB)"
+            )
+            db.execute(
+                "INSERT INTO faces(source_id,photo_id,person_id,x,y,w,h,embedding) "
+                "SELECT source_id,photo_id,person_id,x,y,w,h,embedding FROM faces "
+                "CROSS JOIN (SELECT id AS n FROM photos) WHERE person_id<31"
+            )
+            original_faces = db.execute("SELECT COUNT(*) FROM faces").fetchone()
+            assert original_faces == (2264,)
         db.commit()
         assert not set(range(67, 73)).intersection(
             x[0]
@@ -202,6 +250,11 @@ def scenario(start, job, root, profile, win, core, screens):
     }
     handles = {}
     for name in options.only or PLUGINS:
+        if options.album_contention and name == "time-album":
+            # Loading the source can schedule repair before People opens.
+            started = threading.Event()
+            writes = pool.submit(metadata_writer, path, started, finished)
+            assert started.wait(5)
         h, elapsed = select(name)
         handles[name] = h
         time.sleep(3.5 if options.media and name == "screen-recorder" else 1.1)
@@ -403,6 +456,8 @@ def scenario(start, job, root, profile, win, core, screens):
 
             try:
                 wait(repaired, "reconcile legacy face cache", 10)
+                if options.album_contention:
+                    assert writes.result(timeout=5) > 1
 
                 # The worker commits before the view receives its next refresh.
                 # Wait for just the two surviving chips without changing tabs.
@@ -431,6 +486,15 @@ def scenario(start, job, root, profile, win, core, screens):
                 assert db.execute(
                     "SELECT COUNT(*) FROM cluster_backups"
                 ).fetchone() == (1,)
+                if options.album_contention:
+                    assert db.execute(
+                        "SELECT COUNT(*) FROM cluster_saved_faces"
+                    ).fetchone() == original_faces
+                    assert db.execute(
+                        "SELECT COUNT(DISTINCT photo_id) FROM faces WHERE person_id=31"
+                    ).fetchone() == (31,)
+                    assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                    assert not db.execute("PRAGMA foreign_key_check").fetchall()
             print(
                 f"On-this-day thumbnails and large preview, 31 groups to {1 if r4 else 2}, no duplicate, protected name and backup PASS",
                 flush=True,
@@ -508,6 +572,11 @@ if __name__ == "__main__":
     parser.add_argument("--packages", type=Path)
     parser.add_argument("--media", type=Path)
     parser.add_argument("--appearance", action="store_true")
+    parser.add_argument(
+        "--album-contention",
+        action="store_true",
+        help="commit image metadata while loading the album and repairing old groups",
+    )
     options = parser.parse_args()
     options.screens.mkdir(exist_ok=True, parents=True)
     sys.argv[:] = [

@@ -50,6 +50,7 @@ def scenario(start, job, root, profile, win, core, screens):
         "2.10.1",
         "2.10.2",
         "2.10.3",
+        "2.10.4",
     )
     if opts.upgrade:
         assert (

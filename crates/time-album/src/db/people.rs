@@ -7,6 +7,168 @@ use std::collections::{HashMap, HashSet};
 
 const VERSION: i64 = 3;
 type Rect = [f32; 4];
+
+#[derive(PartialEq)]
+struct GroupingInput {
+    samples: Vec<FaceSample>,
+    non_anchors: HashSet<i64>,
+    boxes: Vec<(i64, i64, Rect)>,
+}
+
+struct RegroupPlan {
+    duplicates: HashSet<i64>,
+    retired: HashSet<i64>,
+    matches: HashMap<i64, i64>,
+    groups: Vec<PlannedGroup>,
+    review: Vec<(Person, Person, f32)>,
+}
+
+impl GroupingInput {
+    fn duplicates(&self, stop: &impl Fn() -> bool) -> Result<HashSet<i64>> {
+        let samples = &self.samples;
+        let by_id = samples.iter().map(|s| (s.id, s)).collect::<HashMap<_, _>>();
+        let mut kept = Vec::<(Rect, &FaceSample)>::new();
+        let mut current = None;
+        let mut duplicates = HashSet::new();
+        for &(id, photo, rect) in &self.boxes {
+            if current != Some(photo) {
+                ensure!(!stop(), "整理已取消");
+                current = Some(photo);
+                kept.clear();
+            }
+            let Some(&sample) = by_id.get(&id) else {
+                continue;
+            };
+            if !face::usable(&sample.embedding) {
+                continue;
+            }
+            if !sample.is_manual
+                && kept.iter().any(|(r, s)| {
+                    same_box(*r, rect)
+                        && crate::fingerprint::cosine_similarity(&sample.embedding, &s.embedding)
+                            >= 0.75
+                })
+            {
+                duplicates.insert(id);
+            } else {
+                kept.push((rect, sample));
+            }
+        }
+        Ok(duplicates)
+    }
+
+    fn plan(&self, threshold: f32, stop: &impl Fn() -> bool) -> Result<RegroupPlan> {
+        let duplicates = self.duplicates(stop)?;
+        let samples = self
+            .samples
+            .iter()
+            .filter(|s| !duplicates.contains(&s.id))
+            .collect::<Vec<_>>();
+        let matches = super::anchors::attach(&samples, &self.non_anchors, threshold, stop)?;
+        let groups = face::cluster_cancellable(
+            samples
+                .iter()
+                .copied()
+                .filter(|s| !matches.contains_key(&s.id)),
+            threshold,
+            stop,
+        )?;
+        let plan = plan_groups(
+            groups,
+            samples
+                .iter()
+                .copied()
+                .map(|s| (s.id, s.person_id))
+                .collect(),
+        );
+        let owners = plan
+            .iter()
+            .flat_map(|g| g.members.iter().map(move |(id, _)| (*id, g.person)))
+            .collect::<HashMap<_, _>>();
+        let review = super::anchors::review(
+            samples.iter().copied().filter_map(|s| {
+                let matched = matches.get(&s.id);
+                let owner = matched
+                    .copied()
+                    .map(Person::Existing)
+                    .or_else(|| owners.get(&s.id).copied())
+                    .or_else(|| s.person_id.map(Person::Existing))?;
+                Some((s, owner, s.is_manual || matched.is_some()))
+            }),
+            threshold,
+            stop,
+        )?;
+        let retired = self
+            .samples
+            .iter()
+            .filter(|s| duplicates.contains(&s.id) || matches.contains_key(&s.id))
+            .filter_map(|s| s.person_id)
+            .collect();
+        Ok(RegroupPlan {
+            duplicates,
+            retired,
+            matches,
+            groups: plan,
+            review,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegroupMode {
+    AfterScan,
+    Repair,
+    Manual,
+}
+
+// INTEGER PRIMARY KEY AUTOINCREMENT allocates new people after all
+// existing ones, in plan order. Preserve that tie-break in review scoring.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Person {
+    Existing(i64),
+    New(usize),
+}
+
+struct PlannedGroup {
+    person: Person,
+    members: Vec<(i64, Option<i64>)>,
+}
+
+fn plan_groups(
+    mut groups: Vec<(usize, Vec<i64>)>,
+    mut old: HashMap<i64, Option<i64>>,
+) -> Vec<PlannedGroup> {
+    let mut used = HashSet::new();
+    let mut plan = Vec::new();
+    groups.sort_by_key(|(_, ids)| std::cmp::Reverse(ids.len()));
+    for (_, ids) in groups {
+        let members = ids
+            .into_iter()
+            .filter_map(|id| old.remove(&id).map(|prev| (id, prev)))
+            .collect::<Vec<_>>();
+        if members.is_empty() {
+            continue;
+        }
+        let mut votes = HashMap::new();
+        for (_, prev) in &members {
+            if let Some(pid) = prev.filter(|id| !used.contains(id)) {
+                *votes.entry(pid).or_insert(0usize) += 1;
+            }
+        }
+        let person = if let Some((pid, _)) = votes
+            .into_iter()
+            .max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
+        {
+            used.insert(pid);
+            Person::Existing(pid)
+        } else {
+            Person::New(plan.len())
+        };
+        plan.push(PlannedGroup { person, members });
+    }
+    plan
+}
+
 fn same_box(a: Rect, b: Rect) -> bool {
     if !a.iter().chain(&b).all(|x| x.is_finite())
         || a[2] <= 0.
@@ -63,7 +225,11 @@ impl AlbumDb {
         faces: &[DetectedFace],
     ) -> Result<()> {
         // A version-checked write already owns the transaction around this entire update.
-        let tx = self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         ensure!(
             self.conn.execute(
                 "UPDATE photos SET face_scanned=1 WHERE source_id=?1 AND id=?2",
@@ -145,46 +311,6 @@ impl AlbumDb {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(samples)
     }
-    fn duplicates(&self, sid: &str, samples: &[FaceSample]) -> Result<HashSet<i64>> {
-        let mut rows=self.conn.prepare("SELECT f.id,f.photo_id,f.x,f.y,f.w,f.h FROM faces f
-            LEFT JOIN people p ON p.id=f.person_id WHERE f.source_id=?1
-            ORDER BY f.photo_id,(f.is_manual OR COALESCE(p.is_manual OR p.is_family OR p.birthday!='' OR p.cover_photo_id IS NOT NULL,0)) DESC,f.id")?;
-        let by_id = samples.iter().map(|s| (s.id, s)).collect::<HashMap<_, _>>();
-        let mut kept = Vec::<(Rect, &FaceSample)>::new();
-        let mut current = None;
-        let mut duplicates = HashSet::new();
-        for row in rows.query_map([sid], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?],
-            ))
-        })? {
-            let (id, photo, rect) = row?;
-            if current != Some(photo) {
-                current = Some(photo);
-                kept.clear();
-            }
-            let Some(&sample) = by_id.get(&id) else {
-                continue;
-            };
-            if !face::usable(&sample.embedding) {
-                continue;
-            }
-            if !sample.is_manual
-                && kept.iter().any(|(r, s)| {
-                    same_box(*r, rect)
-                        && crate::fingerprint::cosine_similarity(&sample.embedding, &s.embedding)
-                            >= 0.75
-                })
-            {
-                duplicates.insert(id);
-            } else {
-                kept.push((rect, sample));
-            }
-        }
-        Ok(duplicates)
-    }
     pub fn face_pending(&self, sid: &str, only_missing: bool) -> Result<Vec<(i64, String)>> {
         let mut stmt=self.conn.prepare("SELECT id,rel_key FROM photos p WHERE source_id=?1 AND media_type='image' AND deleted_at IS NULL AND
             ((?2 AND NOT EXISTS(SELECT 1 FROM faces f WHERE f.photo_id=p.id))
@@ -200,8 +326,7 @@ impl AlbumDb {
             OR EXISTS(SELECT 1 FROM faces WHERE source_id=?1 AND person_id IS NULL AND is_manual=0 AND length(embedding)>0 AND length(embedding)%4=0)
             AND NOT EXISTS(SELECT 1 FROM album_kv WHERE key='face_clean:'||?1 AND value='yes')",params![sid,VERSION],|r|r.get(0))?)
     }
-    /// A deferred WAL read transaction supplies a consistent snapshot while the
-    /// background job computes. A concurrent edit aborts the stale write.
+    /// Compatibility entry point for explicit regrouping and post-scan jobs.
     pub fn regroup_faces(
         &self,
         sid: &str,
@@ -209,34 +334,15 @@ impl AlbumDb {
         backup: bool,
         stop: impl Fn() -> bool,
     ) -> Result<usize> {
-        ensure!(threshold.is_finite(), "阈值无效");
-        // A WAL reader cannot promote its snapshot after another connection
-        // writes. Retry from a fresh snapshot, never re-use old assignments.
-        for attempt in 0..=3 {
-            ensure!(!stop(), "整理已取消");
-            let result = self.regroup_once(sid, threshold, backup, &stop);
-            let stale = result
-                .as_ref()
-                .err()
-                .and_then(|err| err.downcast_ref::<rusqlite::Error>())
-                .and_then(|err| err.sqlite_error_code())
-                == Some(rusqlite::ErrorCode::DatabaseBusy);
-            if !stale || attempt == 3 {
-                return result;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(60 << attempt));
-        }
-        unreachable!()
+        let mode = if backup {
+            RegroupMode::Manual
+        } else {
+            RegroupMode::AfterScan
+        };
+        self.regroup_job(sid, threshold, mode, stop, || false)
     }
-    fn regroup_once(
-        &self,
-        sid: &str,
-        threshold: f32,
-        backup: bool,
-        stop: &impl Fn() -> bool,
-    ) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
-        let repair:bool=self.conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM face_group_versions WHERE source_id=?1 AND version>=?2)",params![sid,VERSION],|r|r.get(0))?;
+
+    fn grouping_input(&self, sid: &str) -> Result<GroupingInput> {
         let mut samples = self.load_face_samples(sid)?;
         // An old group with unknown or explicitly locked members is one unit.
         // Moving the other members could silently change who an unknown
@@ -251,25 +357,95 @@ impl AlbumDb {
             .collect::<HashSet<_>>();
         for sample in &mut samples {
             sample.is_manual |= sample.person_id.is_some_and(|id| protected.contains(&id));
-        }
-        let duplicates = self.duplicates(sid, &samples)?;
-        let mut retired: HashSet<i64> = samples
-            .iter()
-            .filter(|s| duplicates.contains(&s.id))
-            .filter_map(|s| s.person_id)
-            .collect();
-        samples.retain(|s| !duplicates.contains(&s.id));
-        let threshold = threshold.clamp(0.30, 0.80);
-        let matches = super::anchors::attach(&samples, &non_anchors, threshold, stop)?;
-        for face in &mut samples {
-            if matches.contains_key(&face.id) {
-                face.is_manual = true;
-                retired.extend(face.person_id);
+            // Invalid legacy vectors are never candidates. Normalize NaNs so
+            // unchanged unusable features also compare equal on revalidation.
+            if !face::usable(&sample.embedding) {
+                sample.embedding.clear();
             }
         }
-        let groups = face::cluster_cancellable(&samples, threshold, stop)?;
-        ensure!(!stop(), "整理已取消");
-        if backup || repair {
+        let boxes = self.conn.prepare("SELECT f.id,f.photo_id,f.x,f.y,f.w,f.h FROM faces f
+            LEFT JOIN people p ON p.id=f.person_id WHERE f.source_id=?1
+            ORDER BY f.photo_id,(f.is_manual OR COALESCE(p.is_manual OR p.is_family OR p.birthday!='' OR p.cover_photo_id IS NOT NULL,0)) DESC,f.id")?
+            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?])))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(GroupingInput {
+            samples,
+            non_anchors,
+            boxes,
+        })
+    }
+
+    fn change_stamp(&self) -> rusqlite::Result<(i64, u64)> {
+        // data_version only observes other connections.
+        Ok((
+            self.conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))?,
+            self.conn.total_changes(),
+        ))
+    }
+
+    /// The checkpoint can wait for resume. Only the non-blocking cancellation
+    /// check is safe after reserving the writer.
+    pub fn regroup_job(
+        &self,
+        sid: &str,
+        threshold: f32,
+        mode: RegroupMode,
+        checkpoint: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(threshold.is_finite(), "阈值无效");
+        let threshold = threshold.clamp(0.30, 0.80);
+        for _ in 0..4 {
+            ensure!(!checkpoint(), "整理已取消");
+            let read = self.conn.unchecked_transaction()?;
+            if mode == RegroupMode::Repair && !self.needs_face_repair(sid)? {
+                return Ok(0);
+            }
+            let stamp = self.change_stamp()?;
+            let input = self.grouping_input(sid)?;
+            read.commit()?;
+
+            let plan = input.plan(threshold, &checkpoint)?;
+            ensure!(!checkpoint(), "整理已取消");
+
+            // Never promote the old WAL snapshot. BEGIN IMMEDIATE waits for an
+            // active writer and prevents edits between validation and commit.
+            let tx = self.begin_write()?;
+            ensure!(!cancelled(), "整理已取消");
+            if mode == RegroupMode::Repair && !self.needs_face_repair(sid)? {
+                return Ok(0);
+            }
+            // A thumbnail, OCR, or another source also changes data_version.
+            // Recompute only if this source's actual grouping inputs changed.
+            if self.change_stamp()? != stamp && self.grouping_input(sid)? != input {
+                continue;
+            }
+            let n = self.commit_regroup(sid, mode, threshold, plan)?;
+            ensure!(!cancelled(), "整理已取消");
+            tx.commit()?;
+            return Ok(n);
+        }
+        anyhow::bail!("人物分组持续变化，请稍后重新整理")
+    }
+
+    fn commit_regroup(
+        &self,
+        sid: &str,
+        mode: RegroupMode,
+        threshold: f32,
+        plan: RegroupPlan,
+    ) -> Result<usize> {
+        let RegroupPlan {
+            duplicates,
+            retired,
+            matches,
+            groups,
+            review,
+        } = plan;
+        if mode != RegroupMode::AfterScan || self.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM face_group_versions WHERE source_id=?1 AND version>=?2)",
+            params![sid, VERSION], |r| r.get::<_, bool>(0))? {
             self.backup_exact_groups(sid)?;
         }
         self.protect_people(sid)?;
@@ -292,65 +468,58 @@ impl AlbumDb {
                 params![face, pid],
             )?;
         }
-        let n = self.write_groups(sid, groups, retired)?;
-        self.rebuild_review(sid, &samples, threshold, stop)?;
+        let ids = self.write_groups(sid, groups, retired)?;
+        let resolve = |person| match person {
+            Person::Existing(id) => id,
+            Person::New(index) => ids[index],
+        };
+        self.conn
+            .execute("DELETE FROM face_review WHERE source_id=?1", [sid])?;
+        let mut insert = self
+            .conn
+            .prepare("INSERT INTO face_review VALUES(?1,?2,?3,?4)")?;
+        for (person, other, score) in review {
+            insert.execute(params![sid, resolve(person), resolve(other), score])?;
+        }
         self.set_str(&format!("face_clean:{sid}"), "yes")?;
         self.set_str(&format!("face_threshold:{sid}"), &format!("{threshold:.2}"))?;
-        ensure!(!stop(), "整理已取消");
         self.conn.execute("INSERT INTO face_group_versions(source_id,version) VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET version=excluded.version",params![sid,VERSION])?;
-        tx.commit()?;
-        Ok(n)
+        Ok(ids.len())
     }
     pub fn apply_face_clusters(&self, sid: &str, groups: Vec<(usize, Vec<i64>)>) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
         self.protect_people(sid)?;
-        let n = self.write_groups(sid, groups, HashSet::new())?;
-        tx.commit()?;
-        Ok(n)
-    }
-    fn write_groups(
-        &self,
-        sid: &str,
-        mut groups: Vec<(usize, Vec<i64>)>,
-        mut retired: HashSet<i64>,
-    ) -> Result<usize> {
-        let mut old = self
+        let old = self
             .conn
             .prepare("SELECT id,person_id FROM faces WHERE source_id=?1 AND is_manual=0")?
             .query_map([sid], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let ids = self.write_groups(sid, plan_groups(groups, old), HashSet::new())?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    fn write_groups(
+        &self,
+        sid: &str,
+        plan: Vec<PlannedGroup>,
+        mut retired: HashSet<i64>,
+    ) -> Result<Vec<i64>> {
         let mut names = self
             .conn
             .prepare("SELECT name FROM people WHERE source_id=?1")?
             .query_map([sid], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
-        let mut used = HashSet::new();
+        let mut people = Vec::with_capacity(plan.len());
         let mut seq = 0;
-        groups.sort_by_key(|(_, ids)| std::cmp::Reverse(ids.len()));
         let mut update = self.conn.prepare(
             "UPDATE faces SET person_id=?1 WHERE id=?2 AND source_id=?3 AND is_manual=0",
         )?;
-        for (_, ids) in groups {
-            let ids = ids
-                .iter()
-                .filter_map(|id| old.remove(id).map(|prev| (*id, prev)))
-                .collect::<Vec<_>>();
-            if ids.is_empty() {
-                continue;
-            }
-            let mut votes = HashMap::new();
-            for (_, prev) in &ids {
-                if let Some(pid) = prev.filter(|id| !used.contains(id)) {
-                    *votes.entry(pid).or_insert(0usize) += 1;
-                }
-            }
-            let pid = if let Some((pid, _)) = votes
-                .into_iter()
-                .max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
-            {
-                pid
+        for group in plan {
+            let pid = if let Person::Existing(id) = group.person {
+                id
             } else {
                 let name = loop {
                     seq += 1;
@@ -361,8 +530,8 @@ impl AlbumDb {
                 };
                 self.create_person(sid, &name, "", false, false)?
             };
-            used.insert(pid);
-            for (id, prev) in ids {
+            people.push(pid);
+            for (id, prev) in group.members {
                 if prev != Some(pid) {
                     retired.extend(prev);
                     update.execute(params![pid, id, sid])?;
@@ -373,7 +542,7 @@ impl AlbumDb {
         for id in retired {
             retire.execute(params![sid, id])?;
         }
-        Ok(used.len())
+        Ok(people)
     }
     pub(super) fn backup_exact_groups(&self, sid: &str) -> Result<()> {
         let count: i64 = self.conn.query_row(
@@ -399,7 +568,6 @@ impl AlbumDb {
         )? {
             return Ok(None);
         }
-        let tx = self.conn.unchecked_transaction()?;
         // An explicit restore is itself reversible, including edits made since
         // the selected snapshot. Never leave a removed detection marked scanned.
         self.backup_exact_groups(sid)?;
@@ -415,7 +583,6 @@ impl AlbumDb {
         let n=self.conn.execute("INSERT INTO faces(id,source_id,photo_id,person_id,x,y,w,h,embedding,is_manual)
             SELECT id,?1,photo_id,person_id,x,y,w,h,embedding,is_manual FROM cluster_saved_faces WHERE backup=?2 AND photo_id IN (SELECT id FROM photos WHERE source_id=?1)",params![sid,id])?;
         self.conn.execute("INSERT INTO face_inferred SELECT l.face,l.person FROM cluster_saved_links l JOIN faces f ON f.id=l.face AND f.person_id=l.person WHERE l.backup=?1 AND f.source_id=?2",params![id,sid])?;
-        tx.commit()?;
         Ok(Some(format!("已恢复 {n} 条人脸记录、分组与人物信息")))
     }
 }
