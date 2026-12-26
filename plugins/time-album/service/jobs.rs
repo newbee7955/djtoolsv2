@@ -691,6 +691,10 @@ fn finish_scan(
     Ok(msg)
 }
 
+#[cfg(test)]
+#[path = "s3_scan_tests.rs"]
+mod s3_scan_tests;
+
 #[allow(clippy::too_many_arguments)]
 fn run_scan_s3_job(
     root: &Path,
@@ -740,8 +744,9 @@ fn run_scan_s3_job(
         let page = match s3::list_objects_page(cfg, proxy, cursor.as_deref(), 200) {
             Ok(p) => p,
             Err(e) => {
-                let _ = db.mark_source_scanned(source_id, &e.to_string());
-                return Err(e);
+                let msg = format!("{e}，本次未清理旧索引，请重试");
+                let _ = db.mark_source_scanned(source_id, &msg);
+                anyhow::bail!(msg);
             }
         };
         for obj in page.objects {
@@ -759,16 +764,15 @@ fn run_scan_s3_job(
                 skipped_unchanged += 1;
             } else {
                 let file_name = obj.key.rsplit('/').next().unwrap_or(&obj.key).to_string();
-                let head = if is_img {
-                    s3::get_object_range(cfg, proxy, &obj.key, 0, 131071).ok()
+                let ex = if is_img {
+                    let Ok(head) = s3::get_object_range(cfg, proxy, &obj.key, 0, 131071) else {
+                        failed_reads += 1;
+                        continue;
+                    };
+                    exif::extract_from_bytes(&head, &file_name)
                 } else {
-                    None
+                    Default::default()
                 };
-                let metadata_ready = !is_img || head.is_some();
-                failed_reads += usize::from(!metadata_ready);
-                let ex = head
-                    .map(|b| exif::extract_from_bytes(&b, &file_name))
-                    .unwrap_or_default();
                 let place_name = match (ex.lat, ex.lng) {
                     (Some(lat), Some(lng)) => geo::nearest_place(lat, lng).unwrap_or_default(),
                     _ => String::new(),
@@ -780,7 +784,7 @@ fn run_scan_s3_job(
                     size_bytes: obj.size,
                     modified_at: obj.last_modified,
                     modified_nanos: 0,
-                    metadata_ready,
+                    metadata_ready: true,
                     exif: ex,
                     place_name,
                 });
@@ -819,8 +823,9 @@ fn run_scan_s3_job(
         cursor = page.next_token;
         let Some(token) = cursor.as_ref() else { break };
         if !tokens.insert(token.clone()) {
-            db.mark_source_scanned(source_id, "对象存储返回重复的分页标记")?;
-            anyhow::bail!("对象存储返回重复的分页标记，保留原有资料，请重试");
+            let msg = "对象存储返回重复的分页标记，本次未清理旧索引，请重试";
+            db.mark_source_scanned(source_id, msg)?;
+            anyhow::bail!(msg);
         }
     }
     if cancelled || !wait_if_paused(source_gen, gen_ref, cancel, pause) {
@@ -830,6 +835,14 @@ fn run_scan_s3_job(
     }
     if !batch.is_empty() {
         db.batch_upsert_photo_metas(source_id, &batch)?;
+    }
+    if failed_reads > 0 {
+        let msg = format!("{failed_reads} 个对象读取失败，本次未清理旧索引，请检查读取权限后重试");
+        db.mark_source_scanned(source_id, &msg)?;
+        anyhow::bail!(msg);
+    }
+    if !wait_if_paused(source_gen, gen_ref, cancel, pause) {
+        return Ok("扫描已取消".into());
     }
     db.prune_unseen(source_id)?;
     let result = finish_scan(&db, source_id, name, count, skipped_unchanged, failed_reads);

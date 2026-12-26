@@ -189,6 +189,57 @@ fn offline_geo_places_and_trips() {
 }
 
 #[test]
+fn s3_object_listing_never_skips_malformed_entries() -> anyhow::Result<()> {
+    const ITEM: &str = "<Contents><Key>fish&amp;amp;&#x2F;1.png</Key><Size>42</Size><LastModified>2025-06-15T10:00:00Z</LastModified></Contents>";
+    let page = format!("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>photos</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount>{ITEM}</ListBucketResult>");
+    let invalid = [
+        page.replace(ITEM, "Maintenance")
+            .replace("<KeyCount>1</KeyCount>", ""),
+        page.replace(ITEM, &format!("<MaxKeys>{ITEM}</MaxKeys>"))
+            .replace("<KeyCount>1</KeyCount>", ""),
+        page.replace("<Size>42</Size>", ""),
+        page.replace("42", "-1"),
+        page.replace("2025-06-15T10:00:00Z", "unknown"),
+        page.replace("fish&amp;amp;&#x2F;1.png", ""),
+        page.replace("<Key>", "<Key>a.png</Key><Key>"),
+        page.replace("photos", "other"),
+        page.replace(ITEM, &format!("<Wrapper>{ITEM}</Wrapper>")),
+        page.replace(
+            "<KeyCount>",
+            "<NextContinuationToken>token</NextContinuationToken><KeyCount>",
+        ),
+        page.replace("<KeyCount>", "<IsTruncated>false</IsTruncated><KeyCount>"),
+        page.replace(ITEM, "<Error><Code>AccessDenied</Code></Error>"),
+    ];
+    let srv = mock_s3::MockS3Server::start_with_pages(
+        mock_s3::MockS3State::default(),
+        std::iter::once(page)
+            .chain(invalid.iter().cloned())
+            .map(|body| (200, body))
+            .collect(),
+    )?;
+    let cfg = s3::S3EndpointConfig {
+        provider: S3Provider::Minio,
+        endpoint: srv.endpoint.clone(),
+        region: "us-east-1".into(),
+        bucket: "photos".into(),
+        prefix: String::new(),
+        access_key: "fixture".into(),
+        secret_key: "fixture".into(),
+        path_style: true,
+    };
+    let good = s3::list_objects_page(&cfg, None, None, 1)?;
+    assert_eq!(good.objects[0].key, "fish&amp;/1.png");
+    for body in invalid {
+        assert!(
+            s3::list_objects_page(&cfg, None, None, 1).is_err(),
+            "{body}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn mock_s3_list_pagination_permission_fallback_and_range_exif() {
     let mut objects = BTreeMap::new();
     objects.insert(

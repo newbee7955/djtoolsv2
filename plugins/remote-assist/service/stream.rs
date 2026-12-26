@@ -4,6 +4,7 @@ pub(super) enum Control {
     Chat(String),
     Input(Vec<Input>),
     Quality(u8, u8, bool),
+    Fallback,
     Cursor(String, u16, u16),
     Notice(String),
     Ping(u64),
@@ -96,10 +97,9 @@ impl Service {
                 self.view.pointer = (x, y)
             }
             Control::Quality(fps, q, fast) if !self.view.mobile && rates(fps, q) => {
-                self.view.fps = fps;
-                self.view.quality = self.session_quality(q);
-                self.view.fast = fast;
+                self.stream_quality(fps, q, fast);
             }
+            Control::Fallback if !self.view.mobile => self.fallback(false)?,
             Control::Ping(t) => self.control(Control::Pong(t))?,
             Control::Pong(t)
                 if self.meter.ping.duration_since(self.meter.start).as_micros() == t as u128 =>
@@ -110,7 +110,15 @@ impl Service {
         }
         Ok(())
     }
+    pub(super) fn video_expired(&self) -> bool {
+        !self.view.sharing
+            && self.video.is_some()
+            && self.adaptation.received.unwrap_or(self.since).elapsed() > Duration::from_secs(6)
+    }
     pub(super) fn tick(&mut self) -> Result<()> {
+        if self.video_expired() {
+            self.fallback(true)?;
+        }
         let sid = self.view.session.clone();
         let tx = &self.link.as_ref().context("协助已断开")?.tx;
         if self.active_control() {
@@ -119,11 +127,27 @@ impl Service {
             })?;
         }
         if let Some(camera) = &mut self.camera {
+            let bps = self
+                .adaptation
+                .bps(self.view.quality, self.view.fps, self.video);
             if let Some(h) = self.held.as_mut() {
                 h.local();
             }
             let frame = match camera.result.try_recv() {
-                Ok(f) => Some(f?),
+                Ok((generation, _)) if generation != camera.generation => None,
+                Ok((_, Err(e))) if self.video.is_some() => {
+                    #[cfg(test)]
+                    eprintln!("encoder: {e:#}");
+                    let _ = e;
+                    // Some hardware profiles permit UHD only at 30 Hz.
+                    if self.view.fps > 30 && self.view.quality == 4 {
+                        self.stream_quality(30, 4, self.view.fast);
+                        self.view.message = "当前设备以 4K 30 帧重试".into();
+                        return self.control(Control::Quality(30, 4, self.view.fast));
+                    }
+                    return self.fallback(true);
+                }
+                Ok((_, f)) => Some(f?),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(_) => bail!("屏幕采集已停止"),
             };
@@ -131,7 +155,14 @@ impl Service {
             // blocked transport. A slower link can never accumulate a video backlog.
             let reserve = if self.view.fast { 127 } else { 124 };
             if tx.capacity() >= reserve {
-                if camera.request(self.view.quality, self.view.fps, self.mobile.keyframe) {
+                if camera.request(
+                    self.view.quality,
+                    self.view.fps,
+                    self.mobile.keyframe || (self.video.is_some() && self.adaptation.force),
+                    self.video,
+                    bps,
+                ) {
+                    self.adaptation.force = false;
                     self.mobile.keyframe = false;
                 }
             }
@@ -144,7 +175,14 @@ impl Service {
                             .try_send(Command::Data(self.view.session.clone(), wire::VIDEO, bytes))
                             .is_ok()
                     {
-                        self.meter.count(n)
+                        self.meter.count(n);
+                        if let Some(c) = self.video {
+                            self.view.media =
+                                format!("{} · 硬件编码 · {:.1} Mbps", c.name(), bps as f32 / 1e6);
+                        }
+                    } else if self.video.is_some() {
+                        self.adaptation.force = true;
+                        self.adaptation.feedback(true, 255);
                     }
                 }
                 if !self.view.mobile && f.cursor != camera.last_cursor {

@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::HashSet,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -158,6 +158,7 @@ pub fn installed(profile: &str) -> bool {
     })
 }
 pub fn queue(root: &Path, paths: Vec<String>) -> Result<()> {
+    ensure!((1..=200).contains(&paths.len()), "一次最多选择 200 个路径");
     let dir = root.join("inbox");
     fs::create_dir_all(&dir)?;
     ensure!(
@@ -167,12 +168,28 @@ pub fn queue(root: &Path, paths: Vec<String>) -> Result<()> {
     let file = dir.join(format!("{:032x}.capture", rand::random::<u128>()));
     crate::vault::save(&file, &paths)
 }
-pub fn take(root: &Path) -> Result<Vec<String>> {
-    let dir = root.join("inbox");
-    if !dir.is_dir() {
-        return Ok(vec![]);
+#[derive(Default)]
+pub struct Inbox {
+    pub paths: Vec<String>,
+    files: Vec<PathBuf>,
+}
+impl Inbox {
+    // Files are immutable and named per launch. Never consume requests which
+    // arrived during discovery or on a failed/cancelled preview.
+    pub fn acknowledge(self) -> Result<()> {
+        for file in self.files {
+            fs::remove_file(file)?;
+        }
+        Ok(())
     }
-    let mut paths = Vec::new();
+}
+
+pub fn pending(root: &Path) -> Result<Inbox> {
+    let dir = root.join("inbox");
+    let mut inbox = Inbox::default();
+    if !dir.is_dir() {
+        return Ok(inbox);
+    }
     let mut seen = HashSet::new();
     for item in fs::read_dir(&dir)?.take(512) {
         let entry = item?;
@@ -183,20 +200,27 @@ pub fn take(root: &Path) -> Result<Vec<String>> {
         if SystemTime::now()
             .duration_since(entry.metadata()?.modified()?)
             .unwrap_or_default()
-            < Duration::from_secs(3600)
+            >= Duration::from_secs(3600)
         {
-            if let Ok(batch) = crate::vault::load::<Vec<String>>(&p) {
-                for path in batch {
-                    if paths.len() < 1024 && seen.insert(path.to_lowercase()) {
-                        paths.push(path)
-                    }
-                }
-            }
+            fs::remove_file(p)?;
+            continue;
         }
-        fs::remove_file(p)?;
+        let batch = crate::vault::load::<Vec<String>>(&p)?;
+        // Preserve each Explorer invocation intact. The visible scan is
+        // bounded to 200 files; further requests stay encrypted in the inbox.
+        ensure!(batch.len() <= 200, "右键收录请求过大");
+        if inbox.paths.len() + batch.len() > 200 {
+            break;
+        }
+        inbox.paths.extend(
+            batch
+                .into_iter()
+                .filter(|path| seen.insert(path.to_lowercase())),
+        );
+        inbox.files.push(p);
     }
-    paths.sort_unstable();
-    Ok(paths)
+    inbox.paths.sort_unstable();
+    Ok(inbox)
 }
 pub fn hotkey(raw: &str) -> Result<(u32, u32)> {
     if raw.trim().is_empty() {
@@ -305,6 +329,28 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn queue_retains_overflow_for_the_next_scan() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for n in 0..6 {
+            queue(
+                dir.path(),
+                (0..200).map(|i| format!("item-{n}-{i}")).collect(),
+            )?;
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..7 {
+            let batch = pending(dir.path())?;
+            if batch.paths.is_empty() {
+                break;
+            }
+            assert!(batch.paths.len() <= 200);
+            seen.extend(batch.paths.iter().cloned());
+            batch.acknowledge()?;
+        }
+        assert_eq!(seen.len(), 1200);
+        Ok(())
+    }
+    #[test]
     fn queue_batches_multiple_launches_once_and_protects_paths() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         for p in ["D:\\sensitive-a.txt", "D:\\b.txt", "d:\\B.txt"] {
@@ -313,9 +359,15 @@ mod tests {
         for ent in std::fs::read_dir(dir.path().join("inbox"))? {
             assert!(!String::from_utf8_lossy(&std::fs::read(ent?.path())?).contains("sensitive-a"));
         }
-        let batch = take(dir.path())?;
-        assert_eq!(batch.len(), 2);
-        assert!(take(dir.path())?.is_empty());
+        let batch = pending(dir.path())?;
+        assert_eq!(batch.paths.len(), 2);
+        assert_eq!(pending(dir.path())?.paths, batch.paths);
+        queue(dir.path(), vec!["arrived-during-scan".into()])?;
+        batch.acknowledge()?;
+        let remaining = pending(dir.path())?;
+        assert_eq!(remaining.paths, ["arrived-during-scan"]);
+        remaining.acknowledge()?;
+        assert!(pending(dir.path())?.paths.is_empty());
         Ok(())
     }
     #[test]

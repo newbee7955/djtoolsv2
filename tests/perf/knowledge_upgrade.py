@@ -1,7 +1,7 @@
-"""Exercise 2.10.1, 2.11.0 or 2.11.1 -> 2.11.2 -> rollback -> upgrade on a private desktop.
+"""Exercise a knowledge upgrade, rollback and re-upgrade on a private desktop.
 
 python -B tests/perf/knowledge_upgrade.py OLD/dj-core.exe NEW/dj-core.exe
-Use --from-version for the source and --to-version 2.11.1 to replay the prior target.
+Use --from-version for the source and --to-version to replay a prior target.
 Both hosts need their signed offline bundles. Use run.demo's disposable Job,
 profile and desktop. Only the plugin writes the knowledge database.
 """
@@ -16,10 +16,10 @@ from contextlib import closing
 from pathlib import Path
 
 from run import B, DWORD, H, P, demo, expect, find, fn, k, u, wait, waitproc
-from tabs import children, pid, ping, point, showing
+from tabs import children, pid, ping, point, showing, studio_idle
 
 APP = "knowledge-base"
-NEW = "2.11.2"
+NEW = "2.11.4"
 
 
 def scenario(start, job, root, profile, win, previous, current):
@@ -88,6 +88,11 @@ def scenario(start, job, root, profile, win, previous, current):
 
         wait(card, "missing knowledge capture card", 45)
         h = card()
+        pane = next(
+            v
+            for name, v in children(win()).items()
+            if "知识库" in name and showing(v) and pid(v) == pid(h)
+        )
         time.sleep(0.9)
         ping(h)
         assert records() == sorted(saved.values()), (
@@ -98,6 +103,11 @@ def scenario(start, job, root, profile, win, previous, current):
         point(h, 112, 126)
         wait(lambda: len(logs()) > len(before), "missing capture log")
         wait(lambda: not card(), "capture card did not close")
+        # The transaction can be visible before the records view finishes
+        # refreshing. A busy window refuses a rollback or a manager exit.
+        if not studio_idle(pane):
+            print("Waiting for knowledge view after commit", label, number, flush=True)
+            wait(lambda: studio_idle(pane), "knowledge view still processing", 20)
         after = logs()
         assert after[:-1] == before
         entry, revision, state, done, undo = after[-1]
@@ -152,9 +162,13 @@ if __name__ == "__main__":
     parser.add_argument("previous", type=Path)
     parser.add_argument("current", type=Path)
     parser.add_argument(
-        "--from-version", choices=["2.10.1", "2.11.0", "2.11.1"], default="2.10.1"
+        "--from-version",
+        choices=["2.10.1", "2.11.0", "2.11.1", "2.11.2", "2.11.3"],
+        default="2.10.1",
     )
-    parser.add_argument("--to-version", choices=["2.11.1", "2.11.2"], default=NEW)
+    parser.add_argument(
+        "--to-version", choices=["2.11.1", "2.11.2", "2.11.3", NEW], default=NEW
+    )
     args = parser.parse_args()
     OLD = args.from_version
     NEW = args.to_version

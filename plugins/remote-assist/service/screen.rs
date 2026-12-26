@@ -321,9 +321,24 @@ pub(super) struct Frame {
     pub cursor: (String, u16, u16),
     pub cost: u128,
 }
+#[derive(Clone, Copy)]
+struct Request {
+    generation: u64,
+    quality: u8,
+    fps: u8,
+    keyframe: bool,
+    video: Option<Codec>,
+    bps: u32,
+}
+struct DesktopEncoder {
+    config: (Codec, u8, u8),
+    encoder: dj_assist_video::Encoder,
+    bitrate: u32,
+}
 pub(super) struct Camera {
-    trigger: SyncSender<(u8, u8, bool)>,
-    pub result: Receiver<Result<Frame>>,
+    trigger: SyncSender<Request>,
+    pub result: Receiver<(u64, Result<Frame>)>,
+    pub generation: u64,
     pub last: Instant,
     pub last_cursor: (String, u16, u16),
 }
@@ -334,7 +349,7 @@ impl Camera {
         extended: bool,
         root: PathBuf,
     ) -> Result<Self> {
-        let (trigger, rx) = sync_channel::<(u8, u8, bool)>(0);
+        let (trigger, rx) = sync_channel::<Request>(0);
         let (send, result) = sync_channel(1);
         std::thread::Builder::new()
             .name("support-display".into())
@@ -343,9 +358,111 @@ impl Camera {
                 let mut dib: Option<Dib> = None;
                 let mut encoder = None;
                 let mut previous = None;
-                while let Ok((quality, fps, keyframe)) = rx.recv() {
+                let mut desktop: Option<DesktopEncoder> = None;
+                #[cfg(test)]
+                let mut tick = 0u8;
+                while let Ok(Request {
+                    generation,
+                    quality,
+                    fps,
+                    keyframe,
+                    video,
+                    bps,
+                }) = rx.recv()
+                {
                     let start = Instant::now();
                     let result = (|| {
+                        if let Some(format) = video {
+                            let (w, h) = area.size(quality);
+                            let size = (w as u32, h as u32 & !1);
+                            #[cfg(test)]
+                            let synthetic = area.ordinal == u32::MAX;
+                            #[cfg(not(test))]
+                            let synthetic = false;
+                            ensure!(
+                                synthetic || displays().contains(&area),
+                                "显示器已脱离，停止共享"
+                            );
+                            let config = (format, quality, fps);
+                            if desktop.as_ref().is_none_or(|d| d.config != config) {
+                                // Release the old DXGI duplication before opening a new one.
+                                // On failure its configuration must disappear with it.
+                                drop(desktop.take());
+                                let open = || {
+                                    dj_assist_video::Encoder::desktop(
+                                        format,
+                                        (
+                                            area.ordinal,
+                                            area.x,
+                                            area.y,
+                                            area.w as u32,
+                                            area.h as u32,
+                                        ),
+                                        size,
+                                        fps,
+                                        bps,
+                                    )
+                                };
+                                #[cfg(test)]
+                                let open = || {
+                                    if synthetic {
+                                        // A zero budget is reserved for the constructor-failure test.
+                                        ensure!(bps != 0, "synthetic encoder rejected {fps} fps");
+                                        let mut pixels =
+                                            vec![120; size.0 as usize * size.1 as usize * 4];
+                                        let gray = match size.0 {
+                                            2560 => 108,
+                                            3840 => 132,
+                                            _ => 120,
+                                        };
+                                        for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+                                            let x = (i % size.0 as usize) * 12 / size.0 as usize;
+                                            let y = (i / size.0 as usize) * 8 / size.1 as usize;
+                                            p.copy_from_slice(&if x == 0
+                                                || x == 11
+                                                || y == 0
+                                                || y == 7
+                                            {
+                                                [130, 136, 45, 255]
+                                            } else {
+                                                [gray, gray, gray, 255]
+                                            });
+                                        }
+                                        dj_assist_video::Encoder::from_bgra(
+                                            format, size, fps, bps, &pixels,
+                                        )
+                                    } else {
+                                        open()
+                                    }
+                                };
+                                desktop = Some(DesktopEncoder {
+                                    config,
+                                    encoder: open()?,
+                                    bitrate: bps,
+                                });
+                            }
+                            let active = desktop.as_mut().context("视频编码器不可用")?;
+                            let hardware = &mut active.encoder;
+                            if active.bitrate != bps {
+                                hardware.bitrate(bps)?;
+                                active.bitrate = bps;
+                            }
+                            #[cfg(test)]
+                            if synthetic && size.0 > 400 {
+                                tick = tick.wrapping_add(13);
+                                hardware.patch(120, 120, 160, 80, &vec![tick; 160 * 80 * 4])?;
+                            }
+                            let bytes = hardware.encode(keyframe)?;
+                            return Ok(Frame {
+                                bytes,
+                                cursor: if synthetic {
+                                    ("hand".into(), 32768, 32768)
+                                } else {
+                                    cursor(area)
+                                },
+                                cost: start.elapsed().as_millis(),
+                            });
+                        }
                         if let Some(codec) = &codec {
                             if previous != Some((quality, fps)) {
                                 let (w, h) = mobile_size(area, quality);
@@ -416,7 +533,7 @@ impl Camera {
                             cost: start.elapsed().as_millis(),
                         })
                     })();
-                    if send.send(result).is_err() {
+                    if send.send((generation, result)).is_err() {
                         break;
                     }
                 }
@@ -424,15 +541,40 @@ impl Camera {
         Ok(Self {
             trigger,
             result,
+            generation: 0,
             last: Instant::now() - Duration::from_secs(2),
             last_cursor: Default::default(),
         })
     }
-    pub fn request(&mut self, q: u8, fps: u8, keyframe: bool) -> bool {
-        if self.last.elapsed() >= Duration::from_millis(1000 / fps.max(1) as u64)
-            && self.trigger.try_send((q, fps, keyframe)).is_ok()
+    pub fn request(
+        &mut self,
+        q: u8,
+        fps: u8,
+        keyframe: bool,
+        video: Option<Codec>,
+        bps: u32,
+    ) -> bool {
+        let now = Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / fps.max(1) as u64);
+        if now >= self.last
+            && self
+                .trigger
+                .try_send(Request {
+                    generation: self.generation,
+                    quality: q,
+                    fps,
+                    keyframe,
+                    video,
+                    bps,
+                })
+                .is_ok()
         {
-            self.last = Instant::now();
+            // Accumulate fractional periods, but never catch up a stale backlog.
+            self.last = if now.duration_since(self.last) > period / 2 {
+                now + period
+            } else {
+                self.last + period
+            };
             true
         } else {
             false
@@ -473,6 +615,119 @@ mod tests {
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a hardware AVC MFT, synthetic UHD frames only"]
+    fn uhd_reopens_after_failed_60fps_switch() -> Result<()> {
+        let camera = Camera::start(find("synthetic-uhd")?, None, true, PathBuf::new())?;
+        let capture = |fps, bps| -> Result<()> {
+            camera.trigger.send(Request {
+                generation: 0,
+                quality: 4,
+                fps,
+                keyframe: true,
+                video: Some(Codec::Avc),
+                bps,
+            })?;
+            let frame = camera.result.recv_timeout(Duration::from_secs(15))?.1?;
+            ensure!(frame.bytes.is_some_and(|b| !b.is_empty()));
+            Ok(())
+        };
+        capture(30, 22_000_000)?;
+        assert!(capture(60, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("rejected 60"));
+        capture(30, 22_000_000)
+    }
+
+    #[test]
+    fn late_uhd_error_does_not_downgrade_new_1080p_stream() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Service::new(dir.path())?;
+        let (tx, mut outgoing) = tokio::sync::mpsc::channel(128);
+        let (_sink, rx) = tokio::sync::mpsc::channel(1);
+        s.link = Some(wire::Link { tx, rx });
+        s.view.session = "late".into();
+        s.view.sharing = true;
+        s.view.phase = "connected".into();
+        s.view.display = "synthetic-uhd".into();
+        s.visible = Some(Instant::now());
+        s.extended = true;
+        s.video = Some(Codec::Avc);
+        let (trigger, requests) = sync_channel(1);
+        let (reply, result) = sync_channel(1);
+        s.camera = Some(Camera {
+            trigger,
+            result,
+            generation: 0,
+            last: Instant::now(),
+            last_cursor: Default::default(),
+        });
+        s.receive_control(&serde_json::to_vec(&Control::Quality(60, 4, true))?)?;
+        s.tick()?;
+        let request = requests.try_recv()?;
+        assert_eq!((request.quality, request.fps), (4, 60));
+        s.receive_control(&serde_json::to_vec(&Control::Quality(60, 2, true))?)?;
+        reply
+            .send((
+                request.generation,
+                Err(anyhow::anyhow!("failed to open 4K60")),
+            ))
+            .unwrap();
+        s.tick()?;
+        assert_eq!(s.video, Some(Codec::Avc));
+        assert_eq!((s.view.quality, s.view.fps), (2, 60));
+        assert!(outgoing.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_keyframe_survives_transport_and_camera_backpressure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = Service::new(dir.path())?;
+        let (tx, mut outgoing) = tokio::sync::mpsc::channel(128);
+        let (_sink, rx) = tokio::sync::mpsc::channel(1);
+        s.link = Some(wire::Link { tx, rx });
+        s.view.sharing = true;
+        s.video = Some(Codec::Avc);
+        let (trigger, requests) = sync_channel(1);
+        let (_reply, result) = sync_channel(1);
+        trigger.send(Request {
+            generation: 0,
+            quality: 2,
+            fps: 30,
+            keyframe: false,
+            video: s.video,
+            bps: 1,
+        })?;
+        s.camera = Some(Camera {
+            trigger,
+            result,
+            generation: 0,
+            last: Instant::now(),
+            last_cursor: Default::default(),
+        });
+        s.control(Control::Ping(1))?;
+        s.control(Control::Ping(2))?;
+        s.adaptation.force = false;
+        s.adaptation.feedback(false, 0);
+        s.adaptation.feedback(true, 0);
+        s.adaptation.feedback(true, 0);
+        s.tick()?;
+        assert!(s.adaptation.force);
+        outgoing.try_recv()?;
+        s.tick()?;
+        assert!(s.adaptation.force);
+        assert!(!requests.try_recv()?.keyframe);
+        s.tick()?;
+        assert!(requests.try_recv()?.keyframe);
+        assert!(!s.adaptation.force);
+        s.camera.as_mut().unwrap().last -= Duration::from_secs(1);
+        s.tick()?;
+        assert!(!requests.try_recv()?.keyframe);
+        Ok(())
+    }
+
     fn monitor(w: i32, h: i32) -> Area {
         Area {
             x: -w,
@@ -509,10 +764,18 @@ mod desktop_tests {
             (3, (2560, 1440), 108),
             (4, (3840, 2160), 132),
         ] {
-            camera.trigger.send((q, 30, false))?;
+            camera.trigger.send(Request {
+                generation: 0,
+                quality: q,
+                fps: 30,
+                keyframe: false,
+                video: None,
+                bps: 0,
+            })?;
             let bytes = camera
                 .result
-                .recv_timeout(Duration::from_secs(5))??
+                .recv_timeout(Duration::from_secs(5))?
+                .1?
                 .bytes
                 .unwrap();
             let image = image::load_from_memory(&bytes)?.to_rgb8();

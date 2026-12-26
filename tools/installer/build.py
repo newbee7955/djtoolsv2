@@ -154,6 +154,8 @@ def stage(archive, expected_hash, dest):
         "Wrong host release-version.txt",
     )
     definitions = release_info(archive.stem, version)
+    if online:
+        definitions["OnlineEdition"] = "1"
     definitions["CurrentRuntime"] = next(
         name.split("/")[1] for name in paths if name.startswith("runtime/")
     )

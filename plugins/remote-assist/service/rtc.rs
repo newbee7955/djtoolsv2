@@ -18,6 +18,7 @@ pub(super) struct Peer {
     lanes: Vec<Arc<RTCDataChannel>>,
     seq: u32,
     latest: Latest,
+    media: Option<video_rtc::Media>,
 }
 const STEP: usize = 12 * 1024;
 pub(super) const LIMIT: usize = 1536 * 1024;
@@ -107,14 +108,21 @@ impl Peer {
         relay: bool,
         offer: Option<String>,
         out: Sink,
+        video: Option<Codec>,
     ) -> Result<(Self, String)> {
         configure_tls();
-        let pc = Arc::new(
-            APIBuilder::new()
-                .build()
-                .new_peer_connection(configuration(turn, relay)?)
-                .await?,
-        );
+        let (api, caps) = if let Some(codec) = video {
+            let (a, c) = video_rtc::api(codec)?;
+            (a, Some((codec, c)))
+        } else {
+            (APIBuilder::new().build(), None)
+        };
+        let pc = Arc::new(api.new_peer_connection(configuration(turn, relay)?).await?);
+        let media = if let Some((codec, caps)) = caps {
+            Some(video_rtc::Media::open(&pc, sid, out.clone(), codec, caps, offer.is_some()).await?)
+        } else {
+            None
+        };
         let mut lanes = vec![];
         for (i, label) in ["commands", "screen", "files", "clipboard"]
             .iter()
@@ -210,6 +218,7 @@ impl Peer {
                 lanes,
                 seq: 0,
                 latest: Latest::default(),
+                media,
             },
             sdp,
         ))
@@ -220,7 +229,19 @@ impl Peer {
             .await?;
         Ok(())
     }
+    pub fn disable_video(&mut self) {
+        self.media = None;
+    }
     pub async fn send(&mut self, lane: u8, data: Vec<u8>) -> Result<()> {
+        if lane == VIDEO && !data.starts_with(&[0xff, 0xd8]) {
+            if let Some(m) = self.media.as_mut().filter(|m| m.sender()) {
+                m.write(data).await;
+                return Ok(());
+            }
+            if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+                return Ok(());
+            }
+        }
         let target = self.lanes.get(lane as usize).context("无效数据流")?;
         if lane != VIDEO {
             ensure!(data.len() <= 16 * 1024, "消息过长");
@@ -255,7 +276,8 @@ impl Peer {
         }
         Ok(())
     }
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        self.disable_video();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.pc.close()).await;
     }
 }
@@ -286,8 +308,9 @@ mod tests {
                     let (t, mut r) = tokio::sync::mpsc::channel(24);
                     let start = Instant::now();
                     let (mut a, sdp) =
-                        Peer::open("a", &Value::Null, false, None, t.clone()).await?;
-                    let (mut b, sdp) = Peer::open("b", &Value::Null, false, Some(sdp), t).await?;
+                        Peer::open("a", &Value::Null, false, None, t.clone(), None).await?;
+                    let (mut b, sdp) =
+                        Peer::open("b", &Value::Null, false, Some(sdp), t, None).await?;
                     a.answer(sdp).await?;
                     let mut opened = 0;
                     while opened != 2 {

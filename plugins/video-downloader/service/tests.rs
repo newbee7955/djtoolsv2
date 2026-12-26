@@ -114,6 +114,52 @@ fn douyin_auth_dpapi_and_cookie_header_isolation() -> Result<()> {
 }
 
 #[test]
+fn publish_without_hard_links_discards_interrupted_and_short_copies() -> Result<()> {
+    use super::queue::publish_copy;
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("copy interrupted"))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("sample.mp4");
+    let cancel = AtomicBool::new(false);
+    let mut src = b"abc".as_slice().chain(Interrupted);
+    assert!(publish_copy(&mut src, &dest, 6, &cancel).is_err());
+    assert!(!dest.exists(), "interrupted copy left a partial video");
+    assert!(publish_copy(&mut b"abc".as_slice(), &dest, 6, &cancel).is_err());
+    assert!(publish_copy(&mut b"abc".as_slice(), &dest, 2, &cancel).is_err());
+    assert!(publish_copy(&mut b"abc".as_slice(), &dest, 3, &AtomicBool::new(true)).is_err());
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+    publish_copy(&mut b"abcdef".as_slice(), &dest, 6, &cancel)?;
+    assert_eq!(std::fs::read(&dest)?, b"abcdef");
+    assert!(publish_copy(&mut b"other".as_slice(), &dest, 5, &cancel).is_err());
+    assert_eq!(std::fs::read(&dest)?, b"abcdef");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn publish_without_hard_links_does_not_replace_racing_target() -> Result<()> {
+    use super::queue::publish_copy;
+    struct Rival<'a>(&'a std::path::Path);
+    impl Read for Rival<'_> {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::fs::File::create_new(self.0)?.write_all(b"rival")?;
+            Ok(0)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("sample.mp4");
+    let mut src = b"media".as_slice().chain(Rival(&dest));
+    assert!(publish_copy(&mut src, &dest, 5, &AtomicBool::new(false)).is_err());
+    assert_eq!(std::fs::read(&dest)?, b"rival");
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn concurrent_loopback_downloads_error_isolation_and_cancel() -> Result<()> {
     let payload = vec![0xABu8; 64 * 1024];
     let (port, stop, srv) = spawn_loopback_media_server(payload.clone());

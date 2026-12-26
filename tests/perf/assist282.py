@@ -212,7 +212,7 @@ def scenario(start, job, root, profile, win, core, screens):
         time.sleep(0.8)
     state = json.loads((root / "native-v1/apps.json").read_bytes())
     version = state["remote-assist"]["current"]["version"]
-    pinned = version == "2.10.2"
+    pinned = version in ("2.10.2", "2.10.3", "2.10.4")
     compact = pinned or version in ("2.9.2", "2.10.0", "2.10.1")
     assert compact or version in ("2.8.2", "2.9.0")
 

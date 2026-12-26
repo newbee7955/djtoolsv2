@@ -382,23 +382,19 @@ fn run_download(
 
     let started = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut pos = 0u64;
-    let mut out = temp_file.as_file();
-
-    let copy_res: Result<()> = (|| {
-        while pos < total {
+    let copy_res = copy_download(
+        &mut temp_file.as_file(),
+        total,
+        client.max_read_size.min(65536),
+        |pos, len| {
             if cancel.load(Ordering::Acquire) {
                 bail!("用户取消传输");
             }
-            let chunk_len = (total - pos).min(client.max_read_size.min(65536) as u64) as u32;
-            let chunk = client
-                .read_at(fid, pos, chunk_len)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if chunk.is_empty() {
-                break;
-            }
-            out.write_all(&chunk).context("写入本地文件失败")?;
-            pos += chunk.len() as u64;
+            client
+                .read_at(fid, pos, len)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        },
+        |pos, force| {
             tick_task(
                 task_id,
                 pos,
@@ -407,16 +403,13 @@ fn run_download(
                 &mut last_emit,
                 slots,
                 pipe,
-                false,
-            );
-        }
-        out.flush()?;
-        Ok(())
-    })();
+                force,
+            )
+        },
+    );
     let _ = client.close_file(fid);
     copy_res?;
 
-    ensure!(!cancel.load(Ordering::Acquire), "用户取消传输");
     static SMB_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
     let _pub_guard = SMB_PUBLISH_LOCK.lock().unwrap();
     let (final_path, final_name) = if let Some(p) = explicit_target {
@@ -429,11 +422,42 @@ fn run_download(
     } else {
         next_available_path(&target_dir, safe_name)?
     };
+    ensure!(!cancel.load(Ordering::Acquire), "用户取消传输");
     temp_file
         .persist_noclobber(&final_path)
         .map_err(|e| e.error)
         .context("保存最终文件失败")?;
-    Ok((final_path.display().to_string(), final_name, pos))
+    Ok((final_path.display().to_string(), final_name, total))
+}
+
+pub(super) fn copy_download(
+    out: &mut impl Write,
+    total: u64,
+    max_read: u32,
+    mut read: impl FnMut(u64, u32) -> Result<Vec<u8>>,
+    mut report: impl FnMut(u64, bool),
+) -> Result<()> {
+    let mut pos = 0;
+    while pos < total {
+        let len = (total - pos).min(u64::from(max_read)) as u32;
+        let chunk = read(pos, len)?;
+        if chunk.is_empty() {
+            break;
+        }
+        ensure!(
+            chunk.len() <= len as usize,
+            "远端返回的数据超过请求长度，请重试"
+        );
+        out.write_all(&chunk).context("写入本地文件失败")?;
+        pos += chunk.len() as u64;
+        report(pos, false);
+    }
+    if pos != total {
+        report(pos, true);
+        bail!("远端文件可能已变化，仅读取 {pos}/{total} 字节，未保存文件，请重试");
+    }
+    out.flush()?;
+    Ok(())
 }
 
 fn sanitize_filename(name: &str) -> String {

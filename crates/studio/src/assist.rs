@@ -50,8 +50,11 @@ pub enum Op {
         display: String,
     },
     Disconnect,
+    Codec(VideoMode),
     Quality {
-        fps: u8,
+        // None keeps the preferred rate even when this session is capped.
+        #[serde(default)]
+        fps: Option<u8>,
         quality: u8,
         fast: bool,
         relay: bool,
@@ -70,6 +73,8 @@ pub enum Op {
     ClearTransfers,
     Events {
         session: String,
+        #[serde(default)]
+        stream_id: u64,
         events: Vec<Input>,
     },
 }
@@ -110,6 +115,13 @@ pub struct Transfer {
     pub terminal: bool,
     pub ask: bool,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoMode {
+    #[default]
+    H264,
+    H265,
+    Jpeg,
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct View {
     pub address: String,
@@ -139,6 +151,12 @@ pub struct View {
     pub display: String,
     pub route: String,
     pub fps: u8,
+    #[serde(default)]
+    pub codec: VideoMode,
+    #[serde(default)]
+    pub media: String,
+    #[serde(default)]
+    pub stream_id: u64,
     pub quality: u8,
     pub fast: bool,
     pub relay: bool,

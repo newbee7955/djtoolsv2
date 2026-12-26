@@ -123,6 +123,121 @@ fn time_album_local_scan_tagging_people_and_trash_roundtrip() -> anyhow::Result<
 }
 
 #[test]
+fn photo_rename_rejects_stale_target_and_preserves_identity_on_rescan() -> anyhow::Result<()> {
+    check_photo_rename(false)
+}
+
+#[test]
+fn photo_rename_restores_original_on_commit_failure() -> anyhow::Result<()> {
+    check_photo_rename(true)
+}
+
+#[test]
+fn photo_rename_never_overwrites_a_competing_writer() -> anyhow::Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let from = dir.path().join("a.png");
+    let to = dir.path().join("b.png");
+    fs::write(&from, b"original")?;
+    fs::write(&to, b"other")?;
+    assert!(
+        dj_workspace::rename_file_with_commit(&from, &to, || panic!("must not commit")).is_err()
+    );
+    assert_eq!(fs::read(&from)?, b"original");
+    assert_eq!(fs::read(&to)?, b"other");
+    fs::remove_file(&to)?;
+    let error = dj_workspace::rename_file_with_commit(&from, &to, || {
+        fs::write(&from, b"other")?;
+        anyhow::bail!("commit failed")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("a.png") && error.contains("b.png") && error.contains("扫描"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&from)?, b"other");
+    assert_eq!(fs::read(&to)?, b"original");
+    Ok(())
+}
+
+fn check_photo_rename(fail_commit: bool) -> anyhow::Result<()> {
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("profile");
+    let photos = tmp.path().join("sample");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&photos)?;
+    let a = photos.join("a.png");
+    let b = photos.join("b.png");
+    let pic = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([40, 120, 220])));
+    pic.save(&a)?;
+    if !fail_commit {
+        pic.save(&b)?;
+    }
+    let prefs = crate::prefs::Service::open(&root)?;
+    let mut ai = crate::ai::Service::open(&root)?;
+    let mut svc = Service::new(&root);
+    svc.handle(
+        Op::AddLocalSource(photos.to_string_lossy().into_owned()),
+        &mut ai,
+        &prefs,
+    )?;
+    let view = wait_scan_done(&mut svc, &prefs)?;
+    let id = view
+        .sections
+        .iter()
+        .flat_map(|s| &s.photos)
+        .find(|p| p.rel_key == "a.png")
+        .unwrap()
+        .id;
+    let db = AlbumDb::open(&root)?;
+    db.add_custom_tag(id, "原照片")?;
+    if fail_commit {
+        // A deferred violation only fires on COMMIT, after the disk rename succeeds.
+        rusqlite::Connection::open(root.join("time-album/album.db"))?.execute_batch(
+            "CREATE TABLE fault(photo INTEGER REFERENCES photos(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_rename AFTER UPDATE OF rel_key ON photos
+             BEGIN INSERT INTO fault VALUES(-1); END;",
+        )?;
+    } else {
+        fs::remove_file(&b)?;
+    }
+    let rename = |name: &str| Op::RenamePhoto {
+        photo_id: id,
+        new_name: name.into(),
+    };
+    let error = svc
+        .handle(rename("b.png"), &mut ai, &prefs)
+        .err()
+        .expect("rename should fail");
+    assert!(a.is_file() && !b.exists(), "{error}");
+    assert_eq!(db.photo_detail(id)?.unwrap().card.rel_key, "a.png");
+    if fail_commit {
+        assert!(error.to_string().contains("已恢复"), "{error}");
+        return Ok(());
+    }
+    assert!(error.to_string().contains("扫描"), "{error}");
+    fs::write(photos.join("busy.png"), b"other")?;
+    assert!(svc.handle(rename("busy.png"), &mut ai, &prefs).is_err());
+    assert_eq!(fs::read(photos.join("busy.png"))?, b"other");
+    svc.handle(rename("new.png"), &mut ai, &prefs)?;
+    assert!(!a.exists() && photos.join("new.png").is_file());
+    svc.handle(
+        Op::RescanActive {
+            source_gen: view.source_gen,
+        },
+        &mut ai,
+        &prefs,
+    )?;
+    wait_scan_done(&mut svc, &prefs)?;
+    let card = db.photo_detail(id)?.unwrap().card;
+    assert_eq!(card.rel_key, "new.png");
+    assert_eq!(card.custom_tags, ["原照片"]);
+    Ok(())
+}
+
+#[test]
 fn background_local_scan_reports_progress_skips_unchanged_and_cancels() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("profile");

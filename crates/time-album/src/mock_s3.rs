@@ -1,6 +1,6 @@
 //! Deterministic localhost mock S3 server for offline unit and smoke tests.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     sync::{
@@ -28,6 +28,13 @@ pub struct MockS3Server {
 
 impl MockS3Server {
     pub fn start(initial: MockS3State) -> anyhow::Result<Self> {
+        Self::start_with_pages(initial, VecDeque::new())
+    }
+
+    pub fn start_with_pages(
+        initial: MockS3State,
+        mut pages: VecDeque<(u16, String)>,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -43,7 +50,7 @@ impl MockS3Server {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = handle_conn(&mut stream, &st);
+                            let _ = handle_conn(&mut stream, &st, &mut pages);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::park_timeout(Duration::from_millis(15));
@@ -71,7 +78,11 @@ impl Drop for MockS3Server {
     }
 }
 
-fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) -> std::io::Result<()> {
+fn handle_conn(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockS3State>>,
+    pages: &mut VecDeque<(u16, String)>,
+) -> std::io::Result<()> {
     let mut buf = vec![0u8; 32768];
     let n = stream.read(&mut buf)?;
     if n == 0 {
@@ -113,6 +124,9 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) -> std::
 
     let (bucket, key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
     if key.is_empty() {
+        if let Some((status, body)) = pages.pop_front() {
+            return write_rsp(stream, status, "application/xml", body.as_bytes(), None);
+        }
         if !guard.buckets.iter().any(|b| b == bucket) {
             return write_rsp(
                 stream,

@@ -2,7 +2,7 @@
   "api": 3,
   "id": "time-album",
   "title": "时光相册",
-  "version": "2.10.2",
+  "version": "2.10.3",
   "summary": "原生时光相册：本地目录与 S3/OSS/COS/MinIO 对象存储只读相册、EXIF 与离线地点轨迹、以图搜图与重复整理、人脸识别人物分组与本地视频画面检索。",
   "order": 8,
   "background": false,

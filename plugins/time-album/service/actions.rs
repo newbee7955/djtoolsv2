@@ -513,9 +513,12 @@ pub(crate) fn dispatch(
             svc.notice = "已在资源管理器中定位文件".into();
         }
         Op::RenamePhoto { photo_id, new_name } => {
+            ensure!(!svc.is_job_running("scan"), "请等待相册扫描结束后再重命名");
             let clean = new_name.trim();
             ensure!(
                 !clean.is_empty()
+                    && !clean.ends_with('.')
+                    && !clean.chars().any(char::is_control)
                     && !clean.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
                 "新文件名包含非法字符"
             );
@@ -529,21 +532,23 @@ pub(crate) fn dispatch(
                 src.kind == SourceKind::Local,
                 "对象存储来源保持只读，不支持重命名"
             );
-            let old_abs = Path::new(&src.location).join(&detail.card.rel_key);
+            let old_rel = Path::new(&detail.card.rel_key);
+            ensure!(
+                old_rel
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "照片路径无效，请刷新扫描"
+            );
+            let old_abs = Path::new(&src.location).join(old_rel);
             ensure!(old_abs.is_file(), "找不到原文件");
-            let parent_rel = Path::new(&detail.card.rel_key)
-                .parent()
-                .unwrap_or(Path::new(""));
-            let new_rel_path = if parent_rel.as_os_str().is_empty() {
-                Path::new(clean).to_path_buf()
-            } else {
-                parent_rel.join(clean)
-            };
-            let new_abs = Path::new(&src.location).join(&new_rel_path);
-            ensure!(!new_abs.exists(), "目标目录下已存在同名文件：{clean}");
-            std::fs::rename(&old_abs, &new_abs)?;
-            let new_rel = new_rel_path.to_string_lossy().replace('\\', "/");
-            db.rename_photo_record(photo_id, &new_rel, clean)?;
+            let new_abs = old_abs.with_file_name(clean);
+            ensure!(!new_abs.try_exists()?, "目标目录下已存在同名文件：{clean}");
+            let new_rel = old_rel
+                .with_file_name(clean)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let commit = db.prepare_photo_rename(&detail.card, &new_rel, clean)?;
+            dj_workspace::rename_file_with_commit(&old_abs, &new_abs, commit)?;
             svc.notice = format!("已重命名为 {clean}");
         }
         Op::TrashPhotos(ids) => {

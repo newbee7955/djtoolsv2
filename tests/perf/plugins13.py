@@ -54,7 +54,9 @@ def scenario(start, job, root, profile, win, core, screens):
         installed = json.loads((root / "native-v1/apps.json").read_bytes())
         for plugin in options.only or PLUGINS:
             action = "--upgrade" if plugin in installed else "--install"
-            package = options.packages / f"{plugin}-2.10.3.djn"
+            package = options.packages / f"{plugin}-2.10.4.djn"
+            if not package.is_file():
+                package = options.packages / f"{plugin}-2.10.3.djn"
             if not package.is_file():
                 package = options.packages / f"{plugin}-2.10.2.djn"
             if not package.is_file():
@@ -94,7 +96,11 @@ def scenario(start, job, root, profile, win, core, screens):
         assert len(rows) == 16
     titles = {a["id"]: a["title"] for a in rows}
     r4 = slots["time-album"]["current"]["version"] in (
-        "2.9.3", "2.10.0", "2.10.1", "2.10.2"
+        "2.9.3",
+        "2.10.0",
+        "2.10.1",
+        "2.10.2",
+        "2.10.3",
     )
     path = seed(root)
     now = dt.date.today()

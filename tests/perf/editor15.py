@@ -9,7 +9,17 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 from run import B, H, demo, expect, fn, u, w, wait, waitproc
-from tabs import capture, children, parent, ping, point, shot, showing, type_in
+from tabs import (
+    capture,
+    children,
+    parent,
+    ping,
+    point,
+    shot,
+    showing,
+    studio_idle,
+    type_in,
+)
 
 
 def scenario(start, job, root, profile, win, core, screens):
@@ -88,6 +98,7 @@ def scenario(start, job, root, profile, win, core, screens):
     snap("filtered")
     changed("library", "filtered", (20, 155, 1120, 632), 1000)
     key(13)
+    wait(lambda: studio_idle(h), "document still opening", 10)
     snap("edit")
     changed("filtered", "edit", (25, 79, 1160, 590), 2000)
     point(h, 42, 70)
@@ -116,7 +127,17 @@ def scenario(start, job, root, profile, win, core, screens):
     type_in(h, "sample-text")
     snap("edited")
     point(h, 734, 26)
-    wait(lambda: "sample-text" in doc.read_text(encoding="utf8"), "save", 5)
+
+    def saved():
+        # The atomic save can temporarily lock the destination. Never
+        # issue another save or count a locked file as a successful write.
+        try:
+            return "sample-text" in doc.read_text(encoding="utf8")
+        except PermissionError:
+            return False
+
+    wait(saved, "save", 5)
+    wait(lambda: studio_idle(h), "save still processing", 10)
     snap("saved")
     point(h, 76, 29)
     snap("rename")

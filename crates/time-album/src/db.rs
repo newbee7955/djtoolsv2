@@ -455,12 +455,34 @@ impl AlbumDb {
         Ok(())
     }
 
-    pub fn rename_photo_record(&self, photo_id: i64, new_rel: &str, new_name: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE photos SET rel_key=?2, file_name=?3 WHERE id=?1",
-            params![photo_id, new_rel, new_name],
+    /// Reserve the new name before touching the file. Dropping the pending
+    /// commit rolls back the index if the filesystem move fails.
+    pub fn prepare_photo_rename(
+        &self,
+        photo: &PhotoCard,
+        new_rel: &str,
+        new_name: &str,
+    ) -> Result<impl FnOnce() -> Result<()> + '_> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
         )?;
-        Ok(())
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM photos
+             WHERE source_id=?1 AND rel_key=?2 COLLATE NOCASE AND id<>?3)",
+            params![photo.source_id, new_rel, photo.id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!occupied, "相册已有同名记录，请刷新扫描后重试");
+        let changed = tx
+            .execute(
+                "UPDATE photos SET rel_key=?1, file_name=?2
+             WHERE id=?3 AND source_id=?4 AND rel_key=?5",
+                params![new_rel, new_name, photo.id, photo.source_id, photo.rel_key],
+            )
+            .context("无法更新相册索引，未改动原文件")?;
+        anyhow::ensure!(changed == 1, "照片记录已变化，请刷新扫描后重试");
+        Ok(move || tx.commit().context("无法提交相册索引"))
     }
 
     pub fn trash_photos(&self, ids: &[i64]) -> Result<()> {

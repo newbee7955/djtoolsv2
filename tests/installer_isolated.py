@@ -6,6 +6,7 @@ ZIPs. Do not distribute either temporary installer.
 
 import argparse
 from importlib import import_module
+import re
 import secrets
 import shutil
 import subprocess
@@ -71,7 +72,11 @@ def exercise(
                     raise ValueError("Supply the previous release digest")
                 copy = root / previous.name
                 shutil.copyfile(previous, copy)
-                old = compile_zip(copy, prior_digest, "2.0.0-preview.14")
+                stable = re.fullmatch(
+                    r"Doujiao2-(2\.\d+\.\d+)(?:-Online)?-win-x64", copy.stem
+                )
+                prior_version = stable[1] if stable else "2.0.0-preview.14"
+                old = compile_zip(copy, prior_digest, prior_version)
             version = (SOURCE / "release-version.txt").read_text("ascii")
             new = compile_zip(current, digest, version)
             alternate = None
@@ -114,7 +119,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--screens", type=Path, help="Also test the wizard on a private desktop"
     )
-    parser.add_argument("--previous-r4", type=Path)
+    parser.add_argument("--previous", "--previous-r4", type=Path)
     parser.add_argument("--previous-sha256")
     parser.add_argument("--switch-zip", type=Path)
     parser.add_argument("--switch-sha256")
@@ -123,7 +128,7 @@ if __name__ == "__main__":
         args.archive.resolve(strict=True),
         args.sha256,
         args.iscc,
-        args.previous_r4,
+        args.previous,
         args.previous_sha256,
         args.screens,
         args.switch_zip,

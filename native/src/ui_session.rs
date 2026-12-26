@@ -1,10 +1,7 @@
 //! A process-local cache of a single runtime. Pin before verifying, never
 //! reuse trust across processes, versions, or changes to the DLL inventory.
 use super::*;
-use std::{
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
-    sync::Mutex,
-};
+use std::sync::Mutex;
 
 struct Image {
     dir: PathBuf,
@@ -25,18 +22,7 @@ pub struct UiSession {
 fn pin(path: &Path, directory: bool) -> Result<File> {
     // FILE_SHARE_READ denies replacement, deletion and writes. Open the
     // reparse point itself and reject it, including on the two directories.
-    let flags = 0x00200000 | if directory { 0x02000000 } else { 0 };
-    let file = File::options()
-        .read(true)
-        .share_mode(1)
-        .custom_flags(flags)
-        .open(path)?;
-    let m = file.metadata()?;
-    ensure!(
-        m.file_attributes() & 0x400 == 0 && if directory { m.is_dir() } else { m.is_file() },
-        "运行时文件类型错误"
-    );
-    Ok(file)
+    pin_program_path(path, directory, 1)
 }
 fn inventory(dir: &Path) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();

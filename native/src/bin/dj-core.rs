@@ -22,12 +22,13 @@ fn find(name: &str) -> HWND {
 // arbitrary upgrade candidate from the external plugin catalog.
 fn bundled(id: &str) -> &'static str {
     match id {
-        "knowledge-base" => "2.11.2",
-        "markdown-editor" | "clipboard-history" | "video-downloader" | "object-storage"
-        | "file-workspace" | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer"
-        | "screen-recorder" | "dev-toys" => "2.10.1",
-        "remote-assist" | "time-album" => "2.10.2",
-        "samba-manager" | "settings" => "2.10.3",
+        "knowledge-base" => "2.11.4",
+        "remote-assist" | "samba-manager" => "2.10.4",
+        "time-album" | "settings" => "2.10.3",
+        "video-downloader" => "2.10.2",
+        "markdown-editor" | "clipboard-history" | "object-storage" | "file-workspace"
+        | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer" | "screen-recorder"
+        | "dev-toys" => "2.10.1",
         _ => "",
     }
 }
@@ -54,6 +55,7 @@ struct Host {
     profile: String,
     store: Store,
     base: PathBuf,
+    distribution: dj_native::Distribution,
     ui: dj_native::UiSession,
 }
 impl Host {
@@ -227,30 +229,21 @@ impl Host {
         Ok(())
     }
     fn change(&self, id: &str, a: Action) -> Result<()> {
-        dj_native::check_action(id, &a)?;
-        if matches!(a, Action::Rollback | Action::Enable) {
-            let idx = self.store.list()?;
-            let slot = idx.get(id).context("插件未安装")?;
-            self.runtime(if matches!(a, Action::Rollback) {
-                slot.previous.as_ref().context("没有上一个版本")?
-            } else {
-                &slot.current
-            })?;
-        }
-        self.stop(id)?;
-        if matches!(a, Action::Disable | Action::Remove)
-            && self.store.list()?.get(id).is_some_and(|s| {
-                s.enabled && s.current.background && !dj_native::system_plugin(&s.current.id)
-            })
-        {
-            if let Ok(mut command) = self.command(id) {
-                ensure!(
-                    command.arg("--deactivate").status()?.success(),
-                    "插件未能移除系统集成，操作已取消"
-                );
+        self.store.change_validated(id, a, |slot, target| {
+            if let Some(app) = target {
+                self.runtime(app)?;
             }
-        }
-        self.store.change(id, a)
+            self.stop(id)?;
+            if target.is_none() && slot.enabled && slot.current.background {
+                if let Ok(mut command) = self.command(id) {
+                    ensure!(
+                        command.arg("--deactivate").status()?.success(),
+                        "插件未能移除系统集成，操作已取消"
+                    );
+                }
+            }
+            Ok(())
+        })
     }
     fn initialize(&self) -> Result<()> {
         let existing = self.store.list()?;
@@ -263,14 +256,16 @@ impl Host {
         let introduce = first || !marker.exists();
         let media_marker = marker.with_file_name("bundles-2.8");
         let add_media = first || !media_marker.exists();
-        if existing
-            .get(dj_native::SETTINGS)
-            .is_some_and(|s| !s.enabled)
-        {
-            self.store.change(dj_native::SETTINGS, Action::Enable)?;
-        }
+        let settings = existing.get(dj_native::SETTINGS);
+        let enable_settings = || -> Result<()> {
+            if settings.is_some_and(|s| !s.enabled) {
+                self.store.change(dj_native::SETTINGS, Action::Enable)?;
+            }
+            Ok(())
+        };
         if self.is_online() {
             self.check_seed()?;
+            enable_settings()?;
             // A profile created online already made its own choices. Switching
             // to the offline edition must not introduce previously bundled apps.
             if first {
@@ -297,20 +292,38 @@ impl Host {
                         .is_ok_and(|prev| prev.cmp_precedence(&current).is_lt())
                 })
         };
+        let repair = match settings {
+            Some(s) if s.current.version == bundled(dj_native::SETTINGS) => {
+                self.store.needs_repair(&s.current)?
+            }
+            _ => false,
+        };
         if !introduce
             && !add_media
-            && existing.contains_key(dj_native::SETTINGS)
+            && settings.is_some()
+            && !repair
             && !existing.values().any(upgrade)
         {
-            return Ok(());
+            return enable_settings();
         }
-        let mut packages = self.store.available(&self.catalog())?;
+        let mut packages = self.bundles(first)?;
+        if repair {
+            ensure!(
+                packages
+                    .iter()
+                    .any(|(a, _)| settings.is_some_and(|s| &s.current == a)),
+                "请使用与已安装版本相同的签名包修复应用设置"
+            );
+        }
         packages.retain(|(a, _)| {
             if first {
                 return true;
             }
             match existing.get(&a.id) {
-                Some(slot) => a.version == bundled(&a.id) && upgrade(slot),
+                Some(slot) => {
+                    (a.version == bundled(&a.id) && upgrade(slot))
+                        || (repair && dj_native::system_plugin(&a.id) && a == &slot.current)
+                }
                 None => {
                     dj_native::system_plugin(&a.id)
                         || (add_media
@@ -336,9 +349,14 @@ impl Host {
         for (a, _) in &packages {
             self.runtime(a)?;
         }
-        for (a, p) in packages {
-            self.store.install_checked(&p, Some(&a))?;
+        if first && !packages.is_empty() {
+            self.store.init_bundled(&packages)?;
+        } else {
+            for (a, p) in packages {
+                self.store.install_checked(&p, Some(&a))?;
+            }
         }
+        enable_settings()?;
         if add_media && self.store.initialized() {
             std::fs::write(media_marker, b"2.8.0")?;
         }
@@ -348,6 +366,9 @@ impl Host {
         Ok(())
     }
     fn verify(&self) -> Result<()> {
+        if self.is_online() {
+            self.check_seed()?;
+        }
         if self.store.list()?.contains_key(dj_native::SETTINGS) {
             dj_native::release_file(&self.base, "dj-services.exe", &public_key()?)?;
             dj_native::release_file(&self.base, "dj-core.exe", &public_key()?)?;
@@ -373,6 +394,7 @@ fn run() -> Result<()> {
         store: Store::new(root, public_key()?),
         profile,
         ui: dj_native::UiSession::new(base.join("runtime"), public_key()?),
+        distribution: dj_native::distribution(&base, &public_key()?)?,
         base,
     };
     let op = args.next().unwrap_or_default();
@@ -420,7 +442,11 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
-        "--stop" => host.stop(&arg()?),
+        "--stop" => {
+            let id = arg()?;
+            ensure!(host.store.list()?.contains_key(&id), "插件未安装");
+            host.stop(&id)
+        }
         "--self-test" => {
             if host.is_online() {
                 host.check_seed()?;
@@ -431,7 +457,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             let tmp = tempfile::tempdir()?;
-            for (a, file) in host.store.available(&host.catalog())? {
+            for (a, file) in host.bundles(true)? {
                 let store = Store::new(tmp.path().join(&a.id), public_key()?);
                 host.runtime(&a)?;
                 store.install(&file)?;

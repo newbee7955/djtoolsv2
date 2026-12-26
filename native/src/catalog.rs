@@ -106,17 +106,18 @@ pub fn decode(bytes: &[u8], sig: &[u8], key: &VerifyingKey) -> Result<Catalog> {
 }
 
 pub fn seed(base: &Path, key: &VerifyingKey) -> Result<Option<Catalog>> {
-    let index = base.join("plugins.json");
-    let signature = base.join("plugins.sig");
-    if !index.exists() && !signature.exists() {
+    use std::io::Seek;
+    if !matches!(distribution(base, key)?, Distribution::Online) {
         return Ok(None);
     }
+    let mut index = release_file(base, "plugins.json", key)?;
+    let mut signature = release_file(base, "plugins.sig", key)?;
+    index.rewind()?;
+    signature.rewind()?;
     let mut data = Vec::new();
     let mut sig = Vec::new();
-    File::open(index)?
-        .take(LIMIT as u64 + 1)
-        .read_to_end(&mut data)?;
-    File::open(signature)?.take(65).read_to_end(&mut sig)?;
+    index.take(LIMIT as u64 + 1).read_to_end(&mut data)?;
+    signature.take(65).read_to_end(&mut sig)?;
     decode(&data, &sig, key).map(Some)
 }
 pub fn directory(root: &Path) -> PathBuf {
@@ -230,6 +231,51 @@ mod tests {
         next.generation = 1;
         next.plugins[0].size += 1;
         assert!(first.accepts(&next).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signed_release_selects_seed_even_if_both_catalog_files_disappear() -> Result<()> {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let public = key.verifying_key();
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let index = dir.join("plugins.json");
+        let signature = dir.join("plugins.sig");
+        let data = serde_json::to_vec(&sample())?;
+        let sig = sign(&data, &key)?;
+        let release = |members: &[&str]| -> Result<()> {
+            let mut content = String::new();
+            for name in members {
+                let hash = Sha256::digest(fs::read(dir.join(name))?);
+                content.push_str(&format!("{hash:x}  {name}\n"));
+            }
+            let sums = dir.join("SHA256SUMS.txt");
+            fs::write(&sums, content)?;
+            sign_release(&sums, &dir.join("SHA256SUMS.sig"), &key)
+        };
+        assert!(seed(dir, &public)?.is_none());
+        fs::create_dir(dir.join("plugins"))?;
+        fs::write(dir.join("plugins/demo-1.0.0.djn"), "fixture")?;
+        release(&["plugins/demo-1.0.0.djn"])?;
+        fs::write(&index, &data)?;
+        fs::write(&signature, sig)?;
+        assert!(seed(dir, &public)?.is_none(), "stale signed seed");
+        release(&["plugins.json", "plugins.sig", "plugins/demo-1.0.0.djn"])?;
+        assert!(seed(dir, &public).is_err(), "mixed release");
+        release(&["plugins.json"])?;
+        assert!(seed(dir, &public).is_err(), "incomplete release");
+        release(&["plugins.json", "plugins.sig"])?;
+        assert_eq!(seed(dir, &public)?, Some(sample()));
+        let mut next = sample();
+        next.generation += 1;
+        let altered = serde_json::to_vec(&next)?;
+        fs::write(&index, &altered)?;
+        fs::write(&signature, sign(&altered, &key)?)?;
+        assert!(seed(dir, &public).is_err(), "not the released seed");
+        fs::remove_file(index)?;
+        fs::remove_file(signature)?;
+        assert!(seed(dir, &public).is_err(), "lost both files");
         Ok(())
     }
 }

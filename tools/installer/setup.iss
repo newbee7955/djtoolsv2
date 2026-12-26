@@ -38,6 +38,12 @@ DisableStartupPrompt=yes
 [Languages]
 Name: "zhCN"; MessagesFile: "compiler:Default.isl,zh-CN.isl"
 
+#ifdef OnlineEdition
+[Messages]
+SelectDirBrowseLabel=在线版不预装插件。首次启动时联网安装应用设置，其他插件按需下载。请选择独立的空目录，已有的 2.x 配置和文档可继续使用。
+StatusExtractFiles=正在解压主程序和共享运行时…
+#endif
+
 [Tasks]
 Name: "desktopicon"; Description: "在桌面创建快捷方式(&D)"; Flags: unchecked
 

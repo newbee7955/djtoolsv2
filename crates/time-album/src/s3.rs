@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
 use dj_studio::album::S3Provider;
 use ring::hmac;
+use roxmltree::{Document, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::net::IpAddr;
@@ -333,12 +334,17 @@ pub fn list_buckets(cfg: &S3EndpointConfig, proxy: Option<&str>) -> Result<Vec<S
     if status == 403 {
         bail!("当前密钥没有列举存储桶权限（ListAllMyBuckets 被拒绝），请直接手动填写存储桶名称");
     }
-    ensure!(
-        (200..300).contains(&status),
-        "列举存储桶失败（HTTP {status}）"
-    );
-    let xml = String::from_utf8_lossy(&body);
-    let mut buckets = extract_all_tags(&xml, "Name");
+    ensure!(status == 200, "列举存储桶失败（HTTP {status}）");
+    let doc = listing(&body, "ListAllMyBucketsResult")?;
+    let list = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("Buckets"))
+        .context("服务未返回存储桶列表")?;
+    let mut buckets = Vec::new();
+    for bucket in list.children().filter(|n| n.has_tag_name("Bucket")) {
+        buckets.push(required_field(bucket, "Name")?.to_owned());
+    }
     buckets.sort();
     buckets.dedup();
     Ok(buckets)
@@ -351,22 +357,7 @@ pub fn test_connection(cfg: &S3EndpointConfig, proxy: Option<&str>) -> Result<St
     );
     let bucket = cfg.bucket.trim();
     if !bucket.is_empty() {
-        let mut q = vec![("list-type", "2"), ("max-keys", "1")];
-        let p = cfg.prefix.trim().trim_start_matches('/');
-        if !p.is_empty() {
-            q.push(("prefix", p));
-        }
-        let (status, _) = call_s3(cfg, proxy, Some(bucket), None, &q, None, 2 * 1024 * 1024)?;
-        if status == 403 {
-            bail!("无权访问存储桶「{bucket}」（HTTP 403），请检查密钥与桶策略");
-        }
-        if status == 404 {
-            bail!("存储桶「{bucket}」不存在或 Region/Endpoint 不匹配（HTTP 404）");
-        }
-        ensure!(
-            (200..300).contains(&status),
-            "对象存储测试返回 HTTP {status}"
-        );
+        list_objects_page(cfg, proxy, None, 1)?;
         return Ok(format!(
             "已通过桶级列表权限校验：存储桶「{bucket}」可正常读取"
         ));
@@ -383,7 +374,8 @@ pub fn list_objects_page(
 ) -> Result<ListPage> {
     let bucket = cfg.bucket.trim();
     ensure!(!bucket.is_empty(), "请指定存储桶名称");
-    let max_str = max_keys.clamp(1, 1000).to_string();
+    let max_keys = max_keys.clamp(1, 1000);
+    let max_str = max_keys.to_string();
     let mut q: Vec<(&str, &str)> = vec![("list-type", "2"), ("max-keys", &max_str)];
     let prefix = cfg.prefix.trim().trim_start_matches('/');
     if !prefix.is_empty() {
@@ -393,42 +385,97 @@ pub fn list_objects_page(
         q.push(("continuation-token", tok));
     }
     let (status, body) = call_s3(cfg, proxy, Some(bucket), None, &q, None, 8 * 1024 * 1024)?;
+    match status {
+        200 => {}
+        403 => bail!("无权访问存储桶「{bucket}」（HTTP 403），请检查密钥与桶策略"),
+        404 => bail!("存储桶「{bucket}」不存在或 Region/Endpoint 不匹配（HTTP 404）"),
+        _ => bail!("列举对象失败（HTTP {status}）"),
+    }
+    // A successfully parsed final page authorizes pruning of unseen records.
+    // Reject incomplete, inconsistent or scoped responses before returning any objects.
+    let doc = listing(&body, "ListBucketResult")?;
+    let root = doc.root_element();
     ensure!(
-        (200..300).contains(&status),
-        "列举对象失败（HTTP {status}）"
+        root.children().filter(Node::is_text).all(|n| n
+            .text()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()),
+        "对象列表包含非预期文本"
     );
-    let xml = String::from_utf8_lossy(&body);
+    let page_limit = match field(root, "MaxKeys")? {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .context("对象列表分页上限无效")?
+            .min(max_keys),
+        None => max_keys,
+    };
+    ensure!(page_limit > 0, "对象列表分页上限无效");
+    for (name, expected) in [
+        ("Name", bucket),
+        ("Prefix", prefix),
+        ("ContinuationToken", cursor.unwrap_or_default()),
+        ("Delimiter", ""),
+        ("StartAfter", ""),
+        ("EncodingType", ""),
+    ] {
+        ensure!(
+            field(root, name)?.is_none_or(|s| s == expected),
+            "对象列表与请求不符（{name}）"
+        );
+    }
+    let truncated = required_field(root, "IsTruncated")?
+        .trim()
+        .parse::<bool>()
+        .context("对象列表分页状态无效")?;
+    let next_token = field(root, "NextContinuationToken")?.filter(|s| !s.trim().is_empty());
+    ensure!(
+        truncated == next_token.is_some() && (!truncated || next_token != cursor),
+        "对象列表分页标记无效"
+    );
     let mut objects = Vec::new();
-    for block in extract_all_tags(&xml, "Contents") {
-        let Some(key) = extract_tag(&block, "Key") else {
-            continue;
-        };
-        let size = extract_tag(&block, "Size")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let modified = extract_tag(&block, "LastModified")
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.timestamp())
-            .unwrap_or(0);
+    for block in root.children().filter(Node::is_element) {
+        match block.tag_name().name() {
+            "Contents" => {}
+            "Name"
+            | "Prefix"
+            | "Delimiter"
+            | "StartAfter"
+            | "MaxKeys"
+            | "EncodingType"
+            | "KeyCount"
+            | "IsTruncated"
+            | "ContinuationToken"
+            | "NextContinuationToken" => continue,
+            _ => bail!("对象列表包含非预期内容"),
+        }
+        ensure!(objects.len() < page_limit, "对象列表超过每页上限");
+        let key = required_field(block, "Key")?;
+        ensure!(key.starts_with(prefix), "对象路径超出指定前缀");
+        let size = required_field(block, "Size")?
+            .trim()
+            .parse::<u64>()
+            .context("对象大小无效")?;
+        ensure!(size <= i64::MAX as u64, "对象大小超出范围");
+        let modified =
+            chrono::DateTime::parse_from_rfc3339(required_field(block, "LastModified")?.trim())
+                .context("对象修改时间无效")?;
         objects.push(S3ObjectMeta {
-            key,
+            key: key.to_owned(),
             size,
-            last_modified: modified,
+            last_modified: modified.timestamp(),
         });
     }
-    let truncated = extract_tag(&xml, "IsTruncated")
-        .map(|s| s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let next_token = if truncated {
-        let token = extract_tag(&xml, "NextContinuationToken").filter(|s| !s.is_empty());
-        ensure!(token.is_some(), "对象列表不完整，缺少分页标记");
-        token
-    } else {
-        None
-    };
+    if let Some(count) = field(root, "KeyCount")? {
+        ensure!(
+            count.trim().parse::<usize>().ok() == Some(objects.len()),
+            "对象列表数量不符"
+        );
+    }
     Ok(ListPage {
         objects,
-        next_token,
+        next_token: next_token.map(str::to_owned),
     })
 }
 
@@ -474,34 +521,35 @@ pub fn get_object(
     Ok(body)
 }
 
-fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(unescape_xml(&xml[start..end]))
+fn listing<'a>(body: &'a [u8], root: &str) -> Result<Document<'a>> {
+    let xml = std::str::from_utf8(body).context("对象存储响应编码无效")?;
+    let options = ParsingOptions {
+        nodes_limit: 100_000,
+        ..Default::default()
+    };
+    let doc =
+        Document::parse_with_options(xml, options).context("对象存储返回的 XML 不完整或无效")?;
+    ensure!(
+        doc.root_element().has_tag_name(root),
+        "服务未返回预期的对象存储列表"
+    );
+    Ok(doc)
 }
 
-fn extract_all_tags(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find(&open) {
-        let after_open = &rest[s + open.len()..];
-        let Some(e) = after_open.find(&close) else {
-            break;
-        };
-        out.push(unescape_xml(&after_open[..e]));
-        rest = &after_open[e + close.len()..];
-    }
-    out
+fn field<'a>(parent: Node<'a, '_>, name: &str) -> Result<Option<&'a str>> {
+    let mut matches = parent.children().filter(|n| n.has_tag_name(name));
+    let Some(node) = matches.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        matches.next().is_none() && node.children().all(|c| c.is_text()),
+        "对象存储列表字段重复或无效（{name}）"
+    );
+    Ok(Some(node.text().unwrap_or_default()))
 }
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+fn required_field<'a>(parent: Node<'a, '_>, name: &str) -> Result<&'a str> {
+    field(parent, name)?
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("对象存储列表缺少字段（{name}）"))
 }

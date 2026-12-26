@@ -33,6 +33,12 @@ pub struct Candidate {
     pub image: bool,
     pub blocked: bool,
 }
+/// Explorer selection for this queue response only. Indices refer to the scan token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Queued {
+    File(usize),
+    Batch { start: usize },
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Job {
     pub source: String,
@@ -66,6 +72,8 @@ pub struct View {
     pub jobs: Vec<Job>,
     pub templates: Vec<(String, String)>,
     pub files: Vec<Candidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<Queued>,
     pub token: u64,
     pub skipped: usize,
     pub notice: String,

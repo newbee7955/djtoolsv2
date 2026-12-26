@@ -20,6 +20,8 @@ pub(super) struct Config {
     pub email: String,
     pub token: String,
     pub fps: u8,
+    pub desktop_fps: Option<u8>,
+    pub codec: VideoMode,
     pub quality: u8,
     // Keep quality readable by 2.10.1 if a user rolls back the plugin.
     pub desktop_quality: Option<u8>,
@@ -37,6 +39,8 @@ impl Default for Config {
             email: String::new(),
             token: String::new(),
             fps: 30,
+            desktop_fps: None,
+            codec: VideoMode::default(),
             quality: 2,
             desktop_quality: None,
             fast: true,
@@ -48,6 +52,16 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn preferred_fps(&self) -> u8 {
+        self.desktop_fps.unwrap_or(self.fps)
+    }
+    pub fn initial_fps(&self) -> u8 {
+        if self.codec == VideoMode::Jpeg {
+            self.fps
+        } else {
+            self.preferred_fps()
+        }
+    }
     pub fn preferred_quality(&self) -> u8 {
         // The old unnamed Balanced preset was also the first-run default.
         self.desktop_quality.unwrap_or(match self.quality {

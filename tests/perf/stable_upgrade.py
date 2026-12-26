@@ -31,17 +31,22 @@ def exercise(old, current):
             assert (result.returncode == 0) != reject, (action, result.stderr)
             return json.loads(index.read_bytes())
 
-        before = run(old, "--init")
-        assert len(before) == 16
+        original = run(old, "--init")
+        assert len(original) == 16
         run(old, "--disable", "dev-toys")
-        run(old, "--uninstall", "drop-shelf")
+        before = run(old, "--uninstall", "drop-shelf")
+        assert set(before) == set(original) - {"drop-shelf"}
+        assert not before["dev-toys"]["enabled"]
         canary = data / "documents" / "keep.md"
         canary.parent.mkdir(exist_ok=True)
         canary.write_bytes(b"keep this draft")
         now = run(current, "--init")
-        assert set(now) == set(before) - {"drop-shelf"}
+        assert set(now) == set(before)
         for app, slot in now.items():
-            assert slot["previous"] == before[app]["current"], app
+            if slot["current"] == before[app]["current"]:
+                assert slot == before[app], app
+            else:
+                assert slot["previous"] == before[app]["current"], app
             name = f"{app}-{slot['current']['version']}.djn"
             assert (current.parent / "plugins" / name).is_file(), app
             assert slot["enabled"] == (app != "dev-toys"), app
@@ -49,11 +54,14 @@ def exercise(old, current):
         run(current, "--disable", "settings", reject=True)
         run(current, "--uninstall", "settings", reject=True)
         run(current, "--enable", "dev-toys")
-        run(current, "--rollback", "object-storage")
-        restored = run(current, "--init")
-        assert (
-            restored["object-storage"]["current"] == before["object-storage"]["current"]
+        target = next(
+            app
+            for app in ("object-storage", "knowledge-base")
+            if now[app]["current"] != before[app]["current"]
         )
+        run(current, "--rollback", target)
+        restored = run(current, "--init")
+        assert restored[target]["current"] == before[target]["current"]
         assert restored["settings"]["current"] == now["settings"]["current"]
         assert (
             "drop-shelf" not in restored and canary.read_bytes() == b"keep this draft"

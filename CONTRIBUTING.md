@@ -32,6 +32,7 @@
 - `settings` 是受保护的内置系统插件。保持 [app.json](plugins/settings/app.json) 中的 `background: false`。允许关闭、重开、独立升级和回滚。普通随包插件仍允许停用、卸载和重装。
 - 复用 [system_plugin 和 check_action](native/src/lib.rs)。插件中心隐藏停用和卸载操作，宿主在停止目标进程前拒绝非法操作，`Store::change` 在修改安装状态前再次检查。不得依赖可修改的清单字段或仅隐藏按钮。
 - 沿用 [初始化与迁移规则](ARCHITECTURE.md#系统插件与配置迁移)。有签名随包副本时修复缺失的应用设置。保留普通插件的停用、卸载和用户主动回滚选择。
+- 在新解压的完整包和在线包上运行 `py -3 -B tests/perf/host_recovery.py <完整包的 dj-core.exe> --online <在线包的 dj-core.exe>`。检查首装中断后重试、同签名修复和混合目录。用 `native/tests/activation.rs` 验证无效插件变更不会关闭公共服务。同版本修复仅接受原签名内容，修改插件内容后正式发行仍需递增版本。
 
 ### 增加共享配置
 
@@ -56,7 +57,7 @@
 ## 工作区与数据
 
 - 在独立工作树开发。开始前确认当前路径、分支和已有修改。所有源码、构建脚本、锁文件、测试和产物都属于 2.0。对照 1.x 功能时只读源码，不在旧工程运行构建、迁移或安装，也不覆盖旧包。
-- 通过统一的 profile 解析函数获取数据根目录。2.0.3 默认使用 `%LOCALAPPDATA%\Doujiao2\profiles\default`。不扫描或导入 1.x 及更早历史测试配置，不复用 1.x 的应用标识、系统菜单、启动项、互斥体和数据目录。更换持久化格式时写明兼容、备份和恢复方案。
+- 通过统一的 profile 解析函数获取数据根目录。2.0.4 默认使用 `%LOCALAPPDATA%\Doujiao2\profiles\default`。不扫描或导入 1.x 及更早历史测试配置，不复用 1.x 的应用标识、系统菜单、启动项、互斥体和数据目录。更换持久化格式时写明兼容、备份和恢复方案。
 - 自动化使用临时 `APPDATA` 和 `LOCALAPPDATA`、独立配置名、合成文件、可清理的进程。测试系统集成要有针对测试项的清理路径。不得用真实用户文档、密钥和数据库做可写夹具。
 - 保留其他人的改动。只交付当前任务所需文件。排除 `build/local.key`、令牌、真实内容、调试输出、构建缓存和分发二进制。签名密钥由发行方保管，不同密钥构建的包不能混装。
 
@@ -89,13 +90,15 @@
 3. 接入控制器或窗口和服务的 feature、入口及依赖，核对 [构建脚本](build.ps1) 的 `ValidateSet`、`$modes`、构建目标和配套 worker。如果有受限模块，补齐 `tools/xtask`、打包版本和签名。同步内置清单、测试枚举、数量断言和文档。新安装的插件无需向宿主添加业务分支。
 4. 在接收端重新校验来源、动作、参数、权限和数据路径。用有时效的链接传递跨插件请求，避免把正文或密钥放在命令行。插件不存在、未启用、协议不兼容或签名无效应明确报错。
 5. 更新时增加版本号，用同一发行密钥签名。禁止覆盖同版本的不同内容。保持旧版本可读的数据格式或提供迁移与恢复路径。回滚只切换程序版本。对运行中的目标、其他插件和后台任务分别验证。
-6. `-UpgradeSample` 在各插件清单版本的补丁号上加一，为 2.10.1 插件生成 2.10.2 样本，为远程协助和时光相册两个 2.10.2 插件生成 2.10.3 样本，为 Samba 和应用设置两个 2.10.3 插件生成 2.10.4 样本。样本有独立的构建标记，只能在临时配置中用于测试，不随正式版分发。
+6. `-UpgradeSample` 在各插件清单版本的补丁号上加一，例如为知识库 2.11.4 生成 2.11.5 样本，为远程协助和 Samba 的 2.10.4 生成 2.10.5 样本。样本有独立的构建标记，只能在临时配置中用于测试，不随正式版分发。
 
 ### 知识库升级检查
 
-知识库 2.11.2 与签名提取组件 2.0.2 一起打包。核对 `crates/catalog/src/lib.rs`、`plugins/documents/src/knowledge.rs` 和 `build.ps1` 中的组件版本。单独升级时也要检查旧配置已激活的提取组件。保留旧包和升级前的合成库副本。
+`tests/perf/knowledge_directory.py` 默认用独立临时配置依次检查目录收录、暂停后撤销勾选、私密预览期间新请求排队和收录日志失败回滚。可用 `--case directory|pause|incoming|receipt` 单独复核。以收录日志、资料头版本和正文一致为完成条件。
 
-用 `tests/perf/knowledge_policy.py` 复核保存、试跑和恢复继承后的界面与数据库。用 `tests/perf/rich.py` 检查收录浮卡确认后，资料管理自动显示待审资料。用 `tests/perf/knowledge_upgrade.py` 分别从 2.10.1、2.11.0 和 2.11.1 升级、回滚、再次升级，后两条路径通过 `--from-version` 指定起始版本。已暂停的问答在本机历史中仅供回顾，重命名和自动续载后应保持同一顺序。
+知识库 2.11.4 与签名提取组件 2.0.2 一起打包。核对 `crates/catalog/src/lib.rs`、`plugins/documents/src/knowledge.rs` 和 `build.ps1` 中的组件版本。单独升级时也要检查旧配置已激活的提取组件。保留旧包和升级前的合成库副本。
+
+用 `tests/perf/knowledge_policy.py` 复核保存、试跑和恢复继承后的界面与数据库。用 `tests/perf/rich.py` 检查收录浮卡确认后，资料管理自动显示待审资料。用 `tests/perf/knowledge_directory.py <dj-core.exe> --screens <新目录>` 检查目录批量核对、取消与单文件确认。加 `--upgrade <djn>` 可先独立升级知识库。用 `tests/perf/knowledge_upgrade.py` 分别从 2.10.1、2.11.0、2.11.1、2.11.2 和 2.11.3 升级、回滚、再次升级，通过 `--from-version` 指定起始版本。已暂停的问答在本机历史中仅供回顾，重命名和自动续载后应保持同一顺序。
 
 普通升级样本用 `tests/portable.ps1` 默认检查控制器和视图均被替换。若只更新 API 3 的窗口，例如知识库 2.11.1 升至 2.11.2，追加 `-UiOnlyUpgrade knowledge-base`。指定插件必须提供下一补丁版本的样本，控制器哈希须相同，视图哈希须不同。回滚与损坏包检查保持不变。
 
@@ -141,7 +144,7 @@
 
 `CARGO_TARGET_DIR` 控制业务工作区输出，`DJ_HOST_TARGET` 控制宿主输出。增量构建不会重新生成完整 ZIP。可用 `-SkipTests` 缩短开发时的编译周期，不能据此声称完成发行验证。
 
-2.0.3 的 Samba、组件安装与插件重试见 [本版记录](tests/reports/2.0.3.md)。在线版与完整离线版首发回归见 [2.0.2 记录](tests/reports/2.0.2.md)，相册与界面修复见 [2.0.1 记录](tests/reports/2.0.1.md)，历史正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
+2.0.4 的打包、升级和修复验收见 [本版记录](tests/reports/2.0.4.md)。2.0.3 的 Samba、组件安装与插件重试见 [2.0.3 记录](tests/reports/2.0.3.md)。在线版与完整离线版首发回归见 [2.0.2 记录](tests/reports/2.0.2.md)，相册与界面修复见 [2.0.1 记录](tests/reports/2.0.1.md)，历史正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
 
 ### 在线插件发行
 
@@ -149,10 +152,10 @@
 
 ```powershell
 # 首次同时构建离线版、在线版、两个安装程序和独立附件
-./build.ps1 -Online -Installer -OutputDirectory build/release-2.0.3
+./build.ps1 -Online -Installer -OutputDirectory build/release-2.0.4
 # 后续仅更新一个插件时，先递增它的 app.json 版本。下例更新时光相册。
 ./build.ps1 -Plugin time-album -OutputDirectory build/album-update
-$package = (Get-ChildItem build/album-update/2.0.3-Packages/time-album-*.djn -File).FullName
+$package = (Get-ChildItem build/album-update/2.0.4-Packages/time-album-*.djn -File).FullName
 py -3 -B tools/plugin_release.py --previous build/previous --package $package --tag plugins-album-next --output build/album-update
 ```
 
@@ -171,12 +174,12 @@ py -3 -B tools/plugin_release.py --previous build/previous --package $package --
 对已发布的 ZIP 可单独运行以下命令。先给 `$trustedZipSha256` 赋值。摘要必须来自独立的可信发布记录。不要将工作区中其他插件的未发布修改合入同一修订版。
 
 ```powershell
-python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.3-win-x64.zip --sha256 $trustedZipSha256
+python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.4-win-x64.zip --sha256 $trustedZipSha256
 ```
 
 该命令不会覆盖同名安装程序。需要重复验证时用 `--output` 指定新的测试目录。发行前按[安装版验收记录](tests/reports/S14-R4-Setup.md)验证用户级安装、升级、占用保护、快捷方式、同版修复和卸载。安装程序的 Windows 代码签名与包内 Ed25519 验签分别记录。
 
-如果测试机保留真实安装，可用 `python -B tests/installer_isolated.py $zip --sha256 $trustedZipSha256 --previous-r4 $oldZip --previous-sha256 $oldSha256`。测试同版本两种安装程序互换时，给在线版验收命令追加 `--switch-zip $offlineZip --switch-sha256 $offlineSha256`。加上 `--screens build/wizard-check` 可在独立桌面检查中文向导。测试只改临时安装程序的标识、名称和默认目录，沿用签名载荷，使用独立卸载登记和快捷方式。用 `python -B tests/perf/stable_upgrade.py $previousCore $core` 单独验证配置升级、保留停用与卸载状态及主动回滚。
+如果测试机保留真实安装，可用 `python -B tests/installer_isolated.py $zip --sha256 $trustedZipSha256 --previous $oldZip --previous-sha256 $oldSha256`。测试同版本两种安装程序互换时，给在线版验收命令追加 `--switch-zip $offlineZip --switch-sha256 $offlineSha256`。加上 `--screens build/wizard-check` 可在独立桌面检查中文向导。测试只改临时安装程序的标识、名称和默认目录，沿用签名载荷，使用独立卸载登记和快捷方式。用 `python -B tests/perf/stable_upgrade.py $previousCore $core` 单独验证配置升级、保留停用与卸载状态及主动回滚。
 
 ### 选择构建范围
 
@@ -216,9 +219,9 @@ ruff format --check --no-cache tests/perf
 
 # 以下示例使用默认输出目录及 -UpgradeSample 构建的签名包。解压目标须不存在。
 py -3 -B tests/perf/archive.py dist ./build/验收解压 --stable --base-only
-$base = (Resolve-Path './build/验收解压/Doujiao2-2.0.3').Path
+$base = (Resolve-Path './build/验收解压/Doujiao2-2.0.4').Path
 $env:DJ_PORTABLE_FIXTURE = Join-Path $base 'dj-core.exe'
-$samples = (Resolve-Path './dist/2.0.3-Packages').Path
+$samples = (Resolve-Path './dist/2.0.4-Packages').Path
 ./tests/portable.ps1 -Base $base -Packages $samples
 py -3 -B tests/perf/isolation.py $env:DJ_PORTABLE_FIXTURE
 cargo test --manifest-path native/Cargo.toml --locked --target-dir target/host --test activation -- --ignored
@@ -255,6 +258,7 @@ py -3 -B tests/perf/idle_services.py $before $env:DJ_PORTABLE_FIXTURE
 - 行操作复用 [公共行菜单](docs/UI.md#行操作和独立窗口)。运行 `tests/perf/editor15.py`、`samba13.py` 和 `assist282.py`，核对两个菜单入口、子操作取消与共享权限边界。使用新解压包和独立临时配置。
 - 时光相册的[视频检索回归](tests/perf/album_video.py)使用独立桌面、临时配置和合成视频。运行 `python -B tests/perf/album_video.py <旧版完整包中的 dj-core.exe> --media <FFmpeg 实际路径> --upgrade <新版签名插件> --screens <新目录>` 验证旧库第 221 帧和点击播放。另用新目录追加 `--extract` 验证重新抽帧、回车搜索和播放。追加 `--assets <R4 公开测试资源目录>` 验证没有文字提示的语义检索与播放。用 `--baseline` 替换 `--upgrade <新版签名插件>` 可复现 2.10.1 的漏检。详见[时光相册 2.10.2 回归记录](tests/reports/time-album-2.10.2.md)。
 - 远程桌面使用 [签名插件回环测试](tests/perf/assist_desktop.py) 检查全屏、退出、工具栏、实际解码分辨率与断线恢复。测试伙伴须使用启用 `assist` 的服务单测程序，专用合成画面仅在测试构建中可用。受控端使用 `assist282.py --paired --hide --expire` 验证顶部共享条、权限、超时和停止。准备与测量范围见 [远程协助 2.10.2 验收记录](tests/reports/remote-assist-2.10.2.md)。
+- Windows 桌面硬件视频在独立的 `dj-assist-video` 包内实现，仅远程协助控制器的 `assist` 特性引用它。使用 `cargo test --release --locked -p dj-assist-video -- --include-ignored --nocapture` 测试两种硬件格式。用 `desktop_rtp_hardware_loopback` 核对动态合成画面和会话内回退。签名窗口回归分别传入 `--codec H264 --fps 60`、`--codec H265 --fps 60` 和旧测试伙伴的 `--legacy-peer`。只允许在授权屏幕上测试真实采集。发送端计数、接收端更新计数、窗口抽样和物理显示器刷新须分开报告。见 [远程协助 2.10.3 回归记录](tests/reports/remote-assist-2.10.3.md)。
 - `tests/perf/views15.py` 检查全部插件常规与窄窗、已打开标签实时切换主题，逐张检查截图。回归步骤和未覆盖项目见 [R3 记录](tests/reports/S14-R3.md)。保留 [R2 记录](tests/reports/S14.md) 的原始性能数据。
 
 ## Preview 14 的增量验收

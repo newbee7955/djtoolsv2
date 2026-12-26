@@ -1,6 +1,6 @@
 //! Capture preview, import queue, native integration and per-profile preferences.
 use super::*;
-use dj_studio::capture::{Op as Action, Prefs};
+use dj_studio::capture::{Op as Action, Prefs, Queued};
 use std::collections::{HashSet, VecDeque};
 mod clipboard;
 mod floating;
@@ -10,7 +10,7 @@ pub(crate) struct Panel {
     pub(super) archive: Option<bool>,
     cards: VecDeque<Action>,
     floating: bool,
-    incoming_files: bool,
+    clipboard_files: bool,
     category: Entity<InputState>,
     confirmed_nonce: Option<u64>,
     private: bool,
@@ -20,7 +20,7 @@ pub(crate) struct Panel {
     shot_key: Entity<InputState>,
     limit: Entity<InputState>,
     selected: HashSet<usize>,
-    pub(crate) pending: VecDeque<usize>,
+    pending: VecDeque<usize>,
     token: u64,
 
     shot: Option<u32>,
@@ -28,6 +28,25 @@ pub(crate) struct Panel {
     history: continuation::Batch,
 }
 impl Panel {
+    pub(super) fn skip_confirmed_row(&mut self, index: usize) {
+        self.selected.remove(&index);
+        self.prune_pending();
+    }
+
+    // Deselecting revokes the current batch grant. Selecting a row again
+    // requires a new batch, including a new confirmation for AI processing.
+    fn prune_pending(&mut self) {
+        self.pending.retain(|i| self.selected.contains(i));
+        if self.pending.is_empty() {
+            self.classify = None;
+        }
+    }
+
+    pub(crate) fn failed(&mut self) {
+        self.clipboard_files = false;
+        self.pending.clear();
+    }
+
     pub(super) fn preview_input(&self, cx: &Ctx) -> dj_studio::processing::PreviewInput {
         dj_studio::processing::PreviewInput {
             category: self.category.read(cx).value().trim().into(),
@@ -40,7 +59,7 @@ impl Panel {
             policy: Default::default(),
             cards: Default::default(),
             floating: false,
-            incoming_files: false,
+            clipboard_files: false,
             category: cx.new(|cx| InputState::new(w, cx).placeholder("空间/分类（可选）")),
             confirmed_nonce: None,
             private: false,
@@ -64,6 +83,16 @@ impl Desktop {
         self.capture_request(Action::Scan(paths), cx)
     }
     fn capture_request(&mut self, action: Action, cx: &mut Ctx) {
+        if matches!(action, Action::Queue | Action::Scan(_) | Action::Retry(_))
+            && self
+                .desk
+                .capture
+                .preview
+                .as_ref()
+                .is_some_and(|v| !v.settings)
+        {
+            return self.alert("请先确认或跳过当前文件，再读取下一批。", cx);
+        }
         self.request(Op::Capture(Box::new(action)), Some(Page::Capture), cx)
     }
     pub(crate) fn incoming_capture(&mut self, kind: u8, _: &mut Window, cx: &mut Ctx) {
@@ -79,23 +108,30 @@ impl Desktop {
     }
     fn queue_received_files(&mut self, action: Action, cx: &mut Ctx) {
         let mut action = Some(action);
+        let library = self.desk.capture.home.clone();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(180))
                 .await;
             if view
                 .update(cx, |s, cx| {
+                    if !library.is_empty() && s.desk.capture.home != library {
+                        s.alert("知识库已切换，请重新检查右键队列或剪贴板。", cx);
+                        return true;
+                    }
                     let p = &mut s.desk.capture_panel;
                     if s.busy
                         || s.desk.next.is_some()
+                        || s.desk.capture.preview.as_ref().is_some_and(|v| !v.settings)
                         || !p.pending.is_empty()
-                        || matches!(&action, Some(Action::Scan(_)))
-                            && p.cards.iter().any(|c| matches!(c, Action::Process { .. }))
+                        || !p.cards.is_empty()
+                        // Clipboard scans replace the checklist instead of extending it.
+                        || (matches!(action, Some(Action::Scan(_))) && !p.selected.is_empty())
                     {
                         return false;
                     }
-                    p.incoming_files = true;
                     if let Some(op) = action.take() {
+                        p.clipboard_files = matches!(op, Action::Scan(_));
                         s.request(Op::Capture(Box::new(op)), None, cx);
                     }
                     true
@@ -156,10 +192,17 @@ impl Desktop {
             p.archive = None;
             p.pending.clear();
             p.history.reset();
+            // Never silently include an earlier scan in a new Explorer selection.
+            let start = match v.queued {
+                Some(Queued::Batch { start }) => start,
+                Some(Queued::File(index)) => index,
+                None => 0,
+            };
             p.selected = v
                 .files
                 .iter()
                 .enumerate()
+                .skip(start)
                 .filter(|(_, f)| !f.blocked && !f.duplicate)
                 .map(|(i, _)| i)
                 .collect();
@@ -180,23 +223,55 @@ impl Desktop {
         }
         p.selected
             .retain(|i| v.files.get(*i).is_some_and(|f| !f.blocked));
-        if std::mem::take(&mut p.incoming_files) {
+        p.prune_pending();
+        if d.next.is_none() && matches!(v.queued, Some(Queued::Batch { .. })) {
+            crate::dock::activate(w);
+            if d.page == Page::Compose {
+                self.alert(
+                    "文件已就绪。请先处理当前表单，再到“收录与审核”核对文件。",
+                    cx,
+                );
+            } else {
+                d.next = Some(Page::Capture);
+            }
+            return;
+        }
+        let clipboard = std::mem::take(&mut p.clipboard_files);
+        let single = match v.queued {
+            Some(Queued::File(index)) if d.next.is_none() => Some(index),
+            _ => None,
+        };
+        if clipboard || single.is_some() {
             let token = p.token;
-            let files: Vec<_> = v
-                .files
-                .iter()
-                .enumerate()
-                .filter_map(|(index, f)| {
-                    (!f.blocked && !f.duplicate).then_some(Action::Process {
+            p.cards.extend(
+                v.files
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, f)| {
+                        (clipboard || single == Some(*i)) && !f.blocked && !f.duplicate
+                    })
+                    .map(|(index, _)| Action::Process {
                         token,
                         index,
                         archive: None,
                         vision: None,
-                    })
-                })
-                .collect();
-            p.cards.extend(files);
+                    }),
+            );
             self.show_cards(cx);
+            return;
+        }
+        // A card can lead to a second, non-floating decision. Make it reachable
+        // before waiting for it to be resolved, including for a hidden window.
+        if d.next.is_none()
+            && v.preview.as_ref().is_some_and(|t| t.from_confirmation)
+            && d.page != Page::Capture
+        {
+            crate::dock::activate(w);
+            if d.page == Page::Compose {
+                self.alert("请先处理当前表单，再到“收录与审核”确认文件。", cx);
+            } else {
+                d.next = Some(Page::Capture);
+            }
             return;
         }
         if !p.pending.is_empty() && v.preview.is_none() {
@@ -221,6 +296,7 @@ impl Desktop {
         self.refresh_after_card(cx);
     }
     fn next_capture(&mut self, cx: &mut Ctx) {
+        self.desk.capture_panel.prune_pending();
         if let Some(index) = self.desk.capture_panel.pending.pop_front() {
             let action = Action::ProcessTo {
                 token: self.desk.capture.token,
@@ -259,13 +335,14 @@ impl Desktop {
                         })
                         .map(|(j, _)| j)
                         .collect();
+                    s.desk.capture_panel.prune_pending();
                     cx.notify()
                 }));
         }
         head_right = head_right.child(small(cx, "drop-scan", "清空", false, |s, _, cx| {
             s.capture_request(Action::DropScan, cx)
         }));
-        if p.pending.is_empty() {
+        if p.pending.is_empty() && !v.preview.as_ref().is_some_and(|t| t.from_confirmation) {
             head_right = head_right.child(btn(
                 cx,
                 "process",
@@ -303,7 +380,10 @@ impl Desktop {
                         let prompt = format!("允许向 {} 的 {} 发送本批 {} 个文件中的普通新增或更新资料（标题、正文最多 8000 字、普通空间、分类、模板和标签）？自动采纳归类和摘要，失败保留原文待审。", m.base_url, m.model, order.len());
                         s.confirm(prompt, cx, move |s, _, cx| {
                             let p = &mut s.desk.capture_panel;
-                            if p.token != token {
+                            if p.token != token || p.private || !p.pending.is_empty()
+                                || p.selected.len() != order.len()
+                                || !order.iter().all(|i| p.selected.contains(i))
+                            {
                                 return s.alert("请重新确认预览", cx);
                             }
                             p.batch = (p.category.read(cx).value().to_string(),p.private);
@@ -314,7 +394,7 @@ impl Desktop {
                     },
                 ));
             }
-        } else {
+        } else if !p.pending.is_empty() {
             head_right = head_right.child(
                 kit::control(
                     "cancel-scan",
@@ -323,6 +403,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.desk.capture_panel.pending.clear();
+                    s.desk.capture_panel.classify = None;
                     cx.notify()
                 })),
             );
@@ -452,6 +533,7 @@ impl Desktop {
                         } else {
                             select.remove(&i);
                         }
+                        s.desk.capture_panel.prune_pending();
                         cx.notify()
                     },
                 ));
@@ -631,7 +713,7 @@ impl Desktop {
                     )),
             )
             .child(hint(
-                "支持文本、Office 文档、PDF 或图片。文件先预览，剪贴板和右键收录会弹出确认卡，保存后进入待审核。",
+                "右键单个文件会弹出确认卡。目录和多选文件在此核对，点击“收录所选”后进入待审核。",
             ));
 
         const HISTORY_FILTERS: [&str; 8] = [

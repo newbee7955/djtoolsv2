@@ -537,6 +537,28 @@ impl RevisionInfo {
     }
 }
 impl Knowledge {
+    /// Ingest one item and its controller-owned receipt in one commit. The
+    /// callback only writes local metadata. Run optional model work afterwards.
+    pub fn ingest_with_receipt<T>(
+        &mut self,
+        source: Option<&str>,
+        draft: Draft,
+        info: RevisionInfo,
+        receipt: impl FnOnce(&Connection, View) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let view = match source {
+            Some(source) => sync_info(&tx, source, vec![(draft, info)])?,
+            None => capture_info(&tx, draft, info)?,
+        };
+        checked(&view)?;
+        let result = receipt(&tx, view)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     pub fn sync_with_info(
         &mut self,
         source: &str,
@@ -551,12 +573,6 @@ impl Knowledge {
         Ok(v)
     }
     pub fn capture_with_info(&mut self, draft: Draft, info: RevisionInfo) -> Result<View> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let v = capture_info(&tx, draft, info)?;
-        checked(&v)?;
-        tx.commit()?;
-        Ok(v)
+        self.ingest_with_receipt(None, draft, info, |_, view| Ok(view))
     }
 }

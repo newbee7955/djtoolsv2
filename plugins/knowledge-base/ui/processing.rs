@@ -312,12 +312,16 @@ impl Desktop {
         }
         if allow_save {
             let (token, nonce) = (d.capture.token, v.nonce);
+            let confirmed = v.from_confirmation.then_some(v.index);
             panel = panel.child(small(
                 cx,
                 "preview-skip",
                 "跳过本次",
                 false,
                 move |s, _, cx| {
+                    if let Some(index) = confirmed.filter(|_| s.desk.capture.token == token) {
+                        s.desk.capture_panel.skip_confirmed_row(index);
+                    }
                     s.request(
                         Op::Capture(Box::new(Action::DismissPreview { token, nonce })),
                         None,

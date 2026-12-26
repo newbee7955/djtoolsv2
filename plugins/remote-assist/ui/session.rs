@@ -49,14 +49,24 @@ impl Desktop {
             return;
         };
         let session = p.session.clone();
+        let stream_id = p.stream_id;
         p.decoding = true;
-        let job = cx.background_executor().spawn(async move { jpeg(data) });
+        let job = cx.background_executor().spawn(async move {
+            if let Some(token) = data.strip_prefix('@') {
+                let bgra = surface::read(token, width, height)?;
+                let img = image::RgbaImage::from_raw(width, height, bgra)?;
+                Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+            } else {
+                jpeg(data)
+            }
+        });
         cx.spawn_in(w, async move |this, cx| {
             let image = job.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 let p = &mut s.desk.assist_panel;
                 p.decoding = false;
                 if p.session == session
+                    && p.stream_id == stream_id
                     && viewer(&s.desk.assist)
                     && (width, height) == (s.desk.assist.width, s.desk.assist.height)
                 {
@@ -446,8 +456,8 @@ impl Desktop {
             root.child(top)
                 .child(kit::status(
                     format!(
-                        "{}  {} × {}  {}  {}",
-                        v.route, v.width, v.height, v.stats, v.message
+                        "{}  {} × {}  {}  {}  {}",
+                        v.route, v.width, v.height, v.media, v.stats, v.message
                     ),
                     false,
                     p.decode_error,

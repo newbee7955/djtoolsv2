@@ -613,21 +613,58 @@ fn execute_job(
     }
 
     ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
-    let final_size = fs::metadata(&staged_complete).map(|m| m.len()).unwrap_or(0);
+    let final_size = fs::metadata(&staged_complete)
+        .context("读取下载文件长度失败")?
+        .len();
     static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
     let _pub_guard = PUBLISH_LOCK.lock().unwrap();
+    ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
     let (dest_path, final_name) = next_available_path(&spec.download_dir, &spec.filename)?;
-    if fs::hard_link(&staged_complete, &dest_path).is_err() {
+    if let Err(err) = fs::hard_link(&staged_complete, &dest_path) {
+        ensure!(
+            err.kind() != std::io::ErrorKind::AlreadyExists,
+            "目标文件已存在，请重试"
+        );
         let mut src = File::open(&staged_complete).context("读取已下载文件失败")?;
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest_path)
-            .context("创建最终下载文件失败")?;
-        std::io::copy(&mut src, &mut dst).context("写入最终下载文件失败")?;
-        dst.flush()?;
+        publish_copy(&mut src, &dest_path, final_size, cancel)?;
     }
     Ok((dest_path.display().to_string(), final_name, final_size))
+}
+
+pub(super) fn publish_copy(
+    src: &mut impl Read,
+    dest_path: &Path,
+    expected: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut temp = tempfile::Builder::new()
+        .prefix(".doujiao-video-")
+        .suffix(".part")
+        .tempfile_in(dest_path.parent().context("下载目录无效")?)
+        .context("创建下载临时文件失败")?;
+    let mut copied = 0u64;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+        let n = src.read(&mut buf).context("读取已下载文件失败")?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        ensure!(copied <= expected, "下载文件长度已变化，请重试");
+        temp.write_all(&buf[..n]).context("写入下载临时文件失败")?;
+    }
+    temp.flush().context("写入下载临时文件失败")?;
+    ensure!(
+        copied == expected && temp.as_file().metadata()?.len() == expected,
+        "下载文件复制不完整，请重试"
+    );
+    temp.as_file().sync_all().context("下载临时文件刷盘失败")?;
+    ensure!(!cancel.load(Ordering::Acquire), "已取消下载");
+    temp.persist_noclobber(dest_path)
+        .map_err(|err| err.error)
+        .context("保存下载文件失败，请检查目标是否已存在或被占用")?;
+    Ok(())
 }
 
 fn download_candidates(

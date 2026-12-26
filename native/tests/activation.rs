@@ -89,10 +89,21 @@ fn one_tray_and_independent_services() -> Result<()> {
     let manager = handle(&app.name);
     let global = handle(&settings);
     ensure!(handle(&format!("Doujiao2.Native.{profile}.settings")).is_null());
-    for op in ["--disable", "--uninstall"] {
-        ensure!(!cmd().args([op, "settings"]).status()?.success());
-        ensure!(handle(&settings) == global);
+    for id in [
+        "settings",
+        "system-services",
+        "SYSTEM-SERVICES",
+        "not-installed",
+    ] {
+        for op in ["--disable", "--uninstall"] {
+            ensure!(!cmd().args([op, id]).status()?.success());
+            ensure!(handle(&settings) == global && handle(&app.name) == manager);
+        }
     }
+    ensure!(!cmd()
+        .args(["--stop", "system-services"])
+        .status()?
+        .success());
     ensure!(!manager.is_null() && unsafe { IsWindowVisible(manager) } == 0);
     wait(
         || unsafe {

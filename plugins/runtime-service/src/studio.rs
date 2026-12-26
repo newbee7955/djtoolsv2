@@ -411,7 +411,7 @@ impl Studio {
     pub(crate) fn release_workers(&mut self) -> bool {
         #[allow(unused_mut)]
         let mut released = false;
-        #[cfg(feature="album")]
+        #[cfg(feature = "album")]
         self.album.release_inactive();
         #[cfg(feature = "markdown")]
         if self.md.worker.as_ref().is_some_and(Worker::alive) {

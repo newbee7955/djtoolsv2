@@ -132,6 +132,7 @@ impl Studio {
                         Err(e) => format!("全文已恢复 {articles} 篇，向量重建未完成 · {e}"),
                     },
                     false,
+                    None,
                 );
             }
             Op::RenameChat(id, name) => {

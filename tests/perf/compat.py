@@ -1,4 +1,4 @@
-"""Run Preview 9 through 14 packages on the current host, then upgrade each in a disposable profile."""
+"""Run Preview and stable packages on the current host, then upgrade each in a disposable profile."""
 
 import hashlib
 import json
@@ -59,12 +59,24 @@ def test(previous, current):
         {"time-album", "samba-manager"} if "2.9.1" in expected.values() else set()
     )
     album = expected.get("time-album") == "2.9.3"
+    release_204 = {
+        "knowledge-base": "2.11.4",
+        "remote-assist": "2.10.4",
+        "samba-manager": "2.10.4",
+        "settings": "2.10.3",
+        "time-album": "2.10.3",
+        "video-downloader": "2.10.2",
+    }
     assert all(
         (
-            v in {"2.10.1", "2.11.0", "2.11.1", "2.11.2"}
+            v == release_204.get(k, "2.10.1")
+            if expected.get("knowledge-base") == "2.11.4"
+            else v in {"2.10.1", "2.11.0", "2.11.1", "2.11.2", "2.11.3"}
             if k == "knowledge-base" and expected.get("settings") == "2.10.3"
+            else v in {"2.10.1", "2.10.2", "2.10.3"}
+            if k == "remote-assist" and expected.get("settings") == "2.10.3"
             else v in {"2.10.1", "2.10.2"}
-            if k in {"remote-assist", "time-album"} and expected.get("settings") == "2.10.3"
+            if k == "time-album" and expected.get("settings") == "2.10.3"
             else v == ("2.10.3" if k in {"settings", "samba-manager"} else "2.10.1")
             if expected.get("settings") == "2.10.3"
             else v == ("2.10.2" if k == "settings" else "2.10.1")
@@ -142,6 +154,8 @@ def test(previous, current):
             "2.10.3",
             "2.11.0",
             "2.11.1",
+            "2.11.2",
+            "2.11.3",
         }
         call("--verify")
         for name in sorted(original):
@@ -221,6 +235,15 @@ def test(previous, current):
                 ("2.11.0", "2.11.1"),
                 ("2.11.0", "2.11.2"),
                 ("2.11.1", "2.11.2"),
+                ("2.10.1", "2.11.3"),
+                ("2.11.0", "2.11.3"),
+                ("2.11.1", "2.11.3"),
+                ("2.11.2", "2.11.3"),
+                ("2.10.1", "2.11.4"),
+                ("2.11.0", "2.11.4"),
+                ("2.11.1", "2.11.4"),
+                ("2.11.2", "2.11.4"),
+                ("2.11.3", "2.11.4"),
             }
             else "samba-manager"
             if original.get("samba-manager") == "2.10.1"

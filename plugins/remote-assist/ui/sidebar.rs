@@ -19,7 +19,15 @@ impl Desktop {
         let v = &self.desk.assist;
         let (fps, quality, fast, relay) = (v.fps, v.quality, v.fast, v.relay);
         let mut rates = toolbar().child(label("帧率"));
-        for n in [5, 10, 15, 24, 30] {
+        let legacy = if v.session.is_empty() {
+            v.codec == VideoMode::Jpeg
+        } else {
+            v.media.starts_with("JPEG")
+        };
+        for n in [5, 10, 15, 24, 30, 45, 60] {
+            if legacy && n > 30 {
+                continue;
+            }
             rates = rates.child(button(
                 cx,
                 format!("fps-{n}"),
@@ -28,7 +36,7 @@ impl Desktop {
                 move |s, _, cx| {
                     s.assist_do(
                         A::Quality {
-                            fps: n,
+                            fps: Some(n),
                             quality,
                             fast,
                             relay,
@@ -49,7 +57,7 @@ impl Desktop {
                 move |s, _, cx| {
                     s.assist_do(
                         A::Quality {
-                            fps,
+                            fps: None,
                             quality: n,
                             fast,
                             relay,
@@ -57,6 +65,21 @@ impl Desktop {
                         cx,
                     )
                 },
+            ));
+        }
+        use dj_studio::assist::VideoMode;
+        let mut codecs = toolbar().child(label("视频编码"));
+        for (mode, name) in [
+            (VideoMode::H264, "H.264 优先"),
+            (VideoMode::H265, "H.265 优先"),
+            (VideoMode::Jpeg, "JPEG 兼容"),
+        ] {
+            codecs = codecs.child(button(
+                cx,
+                format!("video-{mode:?}"),
+                name,
+                Kind::Tab(v.codec == mode),
+                move |s, _, cx| s.assist_do(A::Codec(mode), cx),
             ));
         }
         card()
@@ -68,6 +91,11 @@ impl Desktop {
                 "2K 为 2560 × 1440，4K 为 3840 × 2160。按比例传输，最高为共享屏幕原始分辨率。",
             ))
             .child(rates)
+            .when(v.session.is_empty(), |d| {
+                d.child(codecs)
+                    .child(hint("高帧率需双方支持硬件编解码。兼容模式最高 30 帧。"))
+            })
+            .when(!v.media.is_empty(), |d| d.child(hint(v.media.clone())))
             .child(
                 toolbar()
                     .child(button(
@@ -78,7 +106,7 @@ impl Desktop {
                         move |s, _, cx| {
                             s.assist_do(
                                 A::Quality {
-                                    fps,
+                                    fps: None,
                                     quality,
                                     fast: !fast,
                                     relay,
@@ -95,7 +123,7 @@ impl Desktop {
                         move |s, _, cx| {
                             s.assist_do(
                                 A::Quality {
-                                    fps,
+                                    fps: None,
                                     quality,
                                     fast,
                                     relay: !relay,

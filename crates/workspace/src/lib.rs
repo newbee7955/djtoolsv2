@@ -23,6 +23,33 @@ use std::{
 
 const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAX_STATE: usize = 24 * 1024 * 1024;
+
+/// Rename within a directory while retaining the original Windows file handle.
+/// Both moves use create-only semantics, even if another writer claims a name.
+#[cfg(windows)]
+pub fn rename_file_with_commit(
+    from: &Path,
+    to: &Path,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        from.parent() == to.parent() && from.file_name().is_some() && to.file_name().is_some(),
+        "只能在原目录内重命名文件"
+    );
+    let file = Locked::open(from, false, true).context("原文件不可用或正被占用")?;
+    file.relocate(to)?;
+    if let Err(err) = commit() {
+        if file.relocate(from).is_err() {
+            return Err(err).with_context(|| format!(
+                "保存失败且无法恢复原名。原文件现位于「{}」，请核对「{}」是否被占用，手动恢复原名后重新扫描",
+                to.display(), from.display()
+            ));
+        }
+        return Err(err).context("保存失败，已恢复原文件名，请重试");
+    }
+    Ok(())
+}
+
 fn nonce() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }

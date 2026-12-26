@@ -29,6 +29,7 @@ fn no_authority_before_consent_or_after_timeout() -> Result<()> {
     assert!(s
         .action(Op::Events {
             session: "view-only-11".into(),
+            stream_id: 0,
             events: vec![Input::Release]
         })
         .is_err());
@@ -39,6 +40,7 @@ fn no_authority_before_consent_or_after_timeout() -> Result<()> {
     assert!(s
         .action(Op::Events {
             session: "other-session".into(),
+            stream_id: 0,
             events: vec![Input::Release]
         })
         .is_err());
@@ -151,6 +153,7 @@ fn authenticated_loopback_reject_rotate_view_disconnect() -> Result<()> {
         })?;
         wait_for(s, |v| v.online)?;
     }
+    a.action(Op::Codec(VideoMode::Jpeg))?;
     let original = b.view.pairing.clone();
     let request = Op::Request {
         peer: b.view.device.clone(),
@@ -249,7 +252,7 @@ fn desktop_defaults_tiers_and_rollback() -> Result<()> {
     for quality in [0, 1, 2, 3, 4] {
         s.action(Op::Quality {
             quality,
-            fps: 24,
+            fps: Some(24),
             fast: true,
             relay: false,
         })?;
@@ -340,6 +343,7 @@ fn desktop_view_fixture() -> Result<()> {
     let start = Instant::now();
     let mut seen = false;
     let mut last = None;
+    let mut delayed = None;
     loop {
         ensure!(
             start.elapsed() < Duration::from_secs(135),
@@ -353,6 +357,15 @@ fn desktop_view_fixture() -> Result<()> {
                 display: "synthetic-uhd".into(),
             })?;
         }
+        // Keep the same permission checks and indicator heartbeat while the
+        // isolated window test waits to observe an empty playback surface.
+        if b.view.phase == "connected" && b.video.is_some() && root.join("fallback").exists() {
+            b.fallback(true)?;
+            delayed = b.camera.take();
+        }
+        if delayed.is_some() && root.join("resume").exists() {
+            b.camera = delayed.take();
+        }
         let v = b.handle(if b.view.sharing {
             Op::Visible(b.view.session.clone())
         } else {
@@ -360,9 +373,12 @@ fn desktop_view_fixture() -> Result<()> {
         })?;
         if v.phase == "connected" {
             assert!(b.held.is_none() && !v.control);
-            let mode = (v.fps, v.quality);
+            let mode = (v.fps, v.quality, b.video);
             if last != Some(mode) {
-                println!("accepted fps {} tier {}", v.fps, v.quality);
+                println!(
+                    "accepted fps {} tier {} codec {:?}",
+                    v.fps, v.quality, b.video
+                );
                 last = Some(mode);
             }
             seen = true;
@@ -374,6 +390,277 @@ fn desktop_view_fixture() -> Result<()> {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_surface_is_live_only_for_one_session() {
+    let token = format!("{:032x}", rand::random::<u128>());
+    assert!(surface::Surface::create(&token, 65536, 65536).is_none());
+    let mut surface = surface::Surface::create(&token, 32, 16).unwrap();
+    assert!(surface::Surface::create(&token, 32, 16).is_none());
+    for gray in [120u8, 64, 127] {
+        assert!(surface.publish(|bytes| bytes.fill(gray)));
+        assert_eq!(surface::read(&token, 32, 16).unwrap(), vec![gray; 2048]);
+    }
+    assert!(surface::read("not-a-token", 32, 16).is_none());
+    drop(surface);
+    assert!(surface::read(&token, 32, 16).is_none());
+}
+
+#[test]
+fn fallback_releases_control_and_rejects_stale_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    let (tx, mut outgoing) = tokio::sync::mpsc::channel(128);
+    let (sink, rx) = tokio::sync::mpsc::channel(8);
+    s.link = Some(wire::Link { tx, rx });
+    let sid = "same-session".to_owned();
+    s.view.session = sid.clone();
+    s.view.phase = "connected".into();
+    s.view.control = true;
+    s.video = Some(Codec::Avc);
+    s.view.frame = Some("@old".into());
+    s.view.width = 16;
+    s.view.height = 16;
+    s.since -= Duration::from_secs(7);
+    let events = |stream_id| Op::Events {
+        session: sid.clone(),
+        stream_id,
+        events: vec![Input::Move(1, 2)],
+    };
+    // An input action can arrive before the refresh that observes the timeout.
+    assert!(s.action(events(0)).is_err());
+    s.tick()?;
+    assert!(s.active_control() && s.view.session == sid && s.video.is_none());
+    assert!(s.view.frame.is_none());
+    assert_eq!((s.view.width, s.view.height), (0, 0));
+    let mut released = false;
+    while let Ok(cmd) = outgoing.try_recv() {
+        if let Command::Data(_, wire::CONTROL, bytes) = cmd {
+            if let Control::Input(inputs) = serde_json::from_slice(&bytes)? {
+                assert!(matches!(inputs.as_slice(), [Input::Release]));
+                released = true;
+            }
+        }
+    }
+    assert!(released);
+    sink.try_send(Event::Picture(sid.clone(), "late".into(), 16, 16, 100))?;
+    s.pump()?;
+    assert!(s.view.frame.is_none());
+    assert!(s.action(events(0)).is_err());
+    assert!(s.action(events(1)).is_err());
+    let mut jpeg = vec![];
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(
+        &[120; 16 * 16],
+        16,
+        16,
+        image::ExtendedColorType::L8,
+    )?;
+    s.receive_frame(jpeg)?;
+    assert!(s.action(events(0)).is_err());
+    s.action(events(1))?;
+    Ok(())
+}
+
+#[test]
+fn resolution_change_in_jpeg_preserves_high_rate_preference() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    s.action(Op::Quality {
+        quality: 2,
+        fps: Some(60),
+        fast: true,
+        relay: false,
+    })?;
+    s.action(Op::Codec(VideoMode::Jpeg))?;
+    assert_eq!(s.view.fps, 30);
+    s.action(Op::Quality {
+        quality: 3,
+        fps: None,
+        fast: true,
+        relay: false,
+    })?;
+    s.action(Op::Quality {
+        quality: 3,
+        fps: None,
+        fast: false,
+        relay: true,
+    })?;
+    let mut s = Service::new(dir.path())?;
+    assert_eq!(s.view.fps, 30);
+    s.action(Op::Codec(VideoMode::H264))?;
+    assert_eq!((s.view.quality, s.view.fps), (3, 60));
+    assert_eq!(Service::new(dir.path())?.view.fps, 60);
+    s.action(Op::Codec(VideoMode::Jpeg))?;
+    s.action(Op::Quality {
+        quality: 3,
+        fps: Some(30),
+        fast: false,
+        relay: true,
+    })?;
+    s.action(Op::Codec(VideoMode::H264))?;
+    assert_eq!(Service::new(dir.path())?.view.fps, 30);
+    Ok(())
+}
+
+#[test]
+fn desktop_high_rates_keep_a_legacy_config_and_cap_old_peers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut s = Service::new(dir.path())?;
+    for fps in [45, 60] {
+        s.action(Op::Quality {
+            quality: 3,
+            fps: Some(fps),
+            fast: true,
+            relay: false,
+        })?;
+        let mut saved = Service::new(dir.path())?;
+        assert_eq!(saved.view.fps, fps);
+        assert_eq!(saved.cfg.fps, 30);
+        saved.view.session = "older-version".into();
+        saved.view.sharing = true;
+        saved.view.phase = "connected".into();
+        saved.extended = true;
+        saved.receive_control(&serde_json::to_vec(&Control::Quality(fps, 3, true))?)?;
+        assert_eq!(saved.view.fps, 30);
+        saved.stop("finished");
+        assert_eq!(saved.view.fps, fps);
+    }
+    for bad in [0, 29, 31, 46, 59, 61, 255] {
+        assert!(!rates(bad, 2))
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware AVC/HEVC MFTs; only synthetic BGRA, localhost and temporary profiles"]
+fn desktop_rtp_hardware_loopback() -> Result<()> {
+    for (mode, codec) in [
+        (VideoMode::H264, Codec::Avc),
+        (VideoMode::H265, Codec::Hevc),
+    ] {
+        let (address, hub) = signed_hub()?;
+        let tmp = tempfile::tempdir()?;
+        let mut a = Service::new(&tmp.path().join("viewer"))?;
+        let mut b = Service::new(&tmp.path().join("sharing"))?;
+        a.action(Op::Codec(mode))?;
+        let quality = |fps, quality| Op::Quality {
+            fps: Some(fps),
+            quality,
+            fast: true,
+            relay: false,
+        };
+        a.action(quality(60, 2))?;
+        for s in [&mut a, &mut b] {
+            s.action(Op::Online {
+                address: address.clone(),
+                clear: false,
+            })?;
+            wait_for(s, |v| v.online)?;
+        }
+        a.action(Op::Request {
+            peer: b.view.device.clone(),
+            code: b.view.pairing.clone(),
+            control: false,
+            grant: String::new(),
+            key: String::new(),
+        })?;
+        wait_for(&mut b, |v| v.phase == "consent")?;
+        let sid = b.view.session.clone();
+        b.action(Op::Respond {
+            session: sid.clone(),
+            accept: true,
+            display: "synthetic-uhd".into(),
+        })?;
+        assert!(b.camera.is_none());
+        let start = Instant::now();
+        let mut first = None;
+        let mut count = 0;
+        let mut tokens = Vec::new();
+        let mut phase = 0;
+        loop {
+            let bv = b.handle(Op::Visible(sid.clone()))?;
+            let av = a.handle(Op::Refresh)?;
+            ensure!(
+                start.elapsed() < Duration::from_secs(32)
+                    && !av.session.is_empty()
+                    && !bv.session.is_empty(),
+                "stage {phase} viewer {} {} {} / sender {} {} {}",
+                av.phase,
+                av.message,
+                av.media,
+                bv.phase,
+                bv.message,
+                bv.media
+            );
+            if let Some(data) = av.frame {
+                if phase == 3 {
+                    if !data.starts_with('@') {
+                        assert_eq!((av.fps, bv.fps), (30, 30));
+                        assert!(STANDARD.decode(data)?.starts_with(&[255, 216]));
+                        println!("{mode:?} in-session JPEG fallback OK");
+                        break;
+                    }
+                    continue;
+                }
+                assert_eq!(a.video, Some(codec), "{} {}", av.media, av.message);
+                assert_eq!(b.video, Some(codec));
+                let token = data.strip_prefix('@').context("missing GPU surface")?;
+                let (w, h) = (av.width, av.height);
+                let Some(frame) = surface::read(token, w, h) else {
+                    continue;
+                };
+                let i = ((w * h / 2 + w / 2) * 4) as usize;
+                let gray = match w {
+                    1920 => 120,
+                    2560 => 108,
+                    3840 => 132,
+                    _ => bail!("unexpected width"),
+                };
+                assert!(frame[i..i + 3].iter().all(|c| c.abs_diff(gray) < 6));
+                if tokens.last().is_none_or(|s| s != token) {
+                    tokens.push(token.to_owned());
+                }
+                match (phase, w) {
+                    (0, 1920) => {
+                        assert_eq!(bv.fps, 60);
+                        let since = *first.get_or_insert_with(Instant::now);
+                        count += 1;
+                        if since.elapsed() > Duration::from_secs(6) && count > 12 {
+                            println!(
+                                "{mode:?} 1080p frames {count} in {:?} {} / {}",
+                                since.elapsed(),
+                                av.stats,
+                                bv.stats
+                            );
+                            a.action(quality(45, 3))?;
+                            phase = 1;
+                        }
+                    }
+                    (1, 2560) => {
+                        assert_eq!(bv.fps, 45);
+                        a.action(quality(60, 4))?;
+                        phase = 2;
+                    }
+                    (2, 3840) => {
+                        assert_eq!(bv.fps, 60);
+                        a.fallback(true)?;
+                        phase = 3;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tokens.len() >= 3);
+        a.action(Op::Offline)?;
+        b.action(Op::Offline)?;
+        hub.join().unwrap()?;
+        wait_for(&mut a, |_| {
+            tokens.iter().all(|t| surface::read(t, 16, 16).is_none())
+        })?;
     }
     Ok(())
 }

@@ -28,6 +28,9 @@ pub(super) enum Event {
         data: Value,
     },
     Ready(String, String),
+    Picture(String, String, u32, u32, usize),
+    Feedback(String, bool, u8),
+    Unavailable(String),
     Mobile(String, u32, mobile::Notice),
     Lost(String),
     Data(String, u8, Vec<u8>),
@@ -38,6 +41,7 @@ pub(super) enum Command {
         peer: String,
         sid: String,
         offer: Option<String>,
+        video: Option<Codec>,
         relay: bool,
     },
     Answer(String, String),
@@ -48,6 +52,7 @@ pub(super) enum Command {
         webrtc::ice_transport::ice_candidate::RTCIceCandidateInit,
     ),
     Data(String, u8, Vec<u8>),
+    DisableVideo(String),
     Close(String),
 }
 pub(super) struct Link {
@@ -237,11 +242,11 @@ async fn run(cfg: Config, mut cmds: channel::Receiver<Command>, out: Sink) -> Re
                         p.candidate(ice).await;
                     }
                 }
-                Some(Command::Start{peer,sid,offer,relay}) if ready=>{
+                Some(Command::Start{peer,sid,offer,relay,video}) if ready=>{
                     if let Some(p)=phone.take(){p.close().await}
                     if let Some(p)=link.take(){p.close().await}
                     let kind=if offer.is_some(){"answer"}else{"offer"};
-                    match timeout(Duration::from_secs(12),rtc::Peer::open(&sid,&turn,relay,offer,out.clone())).await{
+                    match timeout(Duration::from_secs(12),rtc::Peer::open(&sid,&turn,relay,offer,out.clone(),video)).await{
                         Ok(Ok((transport,sdp)))=>{
                             link=Some(transport);
                             send=Some(prepare(&cfg,kind,&peer,json!({"sessionId":sid,"sdp":sdp,"transport":"dj2-channel-1"})));
@@ -253,6 +258,9 @@ async fn run(cfg: Config, mut cmds: channel::Receiver<Command>, out: Sink) -> Re
                     if let Some(p)=link.as_ref().filter(|p|p.sid==sid){
                         if p.answer(sdp).await.is_err(){out.send(Event::Lost(sid)).await?;}
                     }
+                }
+                Some(Command::DisableVideo(sid))=>{
+                    if let Some(p)=link.as_mut().filter(|p|p.sid==sid){p.disable_video();}
                 }
                 Some(Command::Close(sid))=>{
                     if link.as_ref().is_some_and(|p|p.sid==sid){

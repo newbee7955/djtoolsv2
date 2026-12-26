@@ -83,6 +83,11 @@ impl Service {
         let v = &self.view;
         let mut data = json!({"sessionId":v.session,"nonce":nonce,"timestamp":now_ms(),"permission":permission(v.control),
             "transport":VERSION,"desktopUhd":true,"fromDisplayName":"豆角 Windows"});
+        self.adaptation.offered = desktop::capabilities(self.cfg.codec, false);
+        if !self.adaptation.offered.is_empty() {
+            data["desktopVideo"] = json!(self.adaptation.offered);
+            data["desktopFps"] = json!(v.fps);
+        }
         if let Some(lease) = &self.lease {
             data["accountLeaseId"] = json!(lease.id);
         } else {
@@ -172,6 +177,24 @@ impl Service {
         self.recent.push_back((sid.clone(), Instant::now()));
         self.view.mobile = mobile;
         self.extended = !mobile && data["desktopUhd"] == true;
+        if self.extended && self.cfg.codec != VideoMode::Jpeg {
+            // Probe encoders only after approval. Keep only known, bounded values.
+            self.adaptation.offered = ["hevc", "avc"]
+                .into_iter()
+                .filter(|name| {
+                    data["desktopVideo"]
+                        .as_array()
+                        .is_some_and(|a| a.len() <= 2 && a.iter().any(|s| s == *name))
+                })
+                .collect();
+            if let Some(fps) = data["desktopFps"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| rates(*n, 2))
+            {
+                self.view.fps = fps;
+            }
+        }
         if mobile {
             // The phone uses negotiated RTP profiles, never the desktop JPEG tiers.
             self.view.quality = self.cfg.quality.min(2);
@@ -241,6 +264,20 @@ impl Service {
             if !v.mobile {
                 data["transport"] = json!(VERSION);
                 data["desktopUhd"] = json!(true);
+                if !self.adaptation.offered.is_empty() {
+                    let mode = if self.adaptation.offered.contains(&"hevc") {
+                        VideoMode::H265
+                    } else {
+                        VideoMode::H264
+                    };
+                    self.video = desktop::choose(
+                        &json!(self.adaptation.offered),
+                        &desktop::capabilities(mode, true),
+                    );
+                    if let Some(codec) = self.video {
+                        data["desktopVideo"] = json!([desktop::id(codec)])
+                    }
+                }
             }
             if let Some(l) = &self.lease {
                 data["accountLeaseId"] = json!(l.id);
@@ -328,6 +365,9 @@ impl Service {
                     "伙伴返回了不匹配的授权"
                 );
                 self.extended = data["desktopUhd"] == true;
+                if self.extended {
+                    self.video = desktop::choose(&data["desktopVideo"], &self.adaptation.offered);
+                }
                 self.peer_key = key;
                 self.phase("connecting");
                 self.view.message = "正在协商直连和中继路径…".into();
@@ -335,6 +375,7 @@ impl Service {
                     peer,
                     sid,
                     offer: None,
+                    video: self.video,
                     relay: self.view.relay,
                 })?;
             }
@@ -350,6 +391,7 @@ impl Service {
                         peer,
                         sid,
                         offer: Some(sdp),
+                        video: self.video,
                         relay: self.view.relay,
                     })?;
                 } else if kind == "answer" && !self.view.sharing {
@@ -382,6 +424,13 @@ impl Service {
             }
         }
         self.view.route = route;
+        self.view.fps = self.session_fps(self.view.fps);
+        if !self.view.mobile {
+            self.view.media = match self.video {
+                Some(c) => format!("{} · 正在启动硬件视频", c.name()),
+                None => "JPEG · 兼容模式".into(),
+            };
+        }
         self.view.message = "协助已连接".into();
         self.view.quality = self.session_quality(self.view.quality);
         self.meter = Meter::new();
@@ -398,8 +447,15 @@ impl Service {
     // A completed frame or remote input must not wait for the next GPUI redraw.
     // Keep the same permission, display, lease and heartbeat checks on every turn.
     pub(crate) fn pump_interval(&self) -> Option<Duration> {
-        (self.view.phase == "connected" && self.view.sharing && !self.view.mobile)
-            .then(|| Duration::from_millis(if self.view.fast { 6 } else { 12 }))
+        (self.view.phase == "connected" && self.view.sharing && !self.view.mobile).then(|| {
+            Duration::from_millis(if self.view.fps > 30 {
+                2
+            } else if self.view.fast {
+                6
+            } else {
+                12
+            })
+        })
     }
     pub(crate) fn pump_background(&mut self) {
         if let Err(e) = self.pump() {
@@ -502,6 +558,29 @@ impl Service {
                 {
                     self.ready(route)?
                 }
+                Event::Picture(sid, token, w, h, len)
+                    if sid == self.view.session
+                        && !self.view.sharing
+                        && self.view.phase == "connected"
+                        && self.video.is_some() =>
+                {
+                    self.meter.count(len);
+                    self.adaptation.received = Some(Instant::now());
+                    self.view.width = w;
+                    self.view.height = h;
+                    self.view.frame = Some(format!("@{token}"));
+                    self.view.media = format!("{} · D3D11 硬解", self.video.unwrap().name());
+                }
+                Event::Feedback(sid, key, loss)
+                    if self.view.sharing && sid == self.view.session && self.video.is_some() =>
+                {
+                    self.adaptation.feedback(key, loss);
+                }
+                Event::Unavailable(sid)
+                    if sid == self.view.session && self.view.phase == "connected" =>
+                {
+                    self.fallback(true)?;
+                }
                 Event::Lost(sid) if self.view.session == sid => {
                     self.stop("点对点连接失败或已中断，请检查网络及中继设置")
                 }
@@ -509,7 +588,7 @@ impl Service {
                     if self.view.session == sid && self.view.phase == "connected" =>
                 {
                     match lane {
-                        wire::VIDEO if !self.view.sharing => {
+                        wire::VIDEO if !self.view.sharing && self.video.is_none() => {
                             self.meter.count(bytes.len());
                             latest = Some((sid, bytes))
                         }

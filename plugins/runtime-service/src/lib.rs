@@ -686,8 +686,8 @@ fn run() -> Result<()> {
 pub fn run_app() {
     #[cfg(feature = "album")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--album-vectors")) {
-        let ok=studio::album_svc::vectors::serve().is_ok();
-        std::process::exit(if ok {0} else {1});
+        let ok = studio::album_svc::vectors::serve().is_ok();
+        std::process::exit(if ok { 0 } else { 1 });
     }
     if let Err(err) = run() {
         if std::env::args().any(|a| {

@@ -440,6 +440,12 @@ impl Book {
         }
     }
 }
+fn capture_work(action: &dj_studio::capture::Op) -> &dj_studio::capture::Op {
+    match action {
+        dj_studio::capture::Op::Confirm(inner, _) => inner,
+        other => other,
+    }
+}
 fn is_cancellable(op: &Op) -> bool {
     match op {
         Op::Digest { .. }
@@ -466,9 +472,11 @@ fn is_cancellable(op: &Op) -> bool {
                 | dj_studio::prefs::Op::InstallUpdate
         ),
         Op::Capture(action) => matches!(
-            &**action,
-            dj_studio::capture::Op::Scan(_)
+            capture_work(action),
+            dj_studio::capture::Op::Queue
+                | dj_studio::capture::Op::Scan(_)
                 | dj_studio::capture::Op::Preview { .. }
+                | dj_studio::capture::Op::ApplyPreview { .. }
                 | dj_studio::capture::Op::Process { .. }
                 | dj_studio::capture::Op::ProcessTo { .. }
                 | dj_studio::capture::Op::Retry(_)
@@ -476,10 +484,35 @@ fn is_cancellable(op: &Op) -> bool {
         ),
         Op::Album(action) => matches!(
             &**action,
-            dj_studio::album::Op::CopyOriginal(_)
-                | dj_studio::album::Op::AnalyzePhotoWithAi { .. }
+            dj_studio::album::Op::CopyOriginal(_) | dj_studio::album::Op::AnalyzePhotoWithAi { .. }
         ),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{is_cancellable, Op};
+    #[test]
+    fn cancellation_reaches_explorer_and_wrapped_batch_work() {
+        use dj_studio::capture::Op as Capture;
+        let can_cancel = |op| is_cancellable(&Op::Capture(Box::new(op)));
+        assert!(can_cancel(Capture::Queue));
+        let process = Capture::ProcessTo {
+            token: 42,
+            index: 0,
+            archive: None,
+            category: String::new(),
+            private: true,
+        };
+        assert!(can_cancel(Capture::Confirm(
+            Box::new(process),
+            Default::default()
+        )));
+        assert!(!can_cancel(Capture::Confirm(
+            Box::new(Capture::DropScan),
+            Default::default()
+        )));
     }
 }
 
@@ -541,8 +574,9 @@ fn busy_label(op: &Op) -> &'static str {
             dj_studio::prefs::Op::AlbumModelVerify(_) => "正在校验相册模型完整性…",
             dj_studio::prefs::Op::AlbumModelImportZip(_)
             | dj_studio::prefs::Op::AlbumModelImportDir(_) => "正在导入并校验相册模型…",
-            dj_studio::prefs::Op::OfficialMedia
-            | dj_studio::prefs::Op::DownloadMedia { .. } => "正在下载 FFmpeg 组件…",
+            dj_studio::prefs::Op::OfficialMedia | dj_studio::prefs::Op::DownloadMedia { .. } => {
+                "正在下载 FFmpeg 组件…"
+            }
             dj_studio::prefs::Op::ImportMedia(_) | dj_studio::prefs::Op::ProbeMedia { .. } => {
                 "正在校验 FFmpeg 组件…"
             }
@@ -555,12 +589,14 @@ fn busy_label(op: &Op) -> &'static str {
             dj_studio::prefs::Op::CheckFeed => "正在检查在线更新清单…",
             _ => "正在处理…",
         },
-        Op::Capture(action) => match &**action {
-            dj_studio::capture::Op::Scan(_) => "正在扫描待收录文件…",
-            dj_studio::capture::Op::Preview { .. } => "正在本地试跑，未收录资料…",
-            dj_studio::capture::Op::Process { .. } | dj_studio::capture::Op::ProcessTo { .. } => {
-                "正在解析并收录文件…"
+        Op::Capture(action) => match capture_work(action) {
+            dj_studio::capture::Op::Queue | dj_studio::capture::Op::Scan(_) => {
+                "正在扫描待收录文件…"
             }
+            dj_studio::capture::Op::Preview { .. } => "正在本地试跑，未收录资料…",
+            dj_studio::capture::Op::Process { .. }
+            | dj_studio::capture::Op::ProcessTo { .. }
+            | dj_studio::capture::Op::ApplyPreview { .. } => "正在解析并收录文件…",
             dj_studio::capture::Op::Retry(_) => "正在重试收录任务…",
             dj_studio::capture::Op::Reindex => "正在重建收录索引…",
             _ => "正在处理…",
@@ -969,12 +1005,7 @@ impl Desktop {
             cx.notify();
         }
     }
-    pub(crate) fn receive_status(
-        &mut self,
-        message: String,
-        percent: Option<u8>,
-        cx: &mut Ctx,
-    ) {
+    pub(crate) fn receive_status(&mut self, message: String, percent: Option<u8>, cx: &mut Ctx) {
         if !self.busy {
             return;
         }
@@ -998,7 +1029,7 @@ impl Desktop {
             self.agents_failed();
             self.evidence_failed();
             self.cancel_card_refresh();
-            self.desk.capture_panel.pending.clear();
+            self.desk.capture_panel.failed();
         }
         self.desk.partial.clear();
         self.desk.cancellable = false;

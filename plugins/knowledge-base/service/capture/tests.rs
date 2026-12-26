@@ -46,6 +46,181 @@ fn capture_studio() -> Result<(tempfile::TempDir, Studio)> {
     Ok((temp, studio))
 }
 
+// Link-only captures exercise the real writer without requiring a bundled text worker.
+fn save_test_link(s: &mut Studio, index: usize) -> Result<()> {
+    let meta = Metadata::default();
+    s.process(index, None, None, None, &meta)?;
+    let trial = s.scan.preview.take().context("missing link trial")?;
+    let result = s
+        .read_document(index, None, None, None, &meta, Some((&trial, true)))?
+        .context("missing link")?;
+    s.record_outcome(index, &meta, Ok(result))?;
+    Ok(())
+}
+
+#[test]
+fn capture_log_failure_rolls_back_file_and_quick_capture() -> Result<()> {
+    let (temp, mut studio) = capture_studio()?;
+    let path = temp.path().join("atomic.unknown");
+    fs::write(&path, "first version")?;
+    let input = || vec![path.to_string_lossy().into_owned()];
+    studio.scan.collect(&studio.home, input())?;
+    let db = database(&studio.home)?;
+    let deny = "CREATE TRIGGER deny_log BEFORE INSERT ON capture_log
+                BEGIN SELECT RAISE(ABORT,'test log unavailable'); END";
+    let meta = Metadata::default();
+    db.execute_batch(deny)?;
+    assert!(save_test_link(&mut studio, 0).is_err());
+    assert!(studio
+        .record_text("text".into(), "body".into(), false, "剪贴板", &meta)
+        .is_err());
+    for table in ["entries", "revisions", "capture_log"] {
+        let n: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        assert_eq!(n, 0, "{table}");
+    }
+    db.execute_batch("DROP TRIGGER deny_log")?;
+    save_test_link(&mut studio, 0)?;
+    let job = jobs(&db)?.remove(0);
+    assert!(job.undo && job.entry.is_some());
+    fs::write(path.as_path(), "modified version")?;
+    studio.scan.collect(&studio.home, input())?;
+    db.execute_batch(deny)?;
+    assert!(save_test_link(&mut studio, 0).is_err());
+    assert_eq!(jobs(&db)?.len(), 1);
+    assert!(jobs(&db)?[0].undo, "failed update changed the head");
+    db.execute_batch("DROP TRIGGER deny_log")?;
+    save_test_link(&mut studio, 0)?;
+    let history = jobs(&db)?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].entry, job.entry);
+    assert!(history[0].version > job.version && history[0].undo);
+    Ok(())
+}
+
+#[test]
+fn reselect_directory_replaces_its_subtree_and_keeps_siblings() -> Result<()> {
+    let (temp, studio) = capture_studio()?;
+    let dir = temp.path().join("docs");
+    let other = temp.path().join("docs2");
+    fs::create_dir_all(dir.join("nested"))?;
+    fs::create_dir(&other)?;
+    let change = dir.join("nested/a.md");
+    let old = dir.join("b.md");
+    let keep = other.join("c.md");
+    fs::write(&change, "old")?;
+    fs::write(&old, "deleted")?;
+    fs::write(&keep, "unrelated")?;
+    let mut scan = Scan::default();
+    let request = || vec![dir.to_string_lossy().into_owned()];
+    scan.collect(&studio.home, request())?;
+    scan.collect(&studio.home, vec![keep.to_string_lossy().into_owned()])?;
+    fs::write(&change, "new")?;
+    fs::remove_file(&old)?;
+    fs::write(dir.join("d.md"), "additional")?;
+    assert_eq!(
+        scan.collect(&studio.home, request())?,
+        api::Queued::Batch { start: 1 }
+    );
+    assert_eq!(scan.files.len(), 3);
+    assert_eq!(scan.files[0].path, keep);
+    assert!(scan.files.iter().any(|f| f.path == change));
+    for f in &scan.files {
+        f.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reselect_duplicate_keeps_one_candidate_until_persisted() -> Result<()> {
+    let (temp, mut s) = capture_studio()?;
+    let a = temp.path().join("a.unknown");
+    let b = temp.path().join("b.unknown");
+    fs::write(&a, "same")?;
+    fs::write(&b, "same")?;
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    s.scan.collect(&s.home, vec![path(&a), path(&b)])?;
+    for file in [&a, &b] {
+        assert_eq!(
+            s.scan.collect(&s.home, vec![path(file)])?,
+            api::Queued::File(1)
+        );
+        assert!(s.scan.files[0].card.duplicate && !s.scan.files[1].card.duplicate);
+        assert_eq!(s.scan.files[1].path, *file);
+    }
+    save_test_link(&mut s, 1)?;
+    s.scan.collect(&s.home, vec![path(&a)])?;
+    assert!(s
+        .scan
+        .files
+        .iter()
+        .all(|f| f.card.blocked || f.card.duplicate));
+    Ok(())
+}
+
+#[test]
+fn failed_explorer_scan_preserves_request_and_previous_selection() -> Result<()> {
+    let (temp, mut s) = capture_studio()?;
+    let file = temp.path().join("candidate.md");
+    fs::write(&file, "original")?;
+    let input = || vec![file.to_string_lossy().into_owned()];
+    s.scan.collect(&s.home, input())?;
+    let original = s.scan.token;
+    shell::queue(&s.root, input())?;
+    let db = database(&s.home)?;
+    db.execute_batch("ALTER TABLE capture_log RENAME COLUMN done TO unavailable")?;
+    assert!(s.receive_queue().is_err());
+    assert_eq!(s.scan.token, original);
+    assert_eq!(s.scan.files.len(), 1);
+    db.execute_batch("ALTER TABLE capture_log RENAME COLUMN unavailable TO done")?;
+    s.receive_queue()?;
+    assert_ne!(s.scan.token, original);
+    assert_eq!(fs::read_dir(s.root.join("inbox"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn cancelled_explorer_scan_can_resume_without_replacing_the_old_preview() -> Result<()> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        sync::{atomic::AtomicBool, Arc, Mutex},
+    };
+    let (temp, mut s) = capture_studio()?;
+    let old = temp.path().join("old.md");
+    let next = temp.path().join("next.md");
+    fs::write(&old, "previous")?;
+    fs::write(&next, "incoming")?;
+    s.scan
+        .collect(&s.home, vec![old.to_string_lossy().into_owned()])?;
+    let token = s.scan.token;
+    shell::queue(&s.root, vec![next.to_string_lossy().into_owned()])?;
+    // Supply a real request-scoped cancellation token, with a disposable sink.
+    let mut reader =
+        Command::new(PathBuf::from(std::env::var("SystemRoot")?).join("System32/more.com"))
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    let cancelled = {
+        let pipe = Arc::new(Mutex::new(reader.stdin.take().unwrap()));
+        let stop = Arc::new(AtomicBool::new(true));
+        let _request = crate::progress::Guard::start(&pipe, &stop, false);
+        s.receive_queue()
+    };
+    reader.wait()?;
+    assert!(cancelled
+        .err()
+        .is_some_and(|e| e.to_string().contains("已取消")));
+    assert_eq!(s.scan.token, token);
+    assert_eq!(s.scan.files[0].path, old);
+    assert_eq!(shell::pending(&s.root)?.paths.len(), 1);
+    s.receive_queue()?;
+    assert_eq!(s.scan.files[1].path, next);
+    assert!(shell::pending(&s.root)?.paths.is_empty());
+    Ok(())
+}
+
 #[test]
 fn processing_another_file_discards_settings_preview() -> Result<()> {
     let (temp, mut studio) = capture_studio()?;
@@ -365,6 +540,70 @@ fn capture_history_tracks_the_current_review_state() -> Result<()> {
         action: kb::Action::Pause,
     })?;
     assert_eq!(jobs(&db)?[0].state, "已暂停");
+    Ok(())
+}
+
+#[test]
+fn explorer_directory_is_a_batch_even_with_one_or_no_eligible_files() -> Result<()> {
+    use api::Queued;
+    let (temp, studio) = capture_studio()?;
+    let dir = temp.path().join("一个目录");
+    fs::create_dir(&dir)?;
+    let old = temp.path().join("previous.md");
+    fs::write(&old, "earlier")?;
+    let mut scan = Scan::default();
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    assert_eq!(
+        scan.collect(&studio.home, vec![path(&old)])?,
+        Queued::File(0)
+    );
+    let first = scan.token;
+    fs::write(dir.join("skip.key"), "excluded")?;
+    assert_eq!(
+        scan.collect(&studio.home, vec![path(&dir)])?,
+        Queued::Batch { start: 1 }
+    );
+    assert_eq!(scan.files.len(), 1);
+    assert!(!scan.matches(first));
+    fs::write(dir.join("only.md"), "second")?;
+    assert_eq!(
+        scan.collect(&studio.home, vec![path(&dir)])?,
+        Queued::Batch { start: 1 }
+    );
+    assert_eq!(scan.files.len(), 2);
+    let more = temp.path().join("more.md");
+    fs::write(&more, "third")?;
+    assert_eq!(
+        scan.collect(&studio.home, vec![path(&more)])?,
+        Queued::File(2)
+    );
+    let mut scan = Scan::default();
+    assert_eq!(
+        scan.collect(&studio.home, vec![path(&old), path(&more)])?,
+        Queued::Batch { start: 0 }
+    );
+    assert!(jobs(&database(&studio.home)?)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn explorer_reselects_a_skipped_file_without_reusing_its_old_contents() -> Result<()> {
+    let (temp, studio) = capture_studio()?;
+    let path = temp.path().join("retry.md");
+    let selection = || vec![path.to_string_lossy().into_owned()];
+    fs::write(&path, "before")?;
+    let mut scan = Scan::default();
+    scan.collect(&studio.home, selection())?;
+    let token = scan.token;
+    fs::write(&path, "after")?;
+    assert_eq!(
+        scan.collect(&studio.home, selection())?,
+        api::Queued::File(0)
+    );
+    assert!(!scan.matches(token));
+    assert_eq!(scan.files.len(), 1);
+    assert!(!scan.files[0].card.duplicate);
+    scan.files[0].check()?;
     Ok(())
 }
 

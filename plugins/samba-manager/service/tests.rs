@@ -11,6 +11,116 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn download_continues_after_short_nonempty_reads() -> Result<()> {
+    use super::transfer::copy_download;
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    copy_download(
+        &mut out,
+        5,
+        4,
+        |pos, requested| {
+            offsets.push((pos, requested));
+            let bytes = &b"abcde"[pos as usize..];
+            Ok(bytes[..bytes.len().min(2)].to_vec())
+        },
+        |_, _| {},
+    )?;
+    assert_eq!(offsets, [(0, 4), (2, 3), (4, 1)]);
+    assert_eq!(out, b"abcde");
+    assert!(copy_download(&mut out, 1, 4, |_, _| Ok(vec![1, 2]), |_, _| {}).is_err());
+    assert_eq!(out, b"abcde");
+    Ok(())
+}
+
+#[test]
+fn download_checks_open_length_before_publication() -> Result<()> {
+    use super::transfer::TransferManager;
+    use std::fs;
+    let share = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    let file = share.path().join("sample.txt");
+    let existing = dest.path().join("sample.txt");
+    fs::write(&existing, b"existing")?;
+    fs::write(&file, vec![65; 262144])?;
+    let server = MockSmbServer::start_with_read_delay(
+        share.path().into(),
+        MockSmbPolicy::default(),
+        Duration::from_millis(300),
+    )?;
+    let cfg = dj_smb2::SmbConfig {
+        host: "127.0.0.1".into(),
+        port: server.port,
+        share: "share".into(),
+        username: "tester".into(),
+        password: "secret".into(),
+        ..Default::default()
+    };
+    let manager = TransferManager::new();
+    let start = || {
+        manager.start_download(
+            "test".into(),
+            cfg.clone(),
+            "sample.txt".into(),
+            None,
+            dest.path().to_path_buf(),
+        )
+    };
+    let wait_part = || -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !fs::read_dir(dest.path())?
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|e| e == "part"))
+        {
+            anyhow::ensure!(Instant::now() < deadline, "missing .part file");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    let wait_end = || -> Result<dj_studio::samba::TransferTask> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let task = manager.list().remove(0);
+            if task.status != TransferStatus::Transferring {
+                return Ok(task);
+            }
+            anyhow::ensure!(Instant::now() < deadline, "download timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    start()?;
+    wait_part()?;
+    fs::File::options().write(true).open(&file)?.set_len(37)?;
+    let failed = wait_end()?;
+    assert_eq!(failed.status, TransferStatus::Failed, "{failed:?}");
+    assert_eq!((failed.transferred_bytes, failed.total_bytes), (37, 262144));
+    assert!(failed.progress < 100 && failed.error.unwrap().contains("变化"));
+    assert_eq!(fs::read_dir(dest.path())?.count(), 1);
+    assert_eq!(fs::read(&existing)?, b"existing");
+
+    start()?;
+    let retry = wait_end()?;
+    assert_eq!(retry.status, TransferStatus::Completed);
+    assert_eq!(fs::read(retry.local_path)?, vec![65; 37]);
+    fs::write(&file, [])?;
+    start()?;
+    let empty = wait_end()?;
+    assert_eq!(empty.status, TransferStatus::Completed);
+    assert_eq!(empty.progress, 100);
+    assert_eq!(fs::metadata(empty.local_path)?.len(), 0);
+
+    fs::write(&file, b"cancel")?;
+    let task = start()?;
+    wait_part()?;
+    manager.cancel(&task.id)?;
+    manager.shutdown();
+    assert_eq!(wait_end()?.status, TransferStatus::Cancelled);
+    assert_eq!(fs::read_dir(dest.path())?.count(), 3);
+    assert_eq!(fs::read(&existing)?, b"existing");
+    Ok(())
+}
+
 fn make_sample_png() -> Vec<u8> {
     let mut buf = Vec::new();
     let pixels = vec![120u8; 32 * 32 * 3];

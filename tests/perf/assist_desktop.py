@@ -12,11 +12,67 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from assist282 import fixture_config
-from run import B, H, demo, expect, fn, u, w, wait, waitproc
-from tabs import box, capture, children, parent, pid, ping, point, shot, showing, type_in
+from run import B, H, P, demo, expect, fn, k, u, w, wait, waitproc
+from tabs import (
+    box,
+    capture,
+    children,
+    parent,
+    pid,
+    ping,
+    point,
+    shot,
+    showing,
+    type_in,
+)
 
 TITLE = "豆角 · 远程桌面"
 get_rect = fn(u, "GetWindowRect", B, H, c.POINTER(w.RECT))
+
+
+def sample_motion(view):
+    """Observe a changing fixture pixel in the viewer, not a controller counter.
+
+    PrintWindow sampling itself takes time. Missed presentations make this a
+    lower bound on visible updates rather than an FPS or latency guarantee.
+    """
+    width, height = box(view)
+    assert (width, height) == (1136, 739)
+    g = c.WinDLL("gdi32")
+    src = expect(fn(u, "GetDC", H, H)(view))
+    dc = expect(fn(g, "CreateCompatibleDC", H, H)(src))
+    bmp = expect(
+        fn(g, "CreateCompatibleBitmap", H, H, c.c_int, c.c_int)(src, width, height)
+    )
+    select = fn(g, "SelectObject", H, H, H)
+    old = select(dc, bmp)
+    paint = fn(u, "PrintWindow", B, H, H, w.UINT)
+    pixel = fn(g, "GetPixel", w.DWORD, H, c.c_int, c.c_int)
+    samples = changes = 0
+    last = None
+    start = time.perf_counter()
+    try:
+        while time.perf_counter() - start < 3:
+            expect(paint(view, dc, 3))
+            rgb = pixel(dc, 137, 174)
+            assert rgb != 0xFFFFFFFF
+            gray = rgb & 255
+            if last is not None and abs(gray - last) >= 4:
+                changes += 1
+            last = gray
+            samples += 1
+            time.sleep(0.002)
+        elapsed = time.perf_counter() - start
+        print(
+            f"Viewer patch changed {changes} times in {elapsed:.3f}s, {samples} samples",
+            flush=True,
+        )
+        assert changes > 12, "static or stalled video"
+    finally:
+        select(dc, old)
+        fn(g, "DeleteObject", B, H)(bmp)
+        fn(g, "DeleteDC", B, H)(dc)
+        fn(u, "ReleaseDC", c.c_int, H, H)(view, src)
 
 
 def scenario(start, job, root, profile, win, core, screens):
@@ -26,7 +82,16 @@ def scenario(start, job, root, profile, win, core, screens):
     resize = fn(u, "SetWindowPos", B, H, H, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
     expect(resize(main, 0, 0, 0, 1360, 830, 0x14))
     if opt.upgrade:
-        assert waitproc(start("--upgrade", str(opt.upgrade)).hp, 60000) == 0
+        upgrade = start("--upgrade", str(opt.upgrade))
+        assert waitproc(upgrade.hp, 60000) == 0
+        code = w.DWORD()
+        expect(fn(k, "GetExitCodeProcess", B, H, P)(upgrade.hp, c.byref(code)))
+        assert code.value == 0, code.value
+        version = json.loads((root / "native-v1/apps.json").read_bytes())[
+            "remote-assist"
+        ]["current"]["version"]
+        assert opt.upgrade.stem == "remote-assist-" + version
+        print("Verified signed plugin", version, flush=True)
         expect(u.PostMessageW(main, 0x111, 7, 0))
         time.sleep(0.8)
 
@@ -70,6 +135,17 @@ def scenario(start, job, root, profile, win, core, screens):
         if gray is not None:
             return all(abs(n - gray) <= 2 for n in (r, g, b))
         return all(105 <= n <= 135 for n in (r, g, b))
+
+    def cleared_image(h):
+        im = capture(h)
+        if not im:
+            return False
+        # Both interior tiles must be gone. Failed screenshots and the
+        # centered waiting label are not evidence of a successful clear.
+        for x in (im.width // 4, im.width * 3 // 4):
+            if all(105 <= n <= 135 for n in im.getpixel((x, im.height // 2))[:3]):
+                return False
+        return True
 
     def toolbar_hidden(h):
         # The synthetic top left tile is teal. The floating toolbar covers
@@ -128,6 +204,18 @@ def scenario(start, job, root, profile, win, core, screens):
             wait(pane, "viewer", 40)
             view = pane()
             time.sleep(0.9)
+            if opt.codec:
+                point(view, 303, 259)
+                time.sleep(0.5)
+                # Drive the signed plugin's actual preferences from a fresh profile.
+                point(view, {"H264": 379, "H265": 476, "Jpeg": 575}[opt.codec], 601)
+                time.sleep(0.4)
+                if opt.codec != "Jpeg":
+                    point(view, {30: 505, 45: 550, 60: 598}[opt.fps], 567)
+                    time.sleep(0.4)
+                shot(view, "settings")
+                point(view, 303, 259)
+                time.sleep(0.4)
             im = capture(view)
             ink = [
                 (x, y)
@@ -163,12 +251,24 @@ def scenario(start, job, root, profile, win, core, screens):
                 if proc.poll() is not None:
                     print(proc.communicate()[0].decode(errors="replace"), flush=True)
                 raise
+            if opt.codec:
+                time.sleep(1.65)
             shot(view, "viewer")
             print("Signed plugin received synthetic video", box(view), flush=True)
+            hardware = opt.codec in ("H264", "H265") and not opt.legacy_peer
+            if hardware:
+                sample_motion(view)
             if not opt.baseline:
                 point(view, 305, 22)
                 time.sleep(0.65)
                 shot(view, "quality")
+                if hardware and opt.fps == 60:
+                    point(view, 861, 348)
+                    time.sleep(0.85)
+                    shot(view, "45fps")
+                    point(view, 908, 348)
+                    time.sleep(0.85)
+                    shot(view, "60fps")
                 for x, gray, name in ((1036, 108, "2K"), (1077, 132, "4K")):
                     switch_tier(view, x, 226, gray, name)
                 point(view, 305, 22)
@@ -215,7 +315,17 @@ def scenario(start, job, root, profile, win, core, screens):
                 point(view, 300, 22)
                 time.sleep(0.3)
                 point(view, 135, 21)
-                verify_full(132)
+                h = verify_full(132)
+                if opt.fallback:
+                    (base / "fallback").touch()
+                    wait(lambda: full() == h and cleared_image(h), "clear old video", 8)
+                    time.sleep(0.4)
+                    assert full() == h and cleared_image(h), "stale video returned"
+                    shot(h, "waiting-for-jpeg")
+                    (base / "resume").touch()
+                    assert verify_full(132) == h, "fallback replaced the session window"
+                    shot(h, "restored-jpeg")
+                    print("PASS delayed JPEG fallback in the same window", flush=True)
                 (base / "finish").touch()
                 wait(
                     lambda: not full() and pane() == view,
@@ -230,10 +340,42 @@ def scenario(start, job, root, profile, win, core, screens):
             print(result, flush=True)
             assert proc.returncode == 0
             if not opt.baseline:
+                rate = (
+                    30
+                    if not opt.codec or opt.legacy_peer or opt.codec == "Jpeg"
+                    else opt.fps
+                )
+                if hardware and opt.fps == 60:
+                    assert "accepted fps 45 tier 2" in result, result
                 for tier in (2, 3, 4):
-                    assert f"accepted fps 30 tier {tier}" in result
-            expect(u.PostMessageW(view, 0x10, 0, 0))
-            wait(lambda: not u.IsWindow(view), "close the viewer before cleanup", 12)
+                    assert f"accepted fps {rate} tier {tier}" in result, result
+                if opt.codec and not opt.legacy_peer:
+                    expected = {
+                        "H264": "Some(Avc)",
+                        "H265": "Some(Hevc)",
+                        "Jpeg": "None",
+                    }[opt.codec]
+                    assert "codec " + expected in result, result
+                    if opt.fallback:
+                        assert result.count("codec None") == 1, result
+                    elif opt.codec != "Jpeg":
+                        assert "codec None" not in result, result
+            # Closing the HWND precedes exit of the independent GPUI process.
+            # Let it finish so the subsequent tray exit cannot race its cleanup.
+            window_process = expect(
+                fn(k, "OpenProcess", H, w.DWORD, B, w.DWORD)(0x100000, False, pid(view))
+            )
+            try:
+                expect(u.PostMessageW(view, 0x10, 0, 0))
+                wait(
+                    lambda: not u.IsWindow(view), "close the viewer before cleanup", 12
+                )
+                assert waitproc(window_process, 12000) == 0, (
+                    "viewer process still running"
+                )
+                ping(main)
+            finally:
+                fn(k, "CloseHandle", B, H)(window_process)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -247,7 +389,21 @@ if __name__ == "__main__":
     parser.add_argument("--screens", required=True, type=Path)
     parser.add_argument("--upgrade", type=Path)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--codec", choices=("H264", "H265", "Jpeg"))
+    parser.add_argument("--fps", type=int, choices=(30, 45, 60), default=60)
+    parser.add_argument(
+        "--legacy-peer",
+        action="store_true",
+        help="Use a previous release's fixture executable",
+    )
+    parser.add_argument(
+        "--fallback", action="store_true", help="Delay JPEG after hardware fallback"
+    )
     opt = parser.parse_args()
+    if opt.fallback and (
+        opt.legacy_peer or opt.baseline or opt.codec not in ("H264", "H265")
+    ):
+        parser.error("--fallback requires a current H264 or H265 fixture")
     opt.fixture = opt.fixture.resolve(strict=True)
     if opt.upgrade:
         opt.upgrade = opt.upgrade.resolve(strict=True)

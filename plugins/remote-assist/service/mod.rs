@@ -2,7 +2,8 @@
 //! until a local action. Each lifecycle owns its own queues and grants.
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use dj_studio::assist::{Device, Input, Op, Transfer, View};
+use dj_assist_video::Codec;
+use dj_studio::assist::{Device, Input, Op, Transfer, VideoMode, View};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -11,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod account;
+mod desktop;
 mod h264;
 mod input;
 mod lease;
@@ -23,9 +25,11 @@ mod rtc;
 mod screen;
 mod session;
 mod stream;
+mod surface;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod video_rtc;
 mod wire;
 use account::{field, permission, Config};
 use lease::{AccountResult, Lease};
@@ -46,7 +50,7 @@ fn pairing() -> String {
 }
 const VERSION: &str = "dj2-channel-1";
 fn rates(fps: u8, q: u8) -> bool {
-    matches!(fps, 5 | 10 | 15 | 24 | 30) && q <= 4
+    matches!(fps, 5 | 10 | 15 | 24 | 30 | 45 | 60) && q <= 4
 }
 
 pub(crate) struct Service {
@@ -61,6 +65,8 @@ pub(crate) struct Service {
     visible: Option<Instant>,
     answered: bool,
     extended: bool,
+    video: Option<Codec>,
+    adaptation: desktop::Rate,
     mobile: mobile::State,
     // A late UI reply must never match a reused session id.
     recent: std::collections::VecDeque<(String, Instant)>,
@@ -78,7 +84,9 @@ impl Service {
         ensure!(
             account::normalize(&cfg.url)? == cfg.url
                 && cfg.quality <= 2
-                && rates(cfg.fps, cfg.preferred_quality()),
+                && cfg.fps <= 30
+                && rates(cfg.fps, cfg.quality)
+                && rates(cfg.preferred_fps(), cfg.preferred_quality()),
             "本地协助配置无效"
         );
         let view = View {
@@ -87,7 +95,8 @@ impl Service {
             device: account::pretty(&cfg.id()),
             status: "离线 · 点击上线后才接受请求".into(),
             folder: cfg.folder.clone(),
-            fps: cfg.fps,
+            fps: cfg.initial_fps(),
+            codec: cfg.codec,
             quality: cfg.preferred_quality(),
             fast: cfg.fast,
             relay: cfg.relay,
@@ -105,6 +114,8 @@ impl Service {
             visible: None,
             answered: false,
             extended: false,
+            video: None,
+            adaptation: Default::default(),
             mobile: Default::default(),
             recent: Default::default(),
             camera: None,
@@ -184,7 +195,11 @@ impl Service {
         v.images = false;
         v.text = false;
         v.sync.clear();
-        v.fps = self.cfg.fps;
+        v.fps = self.cfg.initial_fps();
+        v.media.clear();
+        v.stream_id = 0;
+        self.video = None;
+        self.adaptation = Default::default();
         v.quality = self.cfg.preferred_quality();
         v.fast = self.cfg.fast;
         v.width = 0;
@@ -350,25 +365,34 @@ impl Service {
             }
             Op::Visible(sid) => self.heartbeat(&sid)?,
             Op::Disconnect => self.stop("本次协助已结束"),
+            Op::Codec(mode) => {
+                ensure!(self.view.session.is_empty(), "请在连接前选择编码");
+                self.cfg.codec = mode;
+                self.save()?;
+                self.view.codec = mode;
+                self.view.fps = self.cfg.initial_fps();
+            }
             Op::Quality {
                 fps,
                 quality,
                 fast,
                 relay,
             } => {
-                ensure!(rates(fps, quality), "无效画质或帧率");
-                self.cfg.fps = fps;
+                let effective = fps.unwrap_or(self.view.fps);
+                ensure!(rates(effective, quality), "无效画质或帧率");
+                if let Some(fps) = fps {
+                    self.cfg.fps = fps.min(30);
+                    self.cfg.desktop_fps = Some(fps);
+                }
                 self.cfg.quality = quality.min(2);
                 self.cfg.desktop_quality = Some(quality);
                 self.cfg.fast = fast;
                 self.cfg.relay = relay;
                 self.save()?;
-                self.view.fps = fps;
-                self.view.quality = self.session_quality(quality);
-                self.view.fast = fast;
+                self.stream_quality(effective, quality, fast);
                 self.view.relay = relay;
                 if self.view.phase == "connected" && !self.view.mobile {
-                    self.control(Control::Quality(fps, self.view.quality, fast))?
+                    self.control(Control::Quality(self.view.fps, self.view.quality, fast))?
                 }
             }
             Op::OpenFolder => {
@@ -381,11 +405,18 @@ impl Service {
                     .arg(dir)
                     .spawn()?;
             }
-            Op::Events { session, events } => {
+            Op::Events {
+                session,
+                stream_id,
+                events,
+            } => {
                 ensure!(
                     self.active_control()
                         && !self.view.sharing
                         && session == self.view.session
+                        && stream_id == self.view.stream_id
+                        && (!self.video_expired() && self.view.width != 0 && self.view.height != 0
+                            || matches!(events.as_slice(), [Input::Release]))
                         && events.len() <= 64,
                     "当前没有控制权限"
                 );

@@ -8,7 +8,37 @@ pub(super) const VERSION: &str = include_str!("../../release-version.txt");
 
 impl Host {
     pub(super) fn is_online(&self) -> bool {
-        self.base.join("plugins.json").is_file() || self.base.join("plugins.sig").is_file()
+        matches!(self.distribution, dj_native::Distribution::Online)
+    }
+
+    pub(super) fn bundles(&self, complete: bool) -> Result<Vec<(App, PathBuf)>> {
+        use dj_native::Distribution;
+        let names = match &self.distribution {
+            Distribution::Standalone => return self.store.available(&self.catalog()),
+            Distribution::Online => return Ok(Vec::new()),
+            Distribution::Offline(names) => names,
+        };
+        // A previous installation may have left other, independently signed
+        // versions next to this release. Never pick those as bundled updates.
+        let mut packages = Vec::new();
+        for name in names {
+            ensure!(
+                Path::new(name)
+                    .file_name()
+                    .is_some_and(|f| f == name.as_str()),
+                "发行清单中的插件文件名无效"
+            );
+            let path = self.catalog().join(name);
+            match self.store.inspect(&path) {
+                Ok(app) if *name == format!("{}-{}.djn", app.id, app.version) => {
+                    packages.push((app, path));
+                }
+                _ if complete => bail!("离线发行包中的插件缺失或签名无效"),
+                _ => {}
+            }
+        }
+        packages.sort_by_key(|(app, _)| app.order);
+        Ok(packages)
     }
 
     pub(super) fn offers(&self) -> Result<Option<Catalog>> {
@@ -18,8 +48,6 @@ impl Host {
     pub(super) fn check_seed(&self) -> Result<()> {
         let key = public_key()?;
         // The mode is authenticated by the host release and the seed by the plugin publisher.
-        let _index = dj_native::release_file(&self.base, "plugins.json", &key)?;
-        let _sig = dj_native::release_file(&self.base, "plugins.sig", &key)?;
         let _services = dj_native::release_file(&self.base, "dj-services.exe", &key)?;
         let _host = dj_native::release_file(&self.base, "dj-core.exe", &key)?;
         let seed = catalog::seed(&self.base, &key)?.context("没有随包插件目录")?;
@@ -101,7 +129,8 @@ impl Host {
         if let Some(slot) = self.store.list()?.get(id) {
             ensure!(
                 semver::Version::parse(&slot.current.version)?
-                    < semver::Version::parse(&offer.app.version)?,
+                    < semver::Version::parse(&offer.app.version)?
+                    || (slot.current == offer.app && self.store.needs_repair(&slot.current)?),
                 "已安装相同或更新版本"
             );
         }

@@ -13,6 +13,8 @@ mod lobby;
 mod projection;
 mod session;
 mod sidebar;
+#[path = "../surface.rs"]
+mod surface;
 mod windows;
 
 pub(crate) struct Panel {
@@ -24,6 +26,7 @@ pub(crate) struct Panel {
     control: bool,
     display: String,
     session: String,
+    stream_id: u64,
     account: Option<AnyWindowHandle>,
     opening: bool,
     preferences: bool,
@@ -78,6 +81,7 @@ impl Panel {
             control: false,
             display: String::new(),
             session: String::new(),
+            stream_id: 0,
             account: None,
             opening: false,
             preferences: false,
@@ -220,10 +224,12 @@ impl Desktop {
         if !p.events.is_empty()
             && !p.closing
             && p.session == self.desk.assist.session
+            && p.stream_id == self.desk.assist.stream_id
             && role(&self.desk.assist) == access::Role::Controlling
         {
             let op = A::Events {
                 session: p.session.clone(),
+                stream_id: p.stream_id,
                 events: std::mem::take(&mut p.events),
             };
             self.assist_dispatch(op, cx);
@@ -241,26 +247,31 @@ impl Desktop {
                 .update(cx, |i, cx| i.set_value(v.address.clone(), w, cx));
             p.initialized = true;
         }
-        if p.session != v.session {
-            p.options = false;
-            p.incoming = None;
-            p.session = v.session.clone();
-            p.closing = false;
+        if p.session != v.session || p.stream_id != v.stream_id {
+            // The controller releases held input on fallback. Never replay
+            // an old local event or decode on the replacement stream.
+            p.stream_id = v.stream_id;
             p.events.clear();
-            p.actions.clear();
             p.modifiers = [false; 3];
             p.buttons = [false; 3];
             p.armed = false;
-            p.pane = 0;
-            p.pending_file.clear();
-            p.display.clear();
-            p.chat.update(cx, |i, cx| i.set_value(String::new(), w, cx));
-            p.code.update(cx, |i, cx| i.set_value(String::new(), w, cx));
             if let Some(old) = p.image.take() {
                 cx.drop_image(old, Some(w))
             }
             p.latest = None;
             p.decode_error = false;
+        }
+        if p.session != v.session {
+            p.options = false;
+            p.incoming = None;
+            p.session = v.session.clone();
+            p.closing = false;
+            p.actions.clear();
+            p.pane = 0;
+            p.pending_file.clear();
+            p.display.clear();
+            p.chat.update(cx, |i, cx| i.set_value(String::new(), w, cx));
+            p.code.update(cx, |i, cx| i.set_value(String::new(), w, cx));
             p.full = false;
             p.projection = None;
             p.full_generation = p.full_generation.wrapping_add(1);
@@ -339,12 +350,16 @@ impl Desktop {
                         let ms = if viewer(v) && v.fast {
                             // Receive independently of the camera period. An outstanding
                             // refresh is never queued a second time.
-                            16
+                            if v.fps > 30 {
+                                8
+                            } else {
+                                16
+                            }
                         } else if sharing(v) && !v.mobile && connected(v) {
                             // The controller pumps the desktop stream independently.
                             100
                         } else if viewer(v) || sharing(v) {
-                            1000 / v.fps.clamp(5, 30) as u64
+                            1000 / v.fps.clamp(5, 60) as u64
                         } else {
                             300
                         };

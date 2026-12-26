@@ -2,7 +2,7 @@
   "api": 3,
   "id": "video-downloader",
   "title": "视频下载器",
-  "version": "2.10.1",
+  "version": "2.10.2",
   "summary": "解析抖音作品、合集、专题与创作者主页，以及 B 站单视频与多 P 选集，支持清晰度选择、FFmpeg 音视频混流与任务进度。",
   "order": 6,
   "background": false,

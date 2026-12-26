@@ -1,7 +1,7 @@
 [workspace]
 exclude=["native"]
 resolver = "2"
-members = ["crates/visual","crates/profile","runtime/gpui","runtime/protocol","runtime/ui","plugins/panel","plugins/runtime-window", "crates/contract", "crates/catalog", "crates/supervisor", "crates/plugin-sdk", "plugins/runtime-service", "tools/xtask","plugins/dev-toys","plugins/dev-toys/engine","plugins/documents","crates/studio","crates/markdown","crates/workspace","crates/workspace/model","crates/knowledge","crates/knowledge/model","crates/embeddings","crates/video-downloader","crates/smb2","crates/album-models","crates/time-album"]
+members = ["crates/visual","crates/profile","runtime/gpui","runtime/protocol","runtime/ui","plugins/panel","plugins/runtime-window", "crates/contract", "crates/catalog", "crates/supervisor", "crates/plugin-sdk", "plugins/runtime-service", "tools/xtask","plugins/dev-toys","plugins/dev-toys/engine","plugins/documents","crates/studio","crates/markdown","crates/workspace","crates/workspace/model","crates/knowledge","crates/knowledge/model","crates/embeddings","crates/video-downloader","crates/smb2","crates/album-models","crates/time-album","plugins/remote-assist/media"]
 
 [workspace.dependencies]
 dj-visual = {path="crates/visual"}

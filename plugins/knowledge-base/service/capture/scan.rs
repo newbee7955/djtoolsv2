@@ -34,6 +34,7 @@ pub(in crate::studio) struct Scan {
     pub(super) skipped: usize,
     pub(super) preview: Option<preview::Trial>,
 }
+#[derive(Clone)]
 pub(super) struct Entry {
     pub path: PathBuf,
     pub card: Candidate,
@@ -83,17 +84,82 @@ impl Scan {
     pub(in crate::studio) fn matches(&self, token: u64) -> bool {
         token != 0 && token == self.token
     }
-    pub(super) fn collect(&mut self, home: &Path, paths: Vec<String>) -> Result<()> {
+    pub(super) fn collect(&mut self, home: &Path, paths: Vec<String>) -> Result<api::Queued> {
+        let (next, selection) = self.prepare(home, paths)?;
+        *self = next;
+        Ok(selection)
+    }
+    // Keep the active token, trial and candidates intact until discovery and
+    // duplicate lookup have both succeeded. Never clone a trial or its grants.
+    pub(super) fn prepare(&self, home: &Path, paths: Vec<String>) -> Result<(Self, api::Queued)> {
+        crate::progress::check()?;
         let db = database(home)?;
+        let mut next = Self::default();
+        if self
+            .files
+            .iter()
+            .any(|e| !e.card.blocked && !e.card.duplicate)
+        {
+            // Match path components, so retrying "docs" never removes "docs2".
+            let roots = paths
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(p.to_lowercase()))
+                .collect::<Vec<_>>();
+            next.files.extend(
+                self.files
+                    .iter()
+                    .filter(|e| {
+                        let path = PathBuf::from(e.path.to_string_lossy().to_lowercase());
+                        !roots.iter().any(|root| path.starts_with(root))
+                    })
+                    .cloned(),
+            );
+        }
+        ensure!(
+            next.files.len() + paths.len() <= 200 || next.files.is_empty(),
+            "预览最多保留 200 个文件，请处理或清空已有预览后重试"
+        );
+        let start = next.files.len();
+        let selection = next.discover(home, paths)?;
+        // A pending duplicate cannot claim a hash ahead of the file the user
+        // just chose. Persisted receipts still take precedence over every row.
+        let mut hashes = HashSet::new();
+        let mut stored = db.prepare(
+            "SELECT EXISTS(SELECT 1 FROM capture_log l JOIN entries e
+            ON e.id=l.entry WHERE l.hash=? AND NOT e.trashed AND l.done=1)",
+        )?;
+        let (previous, current) = next.files.split_at_mut(start);
+        for e in current
+            .iter_mut()
+            .chain(previous)
+            .filter(|e| !e.card.blocked)
+        {
+            crate::progress::check()?;
+            let duplicate = !hashes.insert(e.hash.clone())
+                || stored.query_row([&e.hash], |r| r.get::<_, bool>(0))?;
+            e.card.duplicate = duplicate;
+            e.card.status = if duplicate {
+                "重复内容"
+            } else if e.link_only {
+                "超限或不支持解析 · 仅保留引用"
+            } else if e.card.image {
+                "图片 · 本地 OCR"
+            } else {
+                "可收录"
+            }
+            .into();
+        }
+        crate::progress::check()?;
+        Ok((next, selection))
+    }
+    fn discover(&mut self, home: &Path, paths: Vec<String>) -> Result<api::Queued> {
+        let start = self.files.len();
+        let mut single_file = paths.len() == 1;
         let mut seen = self
             .files
             .iter()
             .map(|x| x.path.to_string_lossy().to_lowercase())
-            .collect::<HashSet<_>>();
-        let mut hashes = self
-            .files
-            .iter()
-            .map(|x| x.hash.clone())
             .collect::<HashSet<_>>();
         let mut queue = VecDeque::from(paths.into_iter().map(PathBuf::from).collect::<Vec<_>>());
         let mut walked = 0;
@@ -137,6 +203,8 @@ impl Scan {
                 continue;
             }
             if meta.is_dir() {
+                // Even a directory with just one eligible child is a batch.
+                single_file = false;
                 let name = p
                     .file_name()
                     .unwrap_or_default()
@@ -211,23 +279,15 @@ impl Scan {
                 };
                 hash
             };
-            let duplicate=!blocked&&(!hashes.insert(hash.clone())||db.query_row("SELECT EXISTS(SELECT 1 FROM capture_log l JOIN entries e ON e.id=l.entry WHERE l.hash=? AND NOT e.trashed AND l.done=1)",[&hash],|r|r.get::<_,bool>(0))?);
-            let status = if blocked {
-                "空文件"
-            } else if link_only {
-                "超限或不支持解析 · 仅保留引用"
-            } else if duplicate {
-                "重复内容"
-            } else if image(&ext) {
-                "图片 · 本地 OCR"
-            } else {
-                "可收录"
-            };
             let card = Candidate {
                 name: p.to_string_lossy().into(),
                 size: meta.len(),
-                status: status.into(),
-                duplicate,
+                status: if blocked {
+                    "空文件".into()
+                } else {
+                    String::new()
+                },
+                duplicate: false,
                 image: !link_only && image(&ext),
                 blocked,
             };
@@ -240,8 +300,10 @@ impl Scan {
                 hash,
             })
         }
-        self.preview = None;
-        self.token = rand::random::<u64>() | 1;
-        Ok(())
+        Ok(if single_file && self.files.len() == start + 1 {
+            api::Queued::File(start)
+        } else {
+            api::Queued::Batch { start }
+        })
     }
 }

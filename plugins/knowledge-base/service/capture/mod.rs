@@ -23,6 +23,41 @@ mod tests;
 use crate::{shell, tray, vault};
 use dj_studio::capture::{self as api, Job, Metadata, Prefs, View};
 
+struct Receipt {
+    job: i64,
+    entry: Option<i64>,
+    version: i64,
+    status: String,
+    undo: bool,
+}
+
+fn log_capture(
+    db: &Connection,
+    entry: Option<i64>,
+    title: &str,
+    file: Option<&scan::Entry>,
+    status: String,
+    undo: bool,
+) -> Result<Receipt> {
+    let (hash, path) = file
+        .map(|e| (e.hash.as_str(), e.card.name.as_str()))
+        .unwrap_or_default();
+    let (job, version) = db.query_row(
+        "INSERT INTO capture_log(entry,version,title,hash,path,state,done,undo)
+         VALUES(?1,coalesce((SELECT head FROM entries WHERE id=?1),0),?2,?3,?4,?5,?6,?7)
+         RETURNING id,version",
+        params![entry, title, hash, path, status, entry.is_some(), undo],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Receipt {
+        job,
+        entry,
+        version,
+        status,
+        undo,
+    })
+}
+
 fn apply_metadata(draft: &mut kb::Draft, meta: &Metadata) -> Result<()> {
     let category = meta.category.trim();
     ensure!(
@@ -257,7 +292,12 @@ pub(super) fn archive(home: &Path, hash: &str, ext: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 impl Studio {
-    pub(super) fn cap_view(&self, notice: String, switched: bool) -> Result<Update> {
+    pub(super) fn cap_view(
+        &self,
+        notice: String,
+        switched: bool,
+        queued: Option<api::Queued>,
+    ) -> Result<Update> {
         // Trials must not initialize or repair tables, even while refreshing the UI.
         let db = if self.scan.preview.is_some() {
             Connection::open_with_flags(
@@ -316,7 +356,7 @@ impl Studio {
             vectors:self.kb.vector_count(&self.ai.view().embedding_id()).unwrap_or_default(),
             templates,
             policies:processing::list(&db)?,preview:self.scan.preview.as_ref().map(|t|t.view.clone()),
-            jobs:history,files,token:self.scan.token,skipped:self.scan.skipped,notice,switched
+            jobs:history,files,queued,token:self.scan.token,skipped:self.scan.skipped,notice,switched
         })))
     }
     fn read_document(
@@ -327,7 +367,7 @@ impl Studio {
         destination: Option<(String, bool)>,
         meta: &Metadata,
         trial: Option<(&preview::Trial, bool)>,
-    ) -> Result<Option<(Option<i64>, String, bool)>> {
+    ) -> Result<Option<Receipt>> {
         let e = self.scan.files.get(index).context("文件没有预览")?;
         ensure!(!e.card.blocked, "文件不可收录");
         let p = prefs(&self.root)?;
@@ -512,43 +552,50 @@ impl Studio {
         } else if recipe == Recipe::Document {
             info.segments = parsed.segments
         }
-        let result = self
-            .kb
-            .sync_with_info(&source, vec![(draft, info)])?
-            .sync
-            .context("收录结果缺失")?;
-        let db = database(&self.home)?;
-        let id: Option<i64> = db
-            .query_row(
-                "SELECT id FROM entries WHERE source_key=?",
-                [format!("{source}\n{reference}").to_lowercase()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let undo = result.added + result.updated > 0;
-        let mut status = if result.skipped > 0 {
-            "已跳过重复或手动修改"
-        } else if result.unchanged > 0 {
-            "无变化"
-        } else if reference_only {
-            "仅链接 · 待审核"
-        } else if copied {
-            "已归档 · 待审核"
-        } else if archive_pref {
-            "超过归档阈值 · 引用待审"
-        } else {
-            "引用待审"
-        }
-        .to_owned();
-        if id.is_some()
-            && result.skipped == 0
+        let (mut receipt, skipped) =
+            self.kb
+                .ingest_with_receipt(Some(&source), draft, info, |db, view| {
+                    let result = view.sync.context("收录结果缺失")?;
+                    let id: Option<i64> = db
+                        .query_row(
+                            "SELECT id FROM entries WHERE source_key=?",
+                            [format!("{source}\n{reference}").to_lowercase()],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let undo = result.added + result.updated > 0;
+                    let status = if result.skipped > 0 {
+                        "已跳过重复或手动修改"
+                    } else if result.unchanged > 0 {
+                        "无变化"
+                    } else if reference_only {
+                        "仅链接 · 待审核"
+                    } else if copied {
+                        "已归档 · 待审核"
+                    } else if archive_pref {
+                        "超过归档阈值 · 引用待审"
+                    } else {
+                        "引用待审"
+                    }
+                    .to_owned();
+                    crate::progress::check()?;
+                    let receipt =
+                        log_capture(db, id, &clean_title(&e.card.name), Some(e), status, undo)?;
+                    Ok((receipt, result.skipped > 0))
+                })?;
+        if receipt.entry.is_some()
+            && !skipped
             && self
                 .track_sources(&[(source, reference, e.path.clone())])
                 .is_err()
         {
-            status.push_str(" · 来源追踪失败")
+            receipt.status.push_str(" · 来源追踪失败");
+            let _ = db.execute(
+                "UPDATE capture_log SET state=? WHERE id=?",
+                params![receipt.status, receipt.job],
+            );
         }
-        Ok(Some((id, status, undo)))
+        Ok(Some(receipt))
     }
     fn process(
         &mut self,
@@ -605,36 +652,40 @@ impl Studio {
         &mut self,
         index: usize,
         meta: &Metadata,
-        outcome: Result<(Option<i64>, String, bool)>,
+        outcome: Result<Receipt>,
     ) -> Result<String> {
-        let (entry, mut status, undo) = match outcome {
+        let mut receipt = match outcome {
             Ok(item) => item,
-            Err(e) => (
-                None,
-                format!(
+            Err(err) => {
+                crate::progress::check()?;
+                let e = self.scan.files.get(index).context("记录不存在")?;
+                let status = format!(
                     "失败 · {}",
-                    e.to_string().chars().take(134).collect::<String>()
-                ),
-                false,
-            ),
+                    err.to_string().chars().take(134).collect::<String>()
+                );
+                log_capture(
+                    &database(&self.home)?,
+                    None,
+                    &clean_title(&e.card.name),
+                    Some(e),
+                    status,
+                    false,
+                )?
+            }
         };
-        if let Some(id) = entry.filter(|_| undo) {
-            status.push_str(self.classify_capture(id, meta));
-        }
+        self.classify_capture(&mut receipt, meta);
         let e = self.scan.files.get_mut(index).context("记录不存在")?;
-        let db = database(&self.home)?;
-        db.execute("INSERT INTO capture_log(entry,version,title,hash,path,state,done,undo) VALUES(?1,coalesce((SELECT head FROM entries WHERE id=?1),0),?2,?3,?4,?5,?6,?7)",
-            params![entry,clean_title(&e.card.name),e.hash,e.card.name,status,entry.is_some(),undo])?;
-        e.job = Some(db.last_insert_rowid());
-        e.card.status = status.clone();
+        e.job = Some(receipt.job);
+        e.card.status = receipt.status.clone();
         e.card.blocked = true;
-        Ok(status)
+        Ok(receipt.status)
     }
     // A per-item or per-batch confirmation binds the provider. Never run for
     // background imports, duplicates, or items that failed local ingestion.
-    fn classify_capture(&mut self, id: i64, meta: &Metadata) -> &'static str {
-        let Some(binding) = &meta.classify else {
-            return "";
+    fn classify_capture(&mut self, receipt: &mut Receipt, meta: &Metadata) {
+        let (Some(id), Some(binding)) = (receipt.entry.filter(|_| receipt.undo), &meta.classify)
+        else {
+            return;
         };
         let result = (|| -> Result<()> {
             let c = self
@@ -642,7 +693,10 @@ impl Studio {
                 .handle(Note::Open { id })?
                 .selected
                 .context("资料不存在")?;
-            ensure!(c.review && !c.private, "仅普通待审资料可归类");
+            ensure!(
+                c.version == receipt.version && c.review && !c.private,
+                "仅本次普通待审资料可归类"
+            );
             let db = database(&self.home)?;
             let policy = processing::policy(&db, &c.category)?;
             ensure!(policy.offers_capture_ai(), "当前空间不允许 AI 整理");
@@ -673,10 +727,27 @@ impl Studio {
             )?;
             Ok(())
         })();
-        if result.is_ok() {
+        receipt.status.push_str(if result.is_ok() {
             " · AI 已归类并生成摘要，待复核"
         } else {
             " · 未能归类，原文保留待审"
+        });
+        // Accept creates exactly one revision. Never bind undo to a later user edit.
+        let updated = database(&self.home).and_then(|db| {
+            Ok(db.execute(
+                "UPDATE capture_log SET state=?1,version=version+?2
+             WHERE id=?3 AND entry=?4 AND version=?5 AND undo AND done",
+                params![
+                    receipt.status,
+                    result.is_ok(),
+                    receipt.job,
+                    id,
+                    receipt.version
+                ],
+            )?)
+        });
+        if !matches!(updated, Ok(1)) {
+            receipt.status.push_str(" · 收录已保存，归类记录更新失败");
         }
     }
     fn record_text(
@@ -696,26 +767,63 @@ impl Studio {
             ..Default::default()
         };
         apply_metadata(&mut draft, meta)?;
-        let view = self.kb.handle(Note::Capture(draft))?;
-        let c = view.selected.context("未生成资料")?;
-        let new = !view.notice.contains("相同正文");
-        let status = if !new {
-            "已跳过重复"
-        } else if c.private {
-            "私密 · 待审"
-        } else {
-            "已收录待审"
-        };
-        let status = format!(
-            "{status}{}",
-            if new {
-                self.classify_capture(c.id, meta)
-            } else {
-                ""
+        database(&self.home)?;
+        let mut receipt =
+            self.kb
+                .ingest_with_receipt(None, draft, Default::default(), |db, view| {
+                    let c = view.selected.context("未生成资料")?;
+                    let new = !view.notice.contains("相同正文");
+                    let status = if !new {
+                        "已跳过重复"
+                    } else if c.private {
+                        "私密 · 待审"
+                    } else {
+                        "已收录待审"
+                    };
+                    crate::progress::check()?;
+                    log_capture(db, Some(c.id), &c.title, None, status.into(), new)
+                })?;
+        self.classify_capture(&mut receipt, meta);
+        Ok(receipt.status)
+    }
+    fn receive_queue(&mut self) -> Result<Update> {
+        let mut inbox = shell::pending(&self.root)?;
+        if inbox.paths.is_empty() {
+            return self.cap_view("右键队列为空".into(), false, None);
+        }
+        let (batch, selection) = self
+            .scan
+            .prepare(&self.home, std::mem::take(&mut inbox.paths))?;
+        let notice = match selection {
+            api::Queued::Batch { start } if start == batch.files.len() => {
+                "本次没有新增候选文件，请检查目录、文件权限或已有预览"
             }
-        );
-        database(&self.home)?.execute("INSERT INTO capture_log(entry,version,title,hash,path,state,done,undo) VALUES(?1,(SELECT head FROM entries WHERE id=?1),?2,'','',?3,1,?4)",params![c.id,c.title,status,new])?;
-        Ok(status.into())
+            api::Queued::Batch { .. } => "请核对文件，点击“收录所选”后进入待审核",
+            api::Queued::File(i) if batch.files[i].card.duplicate => "相同内容已经收录",
+            api::Queued::File(i) if batch.files[i].card.blocked => "空文件不可收录",
+            api::Queued::File(_) => "已读取右键选择，核对后收录",
+        };
+        let previous = std::mem::replace(&mut self.scan, batch);
+        let response = self
+            .cap_view(notice.into(), false, Some(selection))
+            .and_then(|v| {
+                crate::progress::check()?;
+                Ok(v)
+            });
+        let mut response = match response {
+            Ok(v) => v,
+            Err(err) => {
+                self.scan = previous;
+                return Err(err);
+            }
+        };
+        if inbox.acknowledge().is_err() {
+            if let Update::Capture(v) = &mut response {
+                v.notice
+                    .push_str("。部分队列记录未能清理，重试时请核对重复项");
+            }
+        }
+        Ok(response)
     }
     pub(super) fn capture_action(&mut self, action: api::Op) -> Result<Update> {
         use api::Op::*;
@@ -726,6 +834,12 @@ impl Studio {
             other => (other, Metadata::default()),
         };
         let meta = &metadata;
+        if matches!(action, Queue | Scan(_) | Retry(_)) {
+            ensure!(
+                !self.scan.preview.as_ref().is_some_and(|t| !t.view.settings),
+                "请先确认或跳过当前文件，再读取下一批"
+            );
+        }
         let notice = match action {
             Confirm(..) => bail!("重复的确认指令"),
             Refresh => String::new(),
@@ -874,14 +988,7 @@ impl Studio {
                 "已导出 {} 篇已发布资料",
                 storage::snapshot(&self.root, &database(&self.home)?, &target)?
             ),
-            Queue => {
-                let paths = shell::take(&self.root)?;
-                if self.scan.files.iter().all(|e| e.card.blocked) {
-                    self.scan = Default::default()
-                }
-                self.scan.collect(&self.home, paths)?;
-                "已合并右键选择，核对后收录".into()
-            }
+            Queue => return self.receive_queue(),
             Scan(paths) => {
                 let mut batch = scan::Scan::default();
                 batch.collect(&self.home, paths)?;
@@ -986,6 +1093,6 @@ impl Studio {
                 "收录历史已清空，资料保留".into()
             }
         };
-        self.cap_view(notice, switched)
+        self.cap_view(notice, switched, None)
     }
 }

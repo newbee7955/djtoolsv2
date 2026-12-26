@@ -40,6 +40,7 @@ def scenario(start, job, root, profile, win, core, screens):
             "2.10.1",
             "2.10.2",
             "2.10.3",
+            "2.10.4",
         }
         from media282 import fixture_media
 
@@ -282,7 +283,14 @@ def scenario(start, job, root, profile, win, core, screens):
                 snap("samba-search")
                 red, blue, yellow = count_colors("samba-search")
                 assert red < 100 and blue < 100 and yellow > 1000, (red, blue, yellow)
-                if version in ("2.9.2", "2.10.0", "2.10.1", "2.10.2", "2.10.3"):
+                if version in (
+                    "2.9.2",
+                    "2.10.0",
+                    "2.10.1",
+                    "2.10.2",
+                    "2.10.3",
+                    "2.10.4",
+                ):
 
                     def esc():
                         for msg, flag in ((0x100, 1), (0x101, 0xC0000001)):

@@ -2,7 +2,7 @@
   "api": 3,
   "id": "knowledge-base",
   "title": "知识库",
-  "version": "2.11.2",
+  "version": "2.11.4",
   "summary": "按空间管理资料、来源与 AI 会话。支持处理策略、解析试跑、审核、原文定位、语义索引补建和 Windows 右键收录。",
   "order": 1,
   "background": true,

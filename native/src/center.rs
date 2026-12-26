@@ -479,7 +479,7 @@ impl Manager {
                 },
             );
         }
-        for (a, p) in self.host.store.available(&self.host.catalog())? {
+        for (a, p) in self.host.bundles(false)? {
             let r = rows.entry(a.id.clone()).or_insert_with(|| Row {
                 app: a.clone(),
                 installed: false,

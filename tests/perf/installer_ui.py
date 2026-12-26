@@ -35,19 +35,28 @@ from run import (
 from tabs import capture, showing, title
 
 
-def buttons(window):
-    visible = {}
+def visible_controls(window):
+    visible = []
 
     @c.WINFUNCTYPE(B, H, w.LPARAM)
     def collect(h, _):
         kind = c.create_unicode_buffer(96)
         u.GetClassNameW(h, kind, len(kind))
-        if showing(h) and "Button" in kind.value:
-            visible[title(h)] = h
+        if showing(h):
+            visible.append((kind.value, title(h), h))
         return True
 
     u.EnumChildWindows(window, collect, 0)
     return visible
+
+
+def check_edition(installer, wizard, visible):
+    online = "-Online-win-x64" in installer.stem
+    text = "\n".join(label for _, label, _ in visible)
+    assert ("在线版" in title(wizard)) == online, title(wizard)
+    assert ("不预装插件" in text) == online, text
+    assert ("16 个插件" in text) != online, text
+    print("Installation page matches ZIP edition PASS", flush=True)
 
 
 def check_ui(installer, out):
@@ -96,9 +105,12 @@ def check_ui(installer, out):
         wizard = find("TWizardForm", None)
         for n in range(3):
             time.sleep(0.55)
-            controls = buttons(wizard)
+            visible = visible_controls(wizard)
+            controls = {label: h for kind, label, h in visible if "Button" in kind}
             print(n, title(wizard), list(controls), flush=True)
             capture(wizard).save(out / f"wizard-{n}.png")
+            if n == 0:
+                check_edition(installer, wizard, visible)
             if n == 2:
                 if not any(label.startswith("安装") for label in controls):
                     raise RuntimeError("Expected the ready page")

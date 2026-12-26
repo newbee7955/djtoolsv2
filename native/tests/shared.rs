@@ -58,8 +58,20 @@ fn native_view_requires_signed_module_and_matching_gpui_image() -> anyhow::Resul
     store.install(&bundle)?;
     let installed = store.entry("studio")?.with_file_name("view.dll");
     assert_eq!(fs::read(&installed)?, b"view");
-    fs::write(installed, "not signed")?;
+    fs::write(&installed, "not signed")?;
     assert!(store.entry("studio").is_err());
+    // Keep the healthy controller pinned. A view repair must not move it.
+    use std::os::windows::fs::OpenOptionsExt;
+    let _controller = fs::File::options()
+        .read(true)
+        .share_mode(1)
+        .open(installed.with_file_name("app.exe"))?;
+    store.install(&bundle)?;
+    assert_eq!(fs::read(&installed)?, b"view");
+    fs::remove_file(&installed)?;
+    store.install(&bundle)?;
+    assert_eq!(fs::read(&installed)?, b"view");
+    store.entry("studio")?;
     Ok(())
 }
 

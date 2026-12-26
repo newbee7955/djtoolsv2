@@ -1,6 +1,6 @@
 //! Signed, versioned native extensions. Packages contain a fixed entry executable
 //! and optional signed sandbox workers. No archive paths are interpreted.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -136,6 +136,7 @@ pub fn system_plugin(id: &str) -> bool {
     id == SETTINGS
 }
 pub fn check_action(id: &str, action: &Action) -> Result<()> {
+    ensure!(valid_id(id) && id != SERVICES, "无效或保留的插件标识");
     ensure!(
         !system_plugin(id) || !matches!(action, Action::Disable | Action::Remove),
         "应用设置是内置系统插件，不能停用或卸载"
@@ -251,6 +252,70 @@ fn path(dir: &Path, item: &Item) -> PathBuf {
         dir.join(&item.file)
     } else {
         dir.join("bundled").join(&item.file)
+    }
+}
+/// Only absence or a content mismatch is repairable. Do not overwrite a
+/// directory, a link or a file we failed to access.
+fn damaged<'a>(dir: &Path, items: &'a [Item]) -> Result<Vec<&'a Item>> {
+    let mut bad = Vec::new();
+    for item in items {
+        let target = path(dir, item);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "插件文件类型错误");
+                let mut file = File::open(&target)?;
+                if meta.len() != item.length
+                    || fingerprint(&mut file, &mut io::sink(), item.length)?.1 != item.digest
+                {
+                    bad.push(item);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => bad.push(item),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(bad)
+}
+fn pin_program_path(path: &Path, directory: bool, share: u32) -> Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    // Open the reparse point itself, including directory junctions.
+    let flags = 0x00200000 | if directory { 0x02000000 } else { 0 };
+    let file = File::options()
+        .read(true)
+        .share_mode(share)
+        .custom_flags(flags)
+        .open(path)?;
+    let m = file.metadata()?;
+    ensure!(
+        m.file_attributes() & 0x400 == 0 && if directory { m.is_dir() } else { m.is_file() },
+        "程序文件或目录类型错误"
+    );
+    Ok(file)
+}
+fn pin_install_dir(path: &Path) -> Result<File> {
+    // FILE_SHARE_READ | FILE_SHARE_WRITE lets children be replaced, while
+    // denying replacement of the directory itself.
+    pin_program_path(path, true, 3)
+}
+fn publish(from: &Path, dest: &Path, replace: bool) -> Result<()> {
+    // Windows can briefly retain a handle after preflight exits. Retry
+    // only this same-volume rename, never the check or the activation.
+    let mut backoff = [20, 40, 80, 160, 320, 480, 640].into_iter();
+    loop {
+        match fs::rename(from, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                    && (replace || !dest.try_exists()?)
+                {
+                    if let Some(ms) = backoff.next() {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err(e).context("无法替换插件文件，请关闭插件后重试");
+            }
+        }
     }
 }
 fn fingerprint(input: &mut impl Read, output: &mut impl Write, max: u64) -> Result<(u64, String)> {
@@ -448,14 +513,20 @@ impl Store {
     fn dir(&self, a: &App) -> PathBuf {
         self.base.join("apps").join(&a.id).join(&a.version)
     }
-    fn installed(&self, a: &App) -> Result<PathBuf> {
+    pub fn needs_repair(&self, a: &App) -> Result<bool> {
+        validate(a)?;
         let dir = self.dir(a);
-        let (m, _) = header(&mut File::open(dir.join("index.sig"))?, &self.key)?;
-        ensure!(&m.app == a, "安装清单与发布签名不符");
-        for item in &m.items {
-            verify(item, &mut File::open(path(&dir, item))?, &mut io::sink())?;
-        }
-        Ok(dir.join("app.exe"))
+        let mut f = File::open(dir.join("index.sig"))?;
+        let (m, _) = header(&mut f, &self.key)?;
+        ensure!(
+            &m.app == a && f.read(&mut [0])? == 0,
+            "安装清单与发布签名不符"
+        );
+        Ok(!damaged(&dir, &m.items)?.is_empty())
+    }
+    fn installed(&self, a: &App) -> Result<PathBuf> {
+        ensure!(!self.needs_repair(a)?, "插件校验失败，请用原签名包修复");
+        Ok(self.dir(a).join("app.exe"))
     }
     pub fn entry(&self, id: &str) -> Result<PathBuf> {
         let idx = self.list()?;
@@ -464,25 +535,39 @@ impl Store {
         self.installed(&slot.current)
     }
 
-    fn clean(&self, a: &App) {
+    fn clean(&self, a: &App) -> Result<()> {
         let dir = self.dir(a);
-        if let Ok(mut f) = File::open(dir.join("index.sig")) {
-            if let Ok((m, _)) = header(&mut f, &self.key) {
-                if m.app != *a {
-                    return;
+        let _apps = pin_install_dir(&self.base.join("apps"))?;
+        let _parent = pin_install_dir(dir.parent().unwrap())?;
+        let version = pin_install_dir(&dir)?;
+        let mut sig = pin_program_path(&dir.join("index.sig"), false, 1)?;
+        let (m, _) = header(&mut sig, &self.key)?;
+        ensure!(
+            m.app == *a && sig.read(&mut [0])? == 0,
+            "安装清单与发布签名不符"
+        );
+        let bundled = dir.join("bundled");
+        let workers = bundled
+            .try_exists()?
+            .then(|| pin_install_dir(&bundled))
+            .transpose()?;
+        for item in &m.items {
+            if let Err(e) = fs::remove_file(path(&dir, item)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e.into());
                 }
-                drop(f);
-                if fs::remove_file(dir.join("app.exe")).is_err() {
-                    return;
-                }
-                for it in m.items.iter().skip(1) {
-                    let _ = fs::remove_file(path(&dir, it));
-                }
-                let _ = fs::remove_file(dir.join("index.sig"));
-                let _ = fs::remove_dir(dir.join("bundled"));
-                let _ = fs::remove_dir(dir);
             }
         }
+        drop(workers);
+        let _ = fs::remove_dir(bundled);
+        // Keep the signed ownership record if unrelated files remain.
+        if fs::read_dir(&dir)?.all(|e| e.is_ok_and(|f| f.file_name() == "index.sig")) {
+            drop(sig);
+            fs::remove_file(dir.join("index.sig"))?;
+            drop(version);
+            fs::remove_dir(dir)?;
+        }
+        Ok(())
     }
     pub fn install(&self, file: &Path) -> Result<App> {
         self.install_checked(file, None)
@@ -498,20 +583,104 @@ impl Store {
     ) -> Result<App> {
         let _lock = self.lock()?;
         let mut idx = self.list()?;
+        let app = self.prepare_version(&idx, file, expected, check)?;
+        let old = idx.get(&app.id);
+        if old.is_some_and(|s| s.current == app) {
+            // A repair does not switch versions or rewrite user choices.
+            return Ok(app);
+        }
+        let slot = Slot {
+            current: app.clone(),
+            previous: old.map(|s| s.current.clone()),
+            enabled: system_plugin(&app.id) || old.is_none_or(|s| s.enabled),
+        };
+        let obsolete = idx.insert(app.id.clone(), slot).and_then(|s| s.previous);
+        self.commit(&idx)?;
+        if let Some(a) = obsolete.filter(|a| a != &app) {
+            let _ = self.clean(&a);
+        }
+        Ok(app)
+    }
+    /// Publish the initial index once. A failed import leaves only signed
+    /// version directories, which the next attempt can verify and reuse.
+    pub fn init_bundled(&self, packages: &[(App, PathBuf)]) -> Result<()> {
+        let _lock = self.lock()?;
+        ensure!(!self.initialized(), "插件已初始化，请重试");
+        let mut idx = Index::new();
+        for (app, file) in packages {
+            ensure!(!idx.contains_key(&app.id), "随包插件重复");
+            let current = self.prepare_version(&idx, file, Some(app), |_| Ok(()))?;
+            idx.insert(
+                app.id.clone(),
+                Slot {
+                    current,
+                    previous: None,
+                    enabled: true,
+                },
+            );
+        }
+        self.commit(&idx)
+    }
+    fn prepare_version(
+        &self,
+        idx: &Index,
+        file: &Path,
+        expected: Option<&App>,
+        check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<App> {
         let mut f = File::open(file)?;
         let (m, bytes) = header(&mut f, &self.key)?;
         let app = &m.app;
         ensure!(expected.is_none_or(|a| a == app), "文件在确认后已改变");
         let old = idx.get(&app.id);
+        let repair = old.is_some_and(|s| s.current == *app);
+        let previous = old
+            .and_then(|s| s.previous.as_ref())
+            .filter(|p| p.version == app.version);
         if let Some(s) = old {
             ensure!(
-                version(&app.version)? > version(&s.current.version)?,
-                "仅可安装更高版本，降级请使用回滚"
+                repair
+                    || (version(&app.version)? > version(&s.current.version)?
+                        && previous.is_none_or(|p| p == app)),
+                "仅可安装更高版本或使用原签名包修复，降级请使用回滚"
             );
         }
         let dest = self.dir(app);
         let parent = dest.parent().unwrap();
+        let apps = self.base.join("apps");
+        fs::create_dir_all(&apps)?;
+        let _apps = pin_install_dir(&apps)?;
         fs::create_dir_all(parent)?;
+        let _parent = pin_install_dir(parent)?;
+        let existing = dest.try_exists()?;
+        ensure!(
+            existing || (!repair && previous.is_none()),
+            "无法核对已安装插件的原签名"
+        );
+        let mut pins = Vec::new();
+        let broken = if existing {
+            pins.push(pin_install_dir(&dest)?);
+            let mut sig = pin_program_path(&dest.join("index.sig"), false, 1)
+                .context("无法核对已安装插件的原签名")?;
+            let mut installed = Vec::new();
+            (&mut sig)
+                .take(bytes.len() as u64 + 1)
+                .read_to_end(&mut installed)?;
+            ensure!(
+                installed == bytes,
+                "此版本已存在不同的签名内容，请提高插件版本"
+            );
+            pins.push(sig);
+            let bundled = dest.join("bundled");
+            if bundled.try_exists()? {
+                pins.push(pin_install_dir(&bundled)?);
+            }
+            let broken = damaged(&dest, &m.items)?;
+            ensure!(!repair || !broken.is_empty(), "已安装相同且完整的版本");
+            broken
+        } else {
+            Vec::new()
+        };
         let staging = tempfile::tempdir_in(parent)?;
         fs::create_dir(staging.path().join("bundled"))?;
         fs::write(staging.path().join("index.sig"), &bytes)?;
@@ -522,70 +691,66 @@ impl Store {
         }
         ensure!(f.read(&mut [0])? == 0, "插件包包含额外内容");
         check(&staging.path().join("app.exe"))?;
-        if dest.exists() {
-            ensure!(
-                fs::read(dest.join("index.sig"))? == bytes,
-                "此版本已存在不同的签名内容，请提高插件版本"
-            );
-            self.installed(app)?;
-        } else {
-            // Windows can briefly retain a handle to app.exe after the
-            // preflight process exits. Retry only the same-volume rename.
-            let mut backoff = [20, 40, 80, 160, 320, 480, 640].into_iter();
-            loop {
-                match fs::rename(staging.path(), &dest) {
-                    Ok(()) => break,
-                    Err(e) => {
-                        if cfg!(windows)
-                            && matches!(e.raw_os_error(), Some(5 | 32 | 33))
-                            && !dest.exists()
-                        {
-                            if let Some(ms) = backoff.next() {
-                                std::thread::sleep(std::time::Duration::from_millis(ms));
-                                continue;
-                            }
-                        }
-                        return Err(e).context("无法启用插件版本目录，当前版本未切换");
-                    }
+        if existing {
+            if !broken.is_empty() {
+                ensure!(
+                    damaged(staging.path(), &m.items)?.is_empty(),
+                    "预检后插件文件发生变化"
+                );
+                if broken
+                    .iter()
+                    .any(|item| !matches!(item.file.as_str(), "app.exe" | "view.dll"))
+                {
+                    let bundled = dest.join("bundled");
+                    fs::create_dir_all(&bundled)?;
+                    pins.push(pin_install_dir(&bundled)?);
+                }
+                for item in broken {
+                    publish(&path(staging.path(), item), &path(&dest, item), true)?;
                 }
             }
-        }
-        let slot = Slot {
-            current: app.clone(),
-            previous: old.map(|s| s.current.clone()),
-            enabled: system_plugin(&app.id) || old.is_none_or(|s| s.enabled),
-        };
-        let obsolete = idx.insert(app.id.clone(), slot).and_then(|s| s.previous);
-        self.commit(&idx)?;
-        if let Some(a) = obsolete.filter(|a| a != app) {
-            self.clean(&a)
+            self.installed(app)?;
+        } else {
+            publish(staging.path(), &dest, false)?;
         }
         Ok(m.app)
     }
     pub fn change(&self, id: &str, action: Action) -> Result<()> {
+        self.change_validated(id, action, |_, _| Ok(()))
+    }
+    /// Keep the selected slot stable between validation, window shutdown and commit.
+    pub fn change_validated(
+        &self,
+        id: &str,
+        action: Action,
+        prepare: impl FnOnce(&Slot, Option<&App>) -> Result<()>,
+    ) -> Result<()> {
         check_action(id, &action)?;
         let _lock = self.lock()?;
         let mut idx = self.list()?;
         let s = idx.get_mut(id).context("插件未安装")?;
+        let target = match action {
+            Action::Enable => Some(&s.current),
+            Action::Rollback => Some(s.previous.as_ref().context("没有可回滚的旧版本")?),
+            Action::Disable | Action::Remove => None,
+        };
+        if let Some(app) = target {
+            self.installed(app)?;
+        }
+        prepare(s, target)?;
         match action {
-            Action::Enable => {
-                self.installed(&s.current)?;
-                s.enabled = true
-            }
+            Action::Enable => s.enabled = true,
             Action::Disable => s.enabled = false,
             Action::Rollback => {
-                let Some(prev) = s.previous.as_mut() else {
-                    bail!("没有可回滚的旧版本")
-                };
-                self.installed(prev)?;
+                let prev = s.previous.as_mut().context("没有可回滚的旧版本")?;
                 std::mem::swap(&mut s.current, prev);
             }
             Action::Remove => {
                 let old = idx.remove(id).unwrap();
                 self.commit(&idx)?;
-                self.clean(&old.current);
+                let _ = self.clean(&old.current);
                 if let Some(a) = old.previous {
-                    self.clean(&a)
+                    let _ = self.clean(&a);
                 }
                 return Ok(());
             }
@@ -620,7 +785,7 @@ impl Runtime {
 }
 pub mod catalog;
 mod release;
-pub use release::{release_file, sign_release, verify_release};
+pub use release::{distribution, release_file, sign_release, verify_release, Distribution};
 pub const GPUI_DLL: &str = "dj_gpui_v1.dll";
 pub fn gpui_digest(dir: &Path) -> Result<String> {
     let (n, h) = fingerprint(

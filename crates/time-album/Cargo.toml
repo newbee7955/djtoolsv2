@@ -15,6 +15,7 @@ hex.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-17"] }
 ring = "0.17"
+roxmltree = "0.21.3"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true

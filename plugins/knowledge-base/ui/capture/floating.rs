@@ -39,7 +39,10 @@ impl Desktop {
                 .await;
             if owner
                 .update(cx, |s, cx| {
-                    if s.busy || s.desk.next.is_some() {
+                    if s.busy
+                        || s.desk.next.is_some()
+                        || s.desk.capture.preview.as_ref().is_some_and(|v| !v.settings)
+                    {
                         return false;
                     }
                     let p = &mut s.desk.capture_panel;
@@ -223,7 +226,11 @@ impl ConfirmCard {
                 if p.token == self.token
                     && (self.library.is_empty() || self.library == d.desk.capture.home)
                 {
-                    if let Some(action) = p.cards.pop_front().filter(|_| save) {
+                    let next = p.cards.pop_front();
+                    if let (false, Some(Action::Process { index, .. })) = (save, &next) {
+                        p.skip_confirmed_row(*index);
+                    }
+                    if let Some(action) = next.filter(|_| save) {
                         let [category, tags] = self.fields.as_ref().unwrap();
                         let meta = dj_studio::capture::Metadata {
                             category: category.read(cx).value().trim().to_string(),
