@@ -36,11 +36,42 @@ pub(super) struct View {
     pub height: i32,
     pub compact: bool,
     pub popup: bool,
+    pub host_update: bool,
     pub dpi: i32,
 }
 impl View {
     pub fn u(&self, v: i32) -> i32 {
         (v * self.dpi + 48) / 96
+    }
+    pub fn update_badge_rect(&self, row_y: i32, row_h: i32, open_dot: bool) -> Option<RECT> {
+        if self.popup || !self.host_update || self.compact {
+            return None;
+        }
+        let right = self.width - self.u(if open_dot { 36 } else { 18 });
+        let cy = row_y + row_h / 2;
+        let half_h = self.u(10);
+        Some(RECT {
+            left: right - self.u(36),
+            top: cy - half_h,
+            right,
+            bottom: cy + half_h,
+        })
+    }
+    pub fn entry_hint(&self, item: &Item) -> String {
+        let suffix = match item.status {
+            Status::Disabled => " · 未安装或已停用",
+            Status::Failed => " · 加载失败",
+            Status::Detached => " · 独立窗口",
+            Status::Open => " · 已打开",
+            Status::Loading => " · 加载中",
+            _ => "",
+        };
+        let update = if !self.popup && item.id == dj_native::SETTINGS && self.host_update {
+            " · 发现主程序新版本"
+        } else {
+            ""
+        };
+        format!("{}{suffix}{update}", item.title)
     }
     pub fn build(&mut self, items: &[Item], prefs: &Preferences, area: RECT, dpi: i32) {
         self.dpi = dpi;
@@ -391,5 +422,51 @@ mod tests {
         assert_eq!(v.cursor, Some(3));
         assert!(!v.lines.iter().any(|l| l.entry == Some(1)));
         assert_eq!(v.lines[0].label, "最近使用");
+    }
+    #[test]
+    fn update_badge_avoids_open_dot_and_hides_when_compact_or_popup() {
+        for dpi in [96, 120, 144, 192] {
+            let (mut v, items, _) = build(dpi);
+            let settings = items.iter().find(|i| i.id == dj_native::SETTINGS).unwrap();
+            let row = v
+                .lines
+                .iter()
+                .find(|l| l.entry.is_some_and(|i| items[i].id == dj_native::SETTINGS))
+                .unwrap();
+            // Hidden when host_update is false.
+            assert!(v.update_badge_rect(row.y, row.h, true).is_none());
+            assert!(!v.entry_hint(settings).contains("发现主程序新版本"));
+
+            v.host_update = true;
+            // With Status::Open dot centered at width - u(24), dot left edge is width - u(24) - u(3).
+            let dot_left = v.width - v.u(24) - v.u(3);
+            let pill_open = v.update_badge_rect(row.y, row.h, true).unwrap();
+            assert!(pill_open.right < dot_left);
+            assert!(pill_open.left >= v.u(48));
+            assert!(pill_open.top >= row.y && pill_open.bottom <= row.y + row.h);
+
+            // Without status indicator, pill sits closer to the right edge.
+            let pill_closed = v.update_badge_rect(row.y, row.h, false).unwrap();
+            assert!(pill_closed.right > pill_open.right);
+            assert!(pill_closed.right < v.width);
+
+            // Hint includes update notice for settings only when not popup.
+            let mut open_settings = settings.clone();
+            open_settings.status = Status::Open;
+            assert!(v.entry_hint(&open_settings).contains("发现主程序新版本"));
+            assert!(v.entry_hint(&open_settings).contains("已打开"));
+            assert!(!v.entry_hint(&items[0]).contains("发现主程序新版本"));
+
+            // Compact rail returns None for the expanded pill.
+            v.compact = true;
+            assert!(v.update_badge_rect(row.y, row.h, true).is_none());
+            assert!(v.entry_hint(settings).contains("发现主程序新版本"));
+
+            // Popup palette hides both the pill and the hint suffix.
+            v.compact = false;
+            v.popup = true;
+            assert!(v.update_badge_rect(row.y, row.h, true).is_none());
+            assert!(!v.entry_hint(settings).contains("发现主程序新版本"));
+        }
     }
 }

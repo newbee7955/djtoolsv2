@@ -1,6 +1,6 @@
 # 豆角 2.0 原生架构
 
-本页描述 Windows x64 2.0.4 的进程、配置、调用和发行边界。开发约束见 [项目规范](CONTRIBUTING.md)，交付证据见 [验收报告](tests/reports/2.0.4.md)。
+本页描述 Windows x64 2.0.5 的进程、配置、调用和发行边界。开发约束见 [项目规范](CONTRIBUTING.md)，交付证据见 [验收报告](tests/reports/2.0.5.md)。
 
 ## 架构决策记录
 
@@ -37,6 +37,18 @@
 2026-12-22，2.0.2。保留 ADR 001 至 003 的进程、系统插件保护和运行时边界。在线版携带宿主、公共服务、签名运行时、签名目录和发行资料，插件包为零。完整离线版保留 16 个包。下载依赖公开的 GitHub Release 附件，无需自建插件服务。首次离线且没有本地包时，只能查看随包目录，不能使用尚未安装的功能。
 
 [宿主](native/src/market.rs)管理队列、选择和进度，沿用本地安装与回滚逻辑。每次传输由已验签的 [dj-services.exe 下载模式](plugins/runtime-service/src/bin/services/download.rs)独立执行，按配置读取代理后退出，不改变常驻公共服务的生命周期。宿主不链接 HTTP、代理或解压库。交付及撤回流程见[发布规范](CONTRIBUTING.md#在线插件发行)。
+
+### ADR 005 · 主程序官方在线升级与交接边界
+
+2026-12-29，基于 2.0.4。主程序更新此前要求用户手工配置 HTTPS 清单地址，安装版无法在应用内原位升级，便携版也会在旁侧另建目录导致快捷方式和自启失效。同时需要严守 ADR 001–004 的边界：宿主保持零 HTTP/代理/ZIP 依赖、不强杀用户进程、不上传签名私钥至 GitHub。
+
+**决定**　引入独立签名域 `DOUJIAO2-HOST-RELEASE-v1\0`（清单上限 65536 字节，签名固定 64 字节，单产物上限 512 MiB），与插件目录（`DOUJIAO2-PLUGIN-INDEX-v1\0`）和包内清单（`DJ-PORTABLE-RELEASE-v1\0`）严格隔离。清单验签与四象限形态识别（`Online`/`Offline`/`Standalone` × `Setup`/`Portable`）放入零网络的 [host_release](native/src/host_release.rs)，验签后的清单按单文件原子落盘于配置目录 `native-v1/host-update/release.v1`（格式 `[64 字节签名][清单字节]`）。后台检查、302 CDN 白名单（仅同源或 `release-assets.githubusercontent.com`、`objects.githubusercontent.com`、`github-releases.githubusercontent.com`）、`Range` 断点续传与暂存准备复用 `plugins/runtime-service` 的 [host_update](plugins/runtime-service/src/prefs/host_update.rs)。默认官方源 `https://github.com/newbee7955/djtoolsv2/releases`，仅环境变量 `DOUJIAO_HOST_SOURCE` 可覆盖（仅 HTTPS，或 `http://127.0.0.1` 回环回归，拒绝凭据/query/fragment）。
+
+**交接与回滚**　退出交接、同源 Win32 进度窗（[update_ui](native/src/update_ui.rs)）和原子替换由脱离目标目录运行的签名 `dj-core.exe`（[updater](native/src/updater.rs)）执行，固定子命令 `--apply-setup <setup> <sha256> <app_dir>`、`--apply-portable <target>`、`--cleanup-update <dirs...>`。安装版核验 SHA-256 后以 `/SILENT /SP- /NORESTART` 原位升级并按原 `--profile` 重启；便携版先备份旧受管文件与清单到 `.dj-rollback-*`，再移入暂存文件，最后原子替换清单与签名，中途失败自动还原旧版，保留目录内非受管用户文件。应用设置精简移除自定义清单源（`feed`）界面，旧配置与备份兼容读取并丢弃该字段且不擅自提升 `auto_host_update`。
+
+**联动与发行**　`dj-services.exe` 在线版默认启动静默检查（离线版默认关闭，支持用户手动开关），通过 `HOST_UPDATE`（`WM_APP + 16`，`wparam = 1/0`）通知宿主在侧栏“应用设置”行展示 `"更新"` 胶囊（折叠态为圆点）。发布由本地 [host_release.py](tools/host_release.py) 生成并签名四产物清单，经 [confirm_host_release.py](tools/confirm_host_release.py) 和 [host-release.yml](.github/workflows/host-release.yml) 核对确认摘要后将草稿转正。
+
+**复评条件**　当官方发行托管变更、Windows 安装方式调整或出现无法通过现有交接与回滚路径恢复的升级故障时，按[决策原则](CONTRIBUTING.md#架构决策原则)复评。
 
 ## 从程序到界面
 
@@ -78,7 +90,7 @@ dj-core.exe
 | [文件工作区](plugins/file-workspace/ui/surface.rs) | 2.10.1 | API 2，按需 | 文件操作、草稿、目录和回收站 |
 | [Markdown 编辑器](plugins/markdown-editor/) | 2.10.1 | API 3，按需 | 编写、预览、导出和编辑状态 |
 | [开发者工具](plugins/dev-toys/ui/surface.rs) | 2.10.1 | API 2，按需 | 工具清单、参数、转换、结果和导出 |
-| [应用设置](plugins/settings/) | 2.10.3 | API 3，系统插件，按需 | 偏好、全局模型与场景、工具授权、系统集成、更新与备份入口 |
+| [应用设置](plugins/settings/) | 2.10.4 | API 3，系统插件，按需 | 偏好、全局模型与场景、工具授权、系统集成、更新与备份入口 |
 | [视频下载器](plugins/video-downloader/) | 2.10.2 | API 3，按需 | 抖音/B站解析、作者搜索与主页滚动续载、清晰度、FFmpeg 混流、下载队列（[核心库](crates/video-downloader/)） |
 | [Samba 文件管理](plugins/samba-manager/) | 2.10.4 | API 3，按需 | SMB2/NTLMv2 客户端、连接管理、目录浏览、缩略图、流式传输、预览与范围流（[核心库](crates/smb2/)） |
 | [时光相册](plugins/time-album/) | 2.10.4 | API 3，按需 | 本地与 S3/OSS/COS/MinIO/R2 只读相册、右侧悬浮时间轴、独立旅行分组、放映、EXIF、离线足迹与可选在线底图、以图搜图与重复整理、InsightFace 人物分组及视频检索（[核心库](crates/time-album/)） |
@@ -124,6 +136,8 @@ dj-core.exe
 
 | 窗口消息 | 操作 | 键盘入口 |
 | --- | --- | --- |
+| `WM_APP + 12` | 切换配色（公共服务 → 宿主，仅传主题编号） | 主题变化 |
+| `WM_APP + 16` | `HOST_UPDATE` 主程序更新可用状态（`wparam = 1/0`） | 启动检查 / 设置页检查 |
 | `WM_APP + 81 / 82` | 注册 / 激活 | 左侧、标签、外部打开 |
 | `WM_APP + 83` | 关闭当前视图 | Ctrl + W |
 | `WM_APP + 84 / 85` | 上一 / 下一停靠标签 | Ctrl + Shift + Tab / Ctrl + Tab |
@@ -135,7 +149,7 @@ dj-core.exe
 
 截图键由 [窗口 SDK](runtime/dock.rs) 或 Win32 消息循环接收，匹配已声明的动作。编辑器按需在后台创建。[截图浮层](plugins/image-editor/ui/snip.rs) 冻结指针所在显示器，按物理像素裁切，复用 [标注绘制](plugins/image-editor/service/draw.rs)。取消、另存和贴图均不改写剪贴板。仅“完成”会激活编辑器，已有画布必须再次确认。只有完成后的合成选区进入控制器，PNG 超过 8 MiB 时以临时文件传递，拒绝、响应或窗口释放后回收。仅在用户启用时由图片编辑器注册系统全局键，宿主不截屏、不接管剪贴板。
 
-插件窗口消息只传递句柄和操作。公共服务另用 `WM_APP + 12` 通知宿主切换配色，只传主题编号。不要通过窗口消息传入跨进程指针、文档、凭据或业务命令。
+插件窗口消息只传递句柄和操作。公共服务另用 `WM_APP + 12` 通知宿主切换配色（只传主题编号），用 `WM_APP + 16`（`HOST_UPDATE`）通知宿主主程序更新可用状态（`wparam = 1/0`）。不要通过窗口消息传入跨进程指针、文档、凭据或业务命令。
 
 ## 沿用的启动与资源管理策略
 
@@ -184,7 +198,7 @@ dj-core.exe
 ### 常驻服务与授权期限
 
 1. [宿主](native/src/bin/dj-core.rs)验签后启动同目录的 `dj-services.exe`，传入配置名、宿主路径与管理进程 PID。服务校验宿主映像与签名并监视其进程句柄。`system-services` 仅用于定位这一进程，不能作为插件 ID 注册。
-2. 服务按配置注册全局唤起快捷键，恢复已开启的本地 MCP。只有设置了更新源且用户开启启动检查，才会在启动时检查更新。知识库收录快捷键、右键菜单和计划同步由知识库控制器管理。
+2. 服务按配置注册全局唤起快捷键，恢复已开启的本地 MCP。在线版默认（离线版需用户开启）在启动时静默检查官方主程序签名清单并通过 `WM_APP + 16` 通知宿主；不再依赖手工填写的自定义清单地址。知识库收录快捷键、右键菜单和计划同步由知识库控制器管理。
 3. 设置控制器按需连接 `\\.\pipe\Doujiao2.Services.v1.<profile>`。管道拒绝远程客户端，双方通过对端进程 ID 核对已校验程序的路径。这个管理管道与本机 MCP 客户端使用的回环服务相互独立。普通插件不能通过它读取设置。
 4. 设置窗口关闭或管道断开后，服务撤销本次连接授予的 Markdown 文件、知识库、区域截图和剪贴板历史权限。重新打开需重新授权。全局快捷键和已启用的 MCP 继续工作。退出豆角时宿主先请求插件关闭，再停止公共服务。若宿主意外退出，服务检测到进程结束后自行退出。
 5. [ThemeWatch](crates/profile/src/lib.rs) 兼容旧配色。公共服务只向宿主发送变更提示。宿主与插件分别读取显示数据，按修改时间和系统配色变更刷新。临时预览通过文件句柄管理生命周期，关闭或异常退出会释放。其他设置的应用时机由调用方决定。
@@ -280,10 +294,16 @@ dj-core.exe
 
 ### 主程序与公共服务更新
 
-[发行签名](native/src/release.rs)使用单独的签名用途标识，`SHA256SUMS.sig` 保护 `SHA256SUMS.txt`。发行清单、插件包和共享运行时各自验签。单独升级 `settings` 不会替换宿主或公共服务。
+[发行签名](native/src/release.rs)使用包内清单签名用途标识，`SHA256SUMS.sig` 保护 `SHA256SUMS.txt`；[官方主程序发行清单](native/src/host_release.rs)使用独立签名用途标识 `DOUJIAO2-HOST-RELEASE-v1\0`（`release.json` + `release.sig`，上限 65536 字节，产物上限 512 MiB），验签后缓存至配置目录 `native-v1/host-update/release.v1`（`[64 字节签名][清单字节]`），与插件目录和包内清单严格域分离。单独升级 `settings` 不会替换宿主或公共服务。
 
-[更新安装器](plugins/runtime-service/src/prefs/package.rs)允许检查旧包。实际安装要求同一发布密钥签名、较高的 2.x 版本和完整的文件清单。安装器通过同一个 ZIP 文件句柄校验并写入旁边的新目录。新宿主以 `--after-exit` 请求旧版正常退出，最多等待约 120 秒。旧版仍未退出则取消切换，保留未保存的工作、旧目录和快捷方式。
+[后台更新引擎](plugins/runtime-service/src/prefs/host_update.rs)默认访问 `https://github.com/newbee7955/djtoolsv2/releases`（环境变量 `DOUJIAO_HOST_SOURCE` 仅允许 HTTPS 或 `http://127.0.0.1` 回环回归，拒绝凭据/query/fragment），仅跟随同源或 GitHub 附件白名单域名（`release-assets.githubusercontent.com`、`objects.githubusercontent.com`、`github-releases.githubusercontent.com`）跳转，支持 `Range` 断点续传与失败重试。应用设置已精简移除自定义清单源（`feed`）界面，旧配置和备份兼容读取并丢弃该字段，不会擅自开启 `auto_host_update`。
+
+升级交接由脱离目标目录运行的签名 `dj-core.exe`（[updater](native/src/updater.rs) + [进度窗](native/src/update_ui.rs)）执行，不强杀旧进程：
+
+- **安装版（Setup）**：`handover/dj-core.exe --profile <name> --apply-setup <setup> <sha256> <app_dir>` 请求安全退出并等待程序文件释放（最多 120 秒），以只读共享句柄复核安装包 SHA-256 后执行 `Setup.exe /SILENT /SP- /NORESTART` 原位升级，成功后以原 `--profile` 重启并经 `--cleanup-update` 清理交接目录。
+- **便携版（Portable）**：暂存验证完整签名包后由 `stage/dj-core.exe --profile <name> --apply-portable <target>` 请求安全退出，将旧受管文件移至 `.dj-rollback-*` 后移入新版文件并最后原子切换 `SHA256SUMS.txt` 与 `SHA256SUMS.sig`，保留非受管用户文件与配置数据；若替换中途失败自动还原旧版并复核旧清单签名。
+- **本地包检查**：[更新安装器](plugins/runtime-service/src/prefs/package.rs)仍允许检查旧包与离线 `.zip`，实际安装要求同一发布密钥签名、更高的 2.x 版本和完整文件清单。
 
 ## 变更与验收
 
-新增插件看[开发步骤](CONTRIBUTING.md#增加或升级插件)，涉及公共配置、授权和服务协议时按[验证矩阵](CONTRIBUTING.md#验证矩阵)选择检查。当前版本的实测结果和未验证项见 [本地回归记录](tests/reports/2.0.4.md)。历史测量见 [Preview 8 与 Preview 9 对比](tests/reports/S9-performance.md)。
+新增插件看[开发步骤](CONTRIBUTING.md#增加或升级插件)，涉及公共配置、授权和服务协议时按[验证矩阵](CONTRIBUTING.md#验证矩阵)选择检查。当前版本的实测结果和未验证项见 [本地回归记录](tests/reports/2.0.5.md)。历史测量见 [Preview 8 与 Preview 9 对比](tests/reports/S9-performance.md)。

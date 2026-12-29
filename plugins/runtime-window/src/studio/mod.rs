@@ -462,7 +462,7 @@ fn is_cancellable(op: &Op) -> bool {
             &**action,
             dj_studio::prefs::Op::DownloadMedia { .. }
                 | dj_studio::prefs::Op::OfficialMedia
-                | dj_studio::prefs::Op::Download(_)
+                | dj_studio::prefs::Op::DownloadHostUpdate
                 | dj_studio::prefs::Op::AlbumModelDownload(_)
                 | dj_studio::prefs::Op::AlbumModelVerify(_)
                 | dj_studio::prefs::Op::AlbumModelImportZip(_)
@@ -526,7 +526,9 @@ fn is_immediate_busy(op: &Op) -> bool {
             Op::Prefs(action) => matches!(
                 &**action,
                 dj_studio::prefs::Op::TestNetwork
-                    | dj_studio::prefs::Op::CheckFeed
+                    | dj_studio::prefs::Op::CheckHostUpdate
+                    | dj_studio::prefs::Op::ApplyHostUpdate
+                    | dj_studio::prefs::Op::DiscardHostUpdate
                     | dj_studio::prefs::Op::CheckMedia
                     | dj_studio::prefs::Op::ImportMedia(_)
                     | dj_studio::prefs::Op::ProbeMedia { .. }
@@ -580,13 +582,15 @@ fn busy_label(op: &Op) -> &'static str {
             dj_studio::prefs::Op::ImportMedia(_) | dj_studio::prefs::Op::ProbeMedia { .. } => {
                 "正在校验 FFmpeg 组件…"
             }
-            dj_studio::prefs::Op::Download(_) => "正在下载便携包更新…",
+            dj_studio::prefs::Op::CheckHostUpdate => "正在检查官方更新…",
+            dj_studio::prefs::Op::DownloadHostUpdate => "正在下载官方更新包…",
+            dj_studio::prefs::Op::ApplyHostUpdate => "正在校验并准备切换新版本…",
+            dj_studio::prefs::Op::DiscardHostUpdate => "正在清除更新缓存…",
             dj_studio::prefs::Op::Package(_) | dj_studio::prefs::Op::CheckUpdate => {
                 "正在校验更新包…"
             }
             dj_studio::prefs::Op::InstallUpdate => "正在准备安装更新…",
             dj_studio::prefs::Op::TestNetwork => "正在测试网络连接…",
-            dj_studio::prefs::Op::CheckFeed => "正在检查在线更新清单…",
             _ => "正在处理…",
         },
         Op::Capture(action) => match capture_work(action) {
@@ -902,23 +906,38 @@ impl Desktop {
             busy_label(&op)
         };
         #[cfg(feature = "settings")]
-        match &op {
-            Op::DownloadModel(id) => {
-                self.desk.ai_panel.downloading_model = Some(id.clone());
-            }
-            Op::Ai(action) => {
-                if let dj_studio::ai::Op::ImportLocal { model, .. } = &**action {
-                    self.desk.ai_panel.downloading_model = Some(model.clone());
+        {
+            self.desk.prefs_panel.active_host_op = None;
+            match &op {
+                Op::DownloadModel(id) => {
+                    self.desk.ai_panel.downloading_model = Some(id.clone());
                 }
-            }
-            Op::Prefs(action) => {
-                if let dj_studio::prefs::Op::AlbumModelDownload(id)
-                | dj_studio::prefs::Op::AlbumModelVerify(id) = &**action
-                {
-                    self.desk.prefs_panel.active_album_model = Some(id.clone());
+                Op::Ai(action) => {
+                    if let dj_studio::ai::Op::ImportLocal { model, .. } = &**action {
+                        self.desk.ai_panel.downloading_model = Some(model.clone());
+                    }
                 }
+                Op::Prefs(action) => match &**action {
+                    dj_studio::prefs::Op::AlbumModelDownload(id)
+                    | dj_studio::prefs::Op::AlbumModelVerify(id) => {
+                        self.desk.prefs_panel.active_album_model = Some(id.clone());
+                    }
+                    dj_studio::prefs::Op::CheckHostUpdate => {
+                        self.desk.prefs_panel.active_host_op =
+                            Some(settings::prefs::HostUpdateAction::Checking);
+                    }
+                    dj_studio::prefs::Op::DownloadHostUpdate => {
+                        self.desk.prefs_panel.active_host_op =
+                            Some(settings::prefs::HostUpdateAction::Downloading);
+                    }
+                    dj_studio::prefs::Op::ApplyHostUpdate => {
+                        self.desk.prefs_panel.active_host_op =
+                            Some(settings::prefs::HostUpdateAction::Applying);
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
-            _ => {}
         }
         #[cfg(feature = "assist")]
         {
@@ -1023,6 +1042,7 @@ impl Desktop {
         {
             self.desk.ai_panel.downloading_model = None;
             self.desk.prefs_panel.active_album_model = None;
+            self.desk.prefs_panel.active_host_op = None;
         }
         #[cfg(feature = "knowledge")]
         {
@@ -1049,6 +1069,7 @@ impl Desktop {
         {
             self.desk.ai_panel.downloading_model = None;
             self.desk.prefs_panel.active_album_model = None;
+            self.desk.prefs_panel.active_host_op = None;
         }
         self.desk.partial.clear();
         self.desk.cancellable = false;
@@ -1476,6 +1497,7 @@ impl Desktop {
         {
             self.desk.ai_panel.downloading_model = None;
             self.desk.prefs_panel.active_album_model = None;
+            self.desk.prefs_panel.active_host_op = None;
             self.received_ai(w, cx);
             self.received_prefs(w, cx);
         }

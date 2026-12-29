@@ -2,15 +2,22 @@
 
 Only the test installer metadata changes. All payload bytes come from the supplied
 ZIPs. Do not distribute either temporary installer.
+
+Requires Inno Setup 6.4+ (`ISCC.exe` on PATH or via `--iscc`). Pass `--check-handover`
+to additionally document/verify the `--apply-setup <setup> <sha256> <app_dir>` handover
+command using a random non-default `--profile` after building the isolated Setup EXE.
 """
 
 import argparse
+import ctypes
 from importlib import import_module
+import os
 import re
 import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +37,7 @@ def exercise(
     screens=None,
     switch=None,
     switch_hash=None,
+    check_handover=False,
 ):
     compiler = setup.compiler(iscc)
     nonce = secrets.token_hex(8)
@@ -44,6 +52,7 @@ def exercise(
         tools.mkdir(parents=True)
         for source in [
             SOURCE / "native/resources/doujiao.ico",
+            SOURCE / "tools/installer/brand.py",
             SOURCE / "tools/installer/zh-CN.isl",
             *(SOURCE / "plugins").glob("*/app.json"),
         ]:
@@ -108,7 +117,122 @@ def exercise(
         assert identity in key
         with patch.object(installer, "APP_KEY", key):
             installer.exercise(root, new, old, current, name + ".lnk", alternate)
+            if check_handover:
+                _check_setup_handover(root, new, old, current, identity, name)
         assert installer.registration() == original
+
+
+def _check_setup_handover(root, new_setup, old_setup, archive, identity, name):
+    """Exercise handover/dj-core.exe --apply-setup with a random non-default profile.
+
+    Only invoked when explicitly requested with `--check-handover` (requires ISCC).
+    """
+    profile = "handover-" + secrets.token_hex(4)
+    app = root / "qa-handover" / "Doujiao2"
+    handover_dir = (
+        root
+        / "Local"
+        / "Doujiao2"
+        / "profiles"
+        / profile
+        / "native-v1"
+        / "host-update"
+        / "handover"
+    )
+    handover_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        LOCALAPPDATA=str(root / "Local"),
+        APPDATA=str(root / "Roaming"),
+        TMP=str(root),
+        TEMP=str(root),
+    )
+    for k in ("LOCALAPPDATA", "APPDATA"):
+        Path(env[k]).mkdir(parents=True, exist_ok=True)
+    installer_exe = old_setup or new_setup
+    # Note: testing a distinct old -> new version handover requires --previous.
+    subprocess.run(
+        [installer_exe, *installer.SILENT, "/DIR=" + str(app)],
+        cwd=root,
+        env=env,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=240,
+        check=True,
+    )
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    window_class = f"Doujiao2.Manager.{profile}"
+    try:
+        handover_exe = handover_dir / "dj-core.exe"
+        # Use the installed host when it supports --apply-setup; when upgrading
+        # from a legacy pre-2.0.5 Setup (e.g. 2.0.4), extract the new host binary
+        # into handover/ so we still verify the full silent upgrade + restart flow.
+        installed_core = (app / "dj-core.exe").read_bytes()
+        if b"--apply-setup" in installed_core:
+            shutil.copyfile(app / "dj-core.exe", handover_exe)
+        else:
+            from zipfile import ZipFile
+
+            with ZipFile(archive) as z:
+                member = next(n for n in z.namelist() if n.endswith("/dj-core.exe"))
+                handover_exe.write_bytes(z.read(member))
+        new_sha = installer.sha(new_setup)
+        # Verify the real --apply-setup handover path invokes /SILENT /SP- /NORESTART
+        # and restarts dj-core.exe with the original non-default --profile.
+        subprocess.run(
+            [
+                handover_exe,
+                "--batch",
+                "--profile",
+                profile,
+                "--apply-setup",
+                new_setup,
+                new_sha,
+                app,
+            ],
+            cwd=handover_dir,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=240,
+            check=True,
+        )
+        deadline = time.monotonic() + 60
+        hwnd = 0
+        while not hwnd and time.monotonic() < deadline:
+            hwnd = user32.FindWindowW(window_class, None)
+            if not hwnd:
+                time.sleep(0.1)
+        installer.check(
+            bool(hwnd),
+            f"restarted manager with preserved profile ({profile}) did not appear",
+        )
+        installer.matches_archive(app, archive)
+        print(
+            f"Setup handover (--apply-setup, --profile {profile}, {name}/{identity}) PASS",
+            flush=True,
+        )
+    finally:
+        exit_deadline = time.monotonic() + 20
+        while time.monotonic() < exit_deadline:
+            hwnd = user32.FindWindowW(window_class, None)
+            if not hwnd:
+                break
+            user32.PostMessageW(hwnd, 0x0111, 8, 0)
+            time.sleep(0.2)
+        installer.check(
+            not user32.FindWindowW(window_class, None),
+            f"restarted manager ({profile}) did not exit cleanly before uninstall",
+        )
+        info = installer.registration()
+        if info and Path(info["InstallLocation"]) == app:
+            unins = Path(info["UninstallString"].strip('"'))
+            subprocess.run(
+                [unins, *installer.SILENT],
+                cwd=root,
+                env=env,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=240,
+                check=False,
+            )
 
 
 if __name__ == "__main__":
@@ -123,6 +247,11 @@ if __name__ == "__main__":
     parser.add_argument("--previous-sha256")
     parser.add_argument("--switch-zip", type=Path)
     parser.add_argument("--switch-sha256")
+    parser.add_argument(
+        "--check-handover",
+        action="store_true",
+        help="Also verify --apply-setup handover with a random non-default --profile (requires ISCC; supply --previous for distinct old->new version handover)",
+    )
     args = parser.parse_args()
     exercise(
         args.archive.resolve(strict=True),
@@ -133,4 +262,5 @@ if __name__ == "__main__":
         args.screens,
         args.switch_zip,
         args.switch_sha256,
+        args.check_handover,
     )

@@ -211,8 +211,15 @@ pub fn run_services() -> Result<()> {
             match ev {
                 Event::Started => {
                     let updates = root.clone();
+                    let host_copy = host.clone();
+                    let class_copy = class.clone();
                     thread::spawn(move || {
-                        let _ = crate::prefs::check_on_start(&updates);
+                        let _ = crate::prefs::check_host_on_start(
+                            &updates,
+                            &host_copy,
+                            manager_pid,
+                            &class_copy,
+                        );
                     });
                     let config_root = root.clone();
                     thread::spawn(move || serve_requests(listener, root));

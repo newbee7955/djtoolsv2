@@ -325,7 +325,7 @@ impl Desktop {
                 "工作目录、下载目录和 FFmpeg 组件",
                 parts.preference_groups()[1],
             ),
-            ("离线更新包、更新源和检查偏好", parts.preference_groups()[2]),
+            ("离线更新包和检查偏好", parts.preference_groups()[2]),
         ]
         .into_iter()
         .enumerate()
@@ -386,6 +386,7 @@ impl Desktop {
     }
     fn settings_navigation(&self, cx: &mut Ctx) -> impl IntoElement {
         let section = self.desk.section;
+        let has_update = self.desk.prefs.host_update.is_some();
         let t = kit::tokens();
         let width = px((214. + (t.font_size - 14) as f32 * 9.).clamp(196., 266.));
         let inset = kit::space(1.);
@@ -400,6 +401,7 @@ impl Desktop {
             let closed = self.desk.collapsed[group];
             let current = items.contains(&section);
             let hidden_current = current && closed;
+            let group_has_update = closed && has_update && items.contains(&Other(Part::Updates));
             let ink = if hidden_current {
                 t.on_selected
             } else if current {
@@ -420,6 +422,15 @@ impl Desktop {
                         v.bg(rgb(t.selected)).text_color(rgb(t.on_selected))
                     })
                     .child(kit::glyph(icon, ink, 18.))
+                    .when(group_has_update, |d| {
+                        d.child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(
+                            if hidden_current {
+                                t.on_selected
+                            } else {
+                                t.accent
+                            },
+                        )))
+                    })
                     .child(
                         col()
                             .flex_1()
@@ -475,6 +486,7 @@ impl Desktop {
                     .border_color(rgb(t.border));
                 for (index, &item) in items.iter().enumerate() {
                     let active = item == section;
+                    let show_dot = has_update && item == Other(Part::Updates);
                     leaves = leaves.child(
                         kit::control(
                             format!("settings-{group}-{index}"),
@@ -485,6 +497,15 @@ impl Desktop {
                         .px(kit::space(1.25))
                         .text_size(kit::font(-1.))
                         .when(active, |d| d.border_l_2().border_color(rgb(t.accent)))
+                        .when(show_dot, |d| {
+                            d.justify_between().child(
+                                div()
+                                    .size(px(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(rgb(if active { t.on_selected } else { t.accent })),
+                            )
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if !s.busy {
                                 s.setting_section(item, w, cx)

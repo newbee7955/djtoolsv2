@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
+import brand
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = {
@@ -223,6 +225,7 @@ def build(archive, sha256, iscc, output):
         for name in ("setup.iss", "zh-CN.isl"):
             shutil.copyfile(HERE / name, work / name)
         shutil.copyfile(ROOT / "native/resources/doujiao.ico", work / "doujiao.ico")
+        brand.generate(ROOT / "native/resources/doujiao.ico", work)
         subprocess.run(
             [
                 iscc,

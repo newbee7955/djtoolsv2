@@ -3,9 +3,9 @@ LanguageName=简体中文
 LanguageID=$0804
 LanguageCodePage=0
 DialogFontName=Microsoft YaHei UI
-DialogFontSize=9
+DialogFontSize=10
 WelcomeFontName=Microsoft YaHei UI
-WelcomeFontSize=12
+WelcomeFontSize=13
 
 [Messages]
 SetupAppTitle=安装程序

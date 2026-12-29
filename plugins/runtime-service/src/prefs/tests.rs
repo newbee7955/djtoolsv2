@@ -220,55 +220,73 @@ fn update_only_checks_selected_v2_archives_and_detects_tampering() -> Result<()>
 }
 
 #[test]
-fn opt_in_online_updates_reject_old_channels_secrets_and_bad_archives() -> Result<()> {
+fn legacy_preferences_and_backup_drop_feed_without_escalating_host_update() -> Result<()> {
+    use dj_native::host_release::Edition;
     use serde_json::json;
     let temp = tempdir()?;
     let root = temp.path().join("profile");
     fs::create_dir(&root)?;
+
+    // 1. Legacy preferences.dat containing non-empty feed and auto_feed: true.
+    let legacy_json = json!({
+        "mode": "System",
+        "address": "",
+        "user": "",
+        "password": "",
+        "workspace": null,
+        "downloads": null,
+        "media_path": "",
+        "media_hash": "",
+        "package": "",
+        "auto_check": false,
+        "auto_feed": true,
+        "feed": "https://example.invalid/old-feed.json"
+    });
+    crate::vault::save(&root.join(FILE), &legacy_json)?;
     let mut prefs = Service::open(&root)?;
-    for url in [
-        "https://example.org/registry/app-version.json",
-        "https://u:secret@example.org/new.json",
-        "https://example.org/new.json?token=secret",
-        "http://example.org/new.json",
-    ] {
-        assert!(prefs.handle(Op::Feed(url.into())).is_err());
-    }
-    let feed = "https://example.invalid/releases/doujiao2.json";
-    prefs.handle(Op::Feed(feed.into()))?;
-    let backup = prefs.export()?;
-    prefs.import(backup)?;
-    // Restoring settings and reopening a profile never performs an online check.
-    let view = Service::open(&root)?.view();
-    assert_eq!(view.feed, feed);
-    assert!(view.online.is_none() && view.available.is_none());
-    let source = temp.path().join("sample.zip");
-    bundle(&source, "2.1.0", false)?;
-    let bytes = fs::read(&source)?;
-    let checksum = hex::encode(Sha256::digest(&bytes));
-    let descriptor = |version: &str, hash: &str| {
-        json!({
-            "version": version, "url": "https://example.invalid/Doujiao2.zip", "sha256":hash
-        })
-        .to_string()
-    };
-    assert!(transfer::manifest(descriptor("1.8.0", &checksum).as_bytes()).is_err());
-    assert!(transfer::manifest(descriptor("2.1.0", "short").as_bytes()).is_err());
-    let meta = |ver: &str, hash: &str| transfer::manifest(descriptor(ver, hash).as_bytes());
-    // A download target cannot be inside the profile, or be its parent.
-    let downloads = temp.path().join("downloads");
-    fs::create_dir(&downloads)?;
-    let target = downloads.join("copy.zip");
-    let output = target.to_str().unwrap();
-    let save = |ver, hash: &str| transfer::save(&root, output, &meta(ver, hash)?, &bytes[..]);
-    assert!(save("2.2.0", &checksum).is_err());
-    assert!(save("2.1.0", &"0".repeat(64)).is_err());
-    assert!(!target.exists());
-    save("2.1.0", &checksum)?;
-    assert_eq!(fs::read(&target)?, bytes);
-    fs::write(&target, b"preexisting")?;
-    assert!(save("2.1.0", &checksum).is_err());
-    assert_eq!(fs::read(target)?, b"preexisting");
+    assert_eq!(prefs.settings.feed, "https://example.invalid/old-feed.json");
+    assert!(prefs.settings.auto_feed);
+    assert_eq!(prefs.settings.auto_host_update, None);
+
+    // Export/save must no longer emit legacy feed fields.
+    let exported = prefs.export()?;
+    assert!(exported.get("feed").is_none() && exported.get("auto_feed").is_none());
+    prefs.handle(Op::AutoCheck(false))?;
+    let reloaded: serde_json::Value = crate::vault::load(&root.join(FILE))?;
+    assert!(reloaded.get("feed").is_none() && reloaded.get("auto_feed").is_none());
+
+    // 2. effective_auto_host_update defaults.
+    let mut cfg = Settings::default();
+    assert!(effective_auto_host_update(&cfg, Edition::Online));
+    assert!(!effective_auto_host_update(&cfg, Edition::Offline));
+    assert!(!effective_auto_host_update(&cfg, Edition::Standalone));
+    cfg.auto_host_update = Some(false);
+    assert!(!effective_auto_host_update(&cfg, Edition::Online));
+    cfg.auto_host_update = Some(true);
+    assert!(effective_auto_host_update(&cfg, Edition::Offline));
+
+    // 3. Legacy .dj2backup group selection accepts & drops feed/auto_feed,
+    // and import never escalates auto_host_update to Some(true).
+    let mut legacy_backup = legacy_json;
+    legacy_backup["auto_check"] = json!(true);
+    let updates_group = Service::select_backup(legacy_backup, [false, false, true])?.unwrap();
+    assert!(updates_group.get("feed").is_none() && updates_group.get("auto_feed").is_none());
+    assert!(updates_group.get("auto_host_update").is_some());
+    prefs.import(updates_group)?;
+    assert!(prefs.settings.auto_check);
+    assert!(!prefs.settings.auto_feed && prefs.settings.feed.is_empty());
+    assert_eq!(prefs.settings.auto_host_update, None);
+
+    // Backup with auto_host_update: true must not escalate fresh (None) or opted-out (Some(false)).
+    let escalated = json!({"auto_host_update": true});
+    prefs.import(escalated.clone())?;
+    assert_eq!(prefs.settings.auto_host_update, None);
+    prefs.handle(Op::AutoHostUpdate(false))?;
+    prefs.import(escalated)?;
+    assert_eq!(prefs.settings.auto_host_update, Some(false));
+    // Backup with auto_host_update: null must not reset explicit opt-out.
+    prefs.import(json!({"auto_host_update": null}))?;
+    assert_eq!(prefs.settings.auto_host_update, Some(false));
     Ok(())
 }
 
@@ -355,22 +373,21 @@ fn lan_preferences_are_separate_and_network_consent_does_not_travel() -> Result<
     let lan = dj_profile::lan(&profile)?;
     assert!(lan.auto_pin_in_qr);
     assert_eq!(lan.save_directory.as_deref(), folder.to_str());
-    assert!(prefs.handle(Op::AutoFeed(true)).is_err());
-    prefs.handle(Op::Feed("https://example.invalid/current.json".into()))?;
-    prefs.handle(Op::AutoFeed(true))?;
+    prefs.handle(Op::AutoHostUpdate(true))?;
     let backup = prefs.export()?;
     let mut other = Service::open(&temp.path().join("second"))?;
     other.import(backup)?;
-    assert!(!other.view().auto_feed);
+    assert_eq!(other.settings.auto_host_update, None);
+    assert!(!other.view().auto_host_update);
     assert!(!other.view().lan.auto_pin_in_qr);
     let selected = temp.path().join("unsigned.zip");
     bundle(&selected, "2.2.0", false)?;
     prefs.handle(Op::Package(Some(selected.display().to_string())))?;
     assert!(prefs.handle(Op::InstallUpdate).is_err());
-    assert!(fs::read_dir(temp.path())?.flatten().all(|p| !p
-        .file_name()
-        .to_string_lossy()
-        .starts_with("Doujiao2-Update-")));
+    assert!(fs::read_dir(temp.path())?.flatten().all(|p| {
+        let name = p.file_name().to_string_lossy().into_owned();
+        !name.starts_with("Doujiao2-Update-") && !name.starts_with(".dj-update-stage-")
+    }));
     Ok(())
 }
 
@@ -381,7 +398,7 @@ fn public_media_install_fixture() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (path, hash) = transfer::official_component(dir.path(), None)?;
     assert!(Path::new(&path).starts_with(dir.path()));
-    use sha2::{Digest,Sha256};
+    use sha2::{Digest, Sha256};
     let mut check = Sha256::new();
     std::io::copy(&mut std::fs::File::open(&path)?, &mut check)?;
     assert_eq!(hex::encode(check.finalize()), hash);

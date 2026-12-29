@@ -35,6 +35,27 @@ fn main() -> Result<()> {
     if args[1].as_os_str() == "--release" {
         return dj_native::sign_release(&args[2], &args[3], &key);
     }
+    if args[1].as_os_str() == "--verify-release" {
+        dj_native::verify_release(
+            &fs::read(&args[2])?,
+            &fs::read(&args[3])?,
+            &key.verifying_key(),
+        )?;
+        return Ok(());
+    }
+    if args[1].as_os_str() == "--host-release" {
+        let bytes = fs::read(&args[2])?;
+        fs::write(&args[3], dj_native::host_release::sign(&bytes, &key)?)?;
+        return Ok(());
+    }
+    if args[1].as_os_str() == "--verify-host-release" {
+        dj_native::host_release::decode(
+            &fs::read(&args[2])?,
+            &fs::read(&args[3])?,
+            &key.verifying_key(),
+        )?;
+        return Ok(());
+    }
     if args[1].as_os_str() == "--runtime" {
         return dj_native::sign_ui(&args[2], &args[3].to_string_lossy(), &key);
     }

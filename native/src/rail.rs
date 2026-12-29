@@ -33,6 +33,7 @@ struct State {
     hint: String,
     restore: HWND,
     pulse: u8,
+    host_update: bool,
 }
 impl State {
     fn view(&self, w: HWND) -> &View {
@@ -58,6 +59,7 @@ impl State {
         let v = if w == self.panel.hwnd {
             &mut self.panel
         } else {
+            self.bar.host_update = self.host_update;
             &mut self.bar
         };
         v.build(
@@ -319,6 +321,21 @@ unsafe fn dismiss(restore: bool) {
         }
     }
 }
+pub(super) fn set_host_update(available: bool) {
+    let hwnd = change(|s| {
+        if s.host_update == available && s.bar.host_update == available {
+            return null_mut();
+        }
+        s.host_update = available;
+        s.bar.host_update = available;
+        s.bar.hwnd
+    });
+    if !hwnd.is_null() {
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
 pub(super) fn recent(id: &str) {
     change(|s| {
         if !s.path.as_os_str().is_empty() {
@@ -494,21 +511,7 @@ unsafe fn show_hint(w: HWND) {
             }
             .into(),
             Hit::Search if v.compact => "快捷启动 · Ctrl+K".into(),
-            Hit::Entry(i) => s
-                .items
-                .get(i)
-                .map(|a| {
-                    let suffix = match a.status {
-                        Status::Disabled => " · 未安装或已停用",
-                        Status::Failed => " · 加载失败",
-                        Status::Detached => " · 独立窗口",
-                        Status::Open => " · 已打开",
-                        Status::Loading => " · 加载中",
-                        _ => "",
-                    };
-                    format!("{}{suffix}", a.title)
-                })
-                .unwrap_or_default(),
+            Hit::Entry(i) => s.items.get(i).map(|a| v.entry_hint(a)).unwrap_or_default(),
             _ => String::new(),
         };
         (s.tip, hint, v.mouse.1, v.width)

@@ -65,6 +65,7 @@ pub enum Folder {
     Media,
     AlbumModels,
     Updates,
+    HostUpdates,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,10 +99,11 @@ pub enum Op {
     Package(Option<String>),
     CheckUpdate,
     InstallUpdate,
-    AutoFeed(bool),
-    Feed(String),
-    CheckFeed,
-    Download(String),
+    CheckHostUpdate,
+    DownloadHostUpdate,
+    ApplyHostUpdate,
+    DiscardHostUpdate,
+    AutoHostUpdate(bool),
     AutoCheck(bool),
     AutoStart(bool),
     Diagnose,
@@ -149,10 +151,49 @@ pub struct LanPreferences {
     pub save_directory: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HostEdition {
+    Online,
+    Offline,
+    #[default]
+    Standalone,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum HostInstallKind {
+    Setup,
+    #[default]
+    Portable,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostUpdateView {
+    pub version: String,
+    pub tag: String,
+    pub notes: String,
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+    pub partial_bytes: u64,
+    pub runtime_abi_changed: bool,
+    pub ready: bool,
+    pub cached_path: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct View {
     #[serde(default)]
     pub lan: LanPreferences,
+    #[serde(default)]
+    pub edition: HostEdition,
+    #[serde(default)]
+    pub install_kind: HostInstallKind,
+    #[serde(default)]
+    pub auto_host_update: bool,
+    #[serde(default)]
+    pub host_update: Option<HostUpdateView>,
+    #[serde(default)]
+    pub host_update_report: Option<Report>,
     #[serde(default)]
     pub auto_feed: bool,
     pub mode: Mode,

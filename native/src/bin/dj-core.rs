@@ -3,6 +3,10 @@
 mod center;
 #[path = "../distribution.rs"]
 mod distribution;
+#[path = "../update_ui.rs"]
+mod update_ui;
+#[path = "../updater.rs"]
+mod updater;
 use anyhow::{bail, ensure, Context, Result};
 use dj_native::{profile_dir, public_key, Action, App, Store, PROFILE};
 use std::{
@@ -24,7 +28,7 @@ fn bundled(id: &str) -> &'static str {
     match id {
         "knowledge-base" => "2.11.4",
         "remote-assist" | "samba-manager" => "2.10.4",
-        "time-album" | "settings" => "2.10.3",
+        "time-album" | "settings" => "2.10.4",
         "video-downloader" => "2.10.2",
         "markdown-editor" | "clipboard-history" | "object-storage" | "file-workspace"
         | "image-editor" | "lan-transfer" | "drop-shelf" | "video-analyzer" | "screen-recorder"
@@ -380,14 +384,101 @@ impl Host {
         Ok(())
     }
 }
+fn split_profile(raw: impl IntoIterator<Item = String>) -> Result<(String, Vec<String>)> {
+    let mut profile = None;
+    let mut rest = Vec::new();
+    let mut iter = raw.into_iter().filter(|a| a != "--batch");
+    while let Some(arg) = iter.next() {
+        if arg == "--profile" {
+            ensure!(profile.is_none(), "重复指定 --profile");
+            profile = Some(iter.next().context("缺少配置名")?);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((profile.unwrap_or_else(|| PROFILE.into()), rest))
+}
+
+#[test]
+fn split_profile_accepts_flag_before_or_after_subcommand() {
+    let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        split_profile(to_vec(&[
+            "--profile",
+            "foo",
+            "--apply-setup",
+            "s.exe",
+            "abc",
+            "app"
+        ]))
+        .unwrap(),
+        (
+            "foo".into(),
+            to_vec(&["--apply-setup", "s.exe", "abc", "app"])
+        )
+    );
+    assert_eq!(
+        split_profile(to_vec(&[
+            "--apply-setup",
+            "s.exe",
+            "abc",
+            "app",
+            "--profile",
+            "foo"
+        ]))
+        .unwrap(),
+        (
+            "foo".into(),
+            to_vec(&["--apply-setup", "s.exe", "abc", "app"])
+        )
+    );
+    assert_eq!(
+        split_profile(to_vec(&["--apply-portable", "target", "--profile", "foo"])).unwrap(),
+        ("foo".into(), to_vec(&["--apply-portable", "target"]))
+    );
+    assert_eq!(
+        split_profile(to_vec(&[
+            "--profile",
+            "foo",
+            "--cleanup-update",
+            "d1",
+            "d2"
+        ]))
+        .unwrap(),
+        ("foo".into(), to_vec(&["--cleanup-update", "d1", "d2"]))
+    );
+    assert_eq!(
+        split_profile(to_vec(&["--cleanup-update", "d1", "--profile", "foo"])).unwrap(),
+        ("foo".into(), to_vec(&["--cleanup-update", "d1"]))
+    );
+    assert_eq!(
+        split_profile(to_vec(&["--list"])).unwrap(),
+        (PROFILE.into(), to_vec(&["--list"]))
+    );
+    assert!(split_profile(to_vec(&["--profile", "a", "--profile", "b"])).is_err());
+    assert!(split_profile(to_vec(&["--profile"])).is_err());
+}
+
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1).filter(|a| a != "--batch").peekable();
-    let profile = if args.peek().is_some_and(|a| a == "--profile") {
-        args.next();
-        args.next().context("缺少配置名")?
-    } else {
-        PROFILE.into()
-    };
+    let (profile, rest) = split_profile(env::args().skip(1))?;
+    let mut args = rest.into_iter().peekable();
+    let op = args.next().unwrap_or_default();
+    if op == "--apply-setup" {
+        let setup = args.next().context("缺少安装包路径")?;
+        let sha256 = args.next().context("缺少安装包校验摘要")?;
+        let app_dir = args.next().context("缺少安装目录路径")?;
+        ensure!(args.next().is_none(), "多余参数");
+        return updater::apply_setup(Path::new(&setup), &sha256, Path::new(&app_dir), &profile);
+    }
+    if op == "--apply-portable" {
+        let target = args.next().context("缺少目标程序目录")?;
+        ensure!(args.next().is_none(), "多余参数");
+        let stage = env::current_exe()?
+            .parent()
+            .context("无法确定暂存目录")?
+            .to_owned();
+        return updater::apply_portable(&stage, Path::new(&target), &profile);
+    }
     let root = profile_dir(&profile)?;
     let base = env::current_exe()?.parent().unwrap().to_owned();
     let host = Host {
@@ -397,7 +488,6 @@ fn run() -> Result<()> {
         distribution: dj_native::distribution(&base, &public_key()?)?,
         base,
     };
-    let op = args.next().unwrap_or_default();
     let mut arg = || args.peek().cloned().context("缺少插件或文件参数");
     match op.as_str() {
         "--list" => {
@@ -495,6 +585,11 @@ fn run() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(300));
             }
             manager(host, false, None, true)
+        }
+        "--cleanup-update" => {
+            let dirs: Vec<PathBuf> = args.map(PathBuf::from).collect();
+            updater::cleanup(&dirs);
+            manager(host, false, None, false)
         }
         "--hidden" | "" | "--center" => manager(host, op == "--hidden", None, op == "--center"),
         _ => bail!("未知参数"),

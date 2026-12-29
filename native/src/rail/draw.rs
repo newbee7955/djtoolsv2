@@ -89,17 +89,22 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
         SelectObject(dc, pen);
     }
 }
-unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, size: i32, bold: bool) {
+unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, size: i32, bold: bool) {
+    text_aligned(
+        dc,
+        s,
+        r,
+        c,
+        size,
+        bold,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+}
+unsafe fn text_aligned(dc: HDC, s: &str, mut r: RECT, c: u32, size: i32, bold: bool, flags: u32) {
     let old = SelectObject(dc, font(size, bold));
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, rgb(c));
-    DrawTextW(
-        dc,
-        wide(s).as_ptr(),
-        -1,
-        &mut r,
-        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
+    DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, flags);
     SelectObject(dc, old);
 }
 unsafe fn render(dc: HDC, w: HWND, s: &State, area: RECT) {
@@ -270,11 +275,19 @@ unsafe fn render(dc: HDC, w: HWND, s: &State, area: RECT) {
                     t.muted
                 },
             );
+            let show_update = !v.popup && item.id == dj_native::SETTINGS && v.host_update;
+            let update_badge = if show_update {
+                v.update_badge_rect(y, line.h, !matches!(item.status, Status::Closed))
+            } else {
+                None
+            };
             if !v.compact {
+                let title_right =
+                    update_badge.map_or(width - u(38), |b| (b.left - u(6)).max(u(48)));
                 text(
                     dc,
                     &item.title,
-                    rect(u(48), y, width - u(38), end),
+                    rect(u(48), y, title_right, end),
                     ink,
                     regular,
                     active,
@@ -317,6 +330,44 @@ unsafe fn render(dc: HDC, w: HWND, s: &State, area: RECT) {
                     0,
                 ),
                 _ => {}
+            }
+            if show_update {
+                if let Some(b) = update_badge {
+                    let pill_r = (b.bottom - b.top) / 2;
+                    fill(dc, b, t.accent, pill_r);
+                    fill(
+                        dc,
+                        rect(b.left + 1, b.top + 1, b.right - 1, b.bottom - 1),
+                        t.selected,
+                        (pill_r - 1).max(0),
+                    );
+                    text_aligned(
+                        dc,
+                        "更新",
+                        b,
+                        t.on_selected,
+                        u(t.font_size - 3).max(1),
+                        true,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                } else if v.compact {
+                    let bx = u(28) + u(8);
+                    let by = cy - u(8);
+                    let halo = u(5);
+                    fill(
+                        dc,
+                        rect(bx - halo, by - halo, bx + halo, by + halo),
+                        base,
+                        halo,
+                    );
+                    let dot = u(3);
+                    fill(
+                        dc,
+                        rect(bx - dot, by - dot, bx + dot, by + dot),
+                        t.accent,
+                        dot,
+                    );
+                }
             }
         } else if v.compact {
             fill(dc, rect(u(14), cy, width - u(14), cy + 1), t.border, 0);

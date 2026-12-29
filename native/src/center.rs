@@ -215,6 +215,7 @@ const ACTIVATED: u32 = WM_APP + 8;
 const READY: u32 = WM_APP + 10;
 // Only a palette index crosses the service boundary, never a configuration file.
 const APPEARANCE: u32 = WM_APP + 12;
+const HOST_UPDATE: u32 = WM_APP + 16;
 // OS dialogs, window dragging and cross-thread focus changes can all pump
 // nested message loops. Retain user commands until the outer loop can safely
 // update the workspace. Only the wake-up notice is expendable (timer fallback).
@@ -349,7 +350,7 @@ unsafe extern "system" fn wnd(w: HWND, msg: u32, p: WPARAM, l: LPARAM) -> LRESUL
                 0,
             );
         }
-        REGISTER..=KEYEND | ACT | FLOAT_CLOSE | FLOAT_DOCK if !floating => {
+        REGISTER..=KEYEND | ACT | FLOAT_CLOSE | FLOAT_DOCK | HOST_UPDATE if !floating => {
             enqueue(main, msg, p, l);
         }
         WM_EXITSIZEMOVE => {
@@ -1052,6 +1053,7 @@ impl Manager {
                     self.layout(false);
                 }
             }
+            HOST_UPDATE => rail::set_host_update(msg.wParam != 0),
             QUICK => {
                 if let Some(action) = self
                     .rows
@@ -1069,7 +1071,12 @@ impl Manager {
                     } else {
                         debug_assert!(matches!(
                             what,
-                            ACT | FLOAT_DOCK | FLOAT_CLOSE | QUICK | TAB_OP | SCROLL_TO
+                            ACT | FLOAT_DOCK
+                                | FLOAT_CLOSE
+                                | QUICK
+                                | TAB_OP
+                                | SCROLL_TO
+                                | HOST_UPDATE
                         ));
                         self.dispatch(&MSG {
                             hwnd: self.w,

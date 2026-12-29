@@ -24,6 +24,10 @@ MinVersion=10.0
 AllowNetworkDrive=no
 AllowUNCPath=no
 WizardStyle=modern
+WizardImageFile=wizard-side-100.bmp,wizard-side-150.bmp,wizard-side-200.bmp
+WizardSmallImageFile=wizard-small-100.bmp,wizard-small-150.bmp,wizard-small-200.bmp
+WizardImageStretch=yes
+WizardSizePercent=112,110
 SetupIconFile=doujiao.ico
 UninstallDisplayIcon={app}\dj-core.exe
 UninstallDisplayName={#ProductName} {#ReleaseLabel}
@@ -217,9 +221,40 @@ begin
   Result := not CheckForMutexes('Local\Doujiao2.Manager.default');
 end;
 
+function IsUpgrade(): Boolean;
+begin
+  Result := GetPreviousData('InstalledDirectory', '') <> '';
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := IsUpgrade() and ((PageID = wpSelectDir) or (PageID = wpSelectTasks));
+end;
+
+procedure InitializeWizard();
+begin
+  if WizardSilent() then begin
+    WizardForm.Caption := '正在更新 {#ProductName}';
+    WizardForm.PageNameLabel.Caption := '正在更新 {#ProductName} {#ReleaseLabel}';
+    WizardForm.PageDescriptionLabel.Caption := '正在替换程序文件并保留你的配置与数据，请稍候…';
+  end;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (not OfferStart()) then
+  if WizardSilent() and (CurPageID = wpInstalling) then begin
+    WizardForm.Caption := '正在更新 {#ProductName}';
+    WizardForm.PageNameLabel.Caption := '正在更新 {#ProductName} {#ReleaseLabel}';
+    WizardForm.PageDescriptionLabel.Caption := '正在替换程序文件并保留你的配置与数据，请稍候…';
+  end else if (CurPageID = wpReady) and IsUpgrade() then begin
+    WizardForm.PageNameLabel.Caption := '准备升级';
+    WizardForm.PageDescriptionLabel.Caption := '即将原位升级 {#ProductName} {#ReleaseLabel}';
+    WizardForm.ReadyLabel.Caption :=
+      '原安装目录：' +
+      GetPreviousData('InstalledDirectory', ExpandConstant('{app}')) +
+      Chr(13) + Chr(10) + '将保留配置、文档、插件数据与本地模型。单击“升级”继续。';
+    WizardForm.NextButton.Caption := '升级(&I)';
+  end else if (CurPageID = wpFinished) and (not OfferStart()) then
     WizardForm.FinishedLabel.Caption :=
       '安装已完成。另一份豆角 2.x 仍在运行。请先保存工作并从托盘退出，再从开始菜单打开安装版。';
 end;

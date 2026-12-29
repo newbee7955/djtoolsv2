@@ -18,6 +18,45 @@ pub(super) fn verify(input: std::fs::File, expected: Option<&str>) -> Result<(bo
     inspect(input, expected, None)
 }
 
+pub(super) fn stage_into(
+    mut input: std::fs::File,
+    expected_version: Option<&str>,
+    expected_sha256: Option<&str>,
+    stage: &Path,
+) -> Result<(bool, String)> {
+    use std::io::Seek;
+    if let Some(expected_hash) = expected_sha256 {
+        let size = input.metadata()?.len();
+        ensure!(size <= MAX, "便携包不能超过 512 MiB");
+        input.rewind()?;
+        let mut digest = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut counted = 0u64;
+        let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        loop {
+            crate::progress::check()?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            counted += n as u64;
+            ensure!(counted <= MAX, "便携包不能超过 512 MiB");
+            digest.update(&buf[..n]);
+            if last_report.elapsed().as_millis() >= 200 || counted == size {
+                last_report = std::time::Instant::now();
+                let pct = ((counted * 80) / size.max(1)).min(80) as u8;
+                crate::progress::report_progress("正在核验便携包完整性…", pct);
+            }
+        }
+        ensure!(
+            hex::encode(digest.finalize()).eq_ignore_ascii_case(expected_hash),
+            "便携包 SHA-256 与签名清单不一致"
+        );
+        input.rewind()?;
+    }
+    inspect(input, expected_version, Some(stage))
+}
+
 fn inspect(
     input: std::fs::File,
     expected: Option<&str>,
@@ -250,31 +289,40 @@ fn inspect(
 }
 
 pub(super) fn install(root: &Path, file: &str) -> Result<PathBuf> {
+    let key = dj_native::public_key()?;
+    let host = crate::bridge::host()?;
+    let target_dir = host.parent().context("缺少主程序目录")?.to_owned();
+    let shape = dj_native::host_release::detect_shape(&target_dir, &key)?;
+    ensure!(
+        shape.install != dj_native::host_release::InstallKind::Setup,
+        "当前为安装版，不支持使用离线 ZIP 便携包覆盖安装。请使用在线更新，或直接运行新版 Setup.exe。"
+    );
+    let _target_pin = platform::pin_dir(&target_dir)
+        .context("当前程序目录包含符号链接或不可访问，无法原位更新")?;
+    let probe = tempfile::NamedTempFile::new_in(&target_dir).context(
+        "当前程序目录没有写入权限，无法原位更新。请将便携包移至可写目录，或下载安装包手动覆盖。",
+    )?;
+    drop(probe);
+
     let input = local_input(root, file)?;
-    let parent = Path::new(file)
-        .parent()
-        .and_then(Path::to_str)
-        .context("缺少安装目录")?;
-    let path = custom_dir(root, parent)?;
-    let _parent = platform::pin_dir(&path)?;
     let stage = tempfile::Builder::new()
-        .prefix("Doujiao2-Update-")
-        .tempdir_in(path)?;
+        .prefix(".dj-update-stage-")
+        .tempdir_in(&target_dir)?;
     let _stage = platform::pin_dir(stage.path())?;
     inspect(input, None, Some(stage.path()))?;
-    let key = dj_native::public_key()?;
     let _core = dj_native::release_file(stage.path(), "dj-core.exe", &key)?;
     let _services = dj_native::release_file(stage.path(), "dj-services.exe", &key)?;
     let profile = crate::bridge::profile()?;
-    // Start the verified manager first. Only it can request the normal
-    // close workflow, which still honours a refusal from any open editor.
+    // Start the verified updater from the staged directory. It waits for the
+    // running host to exit cleanly before replacing managed files.
     std::process::Command::new(stage.path().join("dj-core.exe"))
         .current_dir(stage.path())
         .arg("--profile")
         .arg(profile)
-        .arg("--after-exit")
+        .arg("--apply-portable")
+        .arg(&target_dir)
         .spawn()
-        .context("无法启动新版本，当前应用未关闭")?;
+        .context("无法启动新版本更新程序，当前应用未关闭")?;
     Ok(stage.keep())
 }
 

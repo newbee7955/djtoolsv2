@@ -784,6 +784,7 @@ impl Runtime {
     }
 }
 pub mod catalog;
+pub mod host_release;
 mod release;
 pub use release::{distribution, release_file, sign_release, verify_release, Distribution};
 pub const GPUI_DLL: &str = "dj_gpui_v1.dll";

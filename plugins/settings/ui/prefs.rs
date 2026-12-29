@@ -1,13 +1,26 @@
-use super::super::layout::{badge, hint};
+use super::super::layout::{
+    badge, badge_tone, banner, card_divider, hint, page_container, section_title, setting_row,
+    status_row, BadgeTone,
+};
 use super::*;
-use dj_studio::prefs::{self as api, Folder, Mode as ProxyMode, Op as P, Section};
+use dj_studio::prefs::{
+    self as api, Folder, HostEdition, HostInstallKind, Mode as ProxyMode, Op as P, Section,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostUpdateAction {
+    Checking,
+    Downloading,
+    Applying,
+}
 
 pub(crate) struct Panel {
     address: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
-    feed: Entity<InputState>,
-    pending_update: Option<String>,
+    show_checksum: bool,
+    offline_expanded: bool,
+    pub(crate) active_host_op: Option<HostUpdateAction>,
     media_url: Entity<InputState>,
     media_hash: Entity<InputState>,
     douyin_cookie: Entity<InputState>,
@@ -26,8 +39,9 @@ impl Panel {
             ),
             user: entry("代理账号（可选）", true),
             password: entry("代理密码（可选）", true),
-            feed: entry("豆角 2.x 专用清单 HTTPS 地址（.json）", false),
-            pending_update: None,
+            show_checksum: false,
+            offline_expanded: false,
+            active_host_op: None,
             media_url: entry("Windows x64 独立版 HTTPS 直链（.exe）", false),
             media_hash: entry("从可信来源取得的 64 位 SHA-256", false),
             douyin_cookie: entry("粘贴抖音网页 Cookie（仅保存在本地加密配置中）", true),
@@ -52,22 +66,29 @@ fn block(name: &'static str, info: &'static str) -> Div {
 }
 
 fn result(report: &api::Report) -> Div {
-    col()
-        .flex_none()
-        .gap_1()
-        .p_3()
-        .rounded(kit::radius())
-        .bg(rgb(if report.ok {
-            kit::tokens().selected
-        } else {
-            kit::warning_bg()
-        }))
-        .child(label(report.message.clone()).text_color(if report.ok {
-            gpui::rgb(kit::tokens().accent)
-        } else {
-            rgb(kit::tokens().danger)
-        }))
-        .child(hint(format!("检查时间  {}", date(report.checked_at))))
+    let tone = if report.ok {
+        BadgeTone::Success
+    } else {
+        BadgeTone::Danger
+    };
+    banner(
+        tone,
+        format!("{} · 检查时间 {}", report.message, date(report.checked_at)),
+    )
+}
+
+fn format_mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn edition_label(edition: HostEdition, kind: HostInstallKind) -> &'static str {
+    match (edition, kind) {
+        (HostEdition::Online, HostInstallKind::Setup) => "在线安装版",
+        (HostEdition::Online, HostInstallKind::Portable) => "在线便携版",
+        (HostEdition::Offline, HostInstallKind::Setup) => "离线安装版",
+        (HostEdition::Offline, HostInstallKind::Portable) => "离线便携版",
+        (HostEdition::Standalone, _) => "开发态",
+    }
 }
 
 fn path(text: &str) -> Div {
@@ -86,28 +107,16 @@ fn submit(s: &mut Desktop, op: P, cx: &mut Ctx) {
 impl Desktop {
     pub(crate) fn received_prefs(&mut self, w: &mut Window, cx: &mut Ctx) {
         // Replace the fields to discard any edit history containing credentials.
-        let downloaded = self.desk.prefs_panel.pending_update.take();
+        let show_checksum = self.desk.prefs_panel.show_checksum;
+        let offline_expanded = self.desk.prefs_panel.offline_expanded;
         self.desk.prefs_panel = Panel::new(w, cx);
-        let v = &self.desk.prefs;
-        if downloaded.as_ref() == Some(&v.package)
-            && v.online.as_ref().is_some_and(|r| r.ok)
-            && v.update.as_ref().is_some_and(|r| r.ok)
-        {
-            let file = v.package.clone();
-            self.confirm(format!("下载和摘要校验已完成。现在验证发行签名并安装到 ZIP 旁的新目录？\n\n{file}\n\n请先保存工作。确认后将请求退出所有插件并启动新版本。取消可保留文件稍后安装。"),cx,move|s,_,cx|{
-                if s.desk.prefs.package==file{submit(s,P::InstallUpdate,cx)}
-            });
-        }
+        self.desk.prefs_panel.show_checksum = show_checksum;
+        self.desk.prefs_panel.offline_expanded = offline_expanded;
         let address = self.desk.prefs.address.clone();
         self.desk
             .prefs_panel
             .address
             .update(cx, |f, cx| f.set_value(address, w, cx));
-        let feed = self.desk.prefs.feed.clone();
-        self.desk
-            .prefs_panel
-            .feed
-            .update(cx, |f, cx| f.set_value(feed, w, cx));
     }
 
     pub(super) fn prefs_view(&self, section: Section, cx: &mut Ctx) -> impl IntoElement {
@@ -480,36 +489,572 @@ impl Desktop {
 
     fn update_prefs(&self, page: Div, cx: &mut Ctx) -> Div {
         let v = &self.desk.prefs;
-        let chosen = !v.package.is_empty();
-        let auto = v.auto_check;
-        page.child(block("主程序版本", "选择豆角 2.x 便携包 ZIP，比较版本号并校验包内文件。")
-            .child(row().child(badge(format!("当前版本  v{}", api::host_version()))))
-            .when(chosen, |d| d.child(path(&v.package)))
-            .when_some(v.update.as_ref(), |d, r| d.child(result(r)))
-            .child(row().flex_wrap()
-                .child(btn(cx, "package-pick", "选择便携包", true, |s, _, cx| {
-                    s.pick(Pick::Open, cx, |s, p, _, cx| submit(s, P::Package(Some(p)), cx))
+        let t = kit::tokens();
+        let active_op = self
+            .busy
+            .then_some(self.desk.prefs_panel.active_host_op)
+            .flatten();
+        let is_checking = active_op == Some(HostUpdateAction::Checking);
+        let is_downloading = active_op == Some(HostUpdateAction::Downloading);
+        let is_applying = active_op == Some(HostUpdateAction::Applying);
+        let is_standalone = v.edition == HostEdition::Standalone;
+        let is_setup = v.install_kind == HostInstallKind::Setup;
+        let has_cache = v
+            .host_update
+            .as_ref()
+            .is_some_and(|u| u.ready || u.partial_bytes > 0 || !u.cached_path.is_empty());
+        let report_failed = v.host_update_report.as_ref().is_some_and(|r| !r.ok);
+
+        let (status_text, status_tone) = if is_checking {
+            ("检查中…", BadgeTone::Neutral)
+        } else if is_downloading {
+            ("下载中…", BadgeTone::Accent)
+        } else if is_applying {
+            ("准备升级…", BadgeTone::Accent)
+        } else if is_standalone {
+            ("独立运行", BadgeTone::Neutral)
+        } else if v.host_update.as_ref().is_some_and(|u| u.ready) {
+            ("已就绪", BadgeTone::Success)
+        } else if v.host_update.is_some() {
+            ("有新版本", BadgeTone::Accent)
+        } else if report_failed {
+            ("检查失败", BadgeTone::Danger)
+        } else if v.host_update_report.as_ref().is_some_and(|r| r.ok) {
+            ("已是最新", BadgeTone::Success)
+        } else {
+            ("未检查", BadgeTone::Neutral)
+        };
+
+        let primary_action: AnyElement = if is_downloading {
+            kit::control("host-cancel", "取消下载", kit::Kind::Button)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    let _ = s.tx.send(Client::Cancel);
+                    s.notice = "正在取消下载…".into();
+                    cx.notify();
                 }))
-                .when(chosen, |d| d.child(btn(cx, "package-check", "重新检查", false, |s, _, cx| submit(s, P::CheckUpdate, cx)))
-                    .child(btn(cx,"package-install","安装并切换",true,|s,_,cx|{
-                        let file=&s.desk.prefs.package;
-                        s.confirm(format!("验证发行签名并将更高版本安装到 ZIP 旁的新目录？\n\n{file}\n\n请先保存工作。验证通过后将请求退出所有插件并启动新版本。保留旧目录和原有快捷方式。"),cx,|s,_,cx|submit(s,P::InstallUpdate,cx))
-                    }))
-                    .child(btn(cx, "package-folder", "打开目录", false, |s, _, cx| submit(s, P::Open(Folder::Updates), cx)))
-                    .child(btn(cx, "package-clear", "清除选择", false, |s, _, cx| submit(s, P::Package(None), cx)))))
-            .when(chosen, |d| d.child(row()
-                .child(label("打开窗口时检查这个便携包").flex_1())
-                .child(btn(cx, "package-auto", if auto { "关闭自动检查" } else { "开启自动检查" }, !auto, move |s, _, cx| submit(s, P::AutoCheck(!auto), cx)))))
-            .child(hint("旧包仅可检查。安装要求同一发布密钥签名、完整文件清单和更高的 2.x 版本。")))
-            .child(self.online_source(cx))
-            .child(block("开机启动", "登录 Windows 时静默启动当前配置，豆角会常驻系统托盘。")
-                .when_some(v.auto_start, |d, on| d.child(row()
-                    .child(label(if on { "当前用户已注册启动项" } else { "当前用户未注册启动项" }).flex_1())
-                    .child(btn(cx, "prefs-startup", if on { "关闭开机启动" } else { "开启开机启动" }, !on, move |s, _, cx| {
-                        let question = if on { "移除当前用户的豆角 2.0 启动项？" } else { "为当前 Windows 用户添加豆角 2.0 启动项？\n便携包移动后需要重新设置。" };
-                        s.confirm(question, cx, move |s, _, cx| submit(s, P::AutoStart(!on), cx))
-                    }))))
-                .when(v.auto_start.is_none(), |d| d.child(hint("此配置暂时无法管理启动项。请检查系统策略或其他安装位置的同名启动项。"))))
+                .into_any_element()
+        } else if is_applying {
+            kit::control("host-applying", "正在切换…", kit::Kind::Disabled).into_any_element()
+        } else if is_checking {
+            kit::control("host-checking", "检查中…", kit::Kind::Disabled).into_any_element()
+        } else if is_standalone {
+            kit::control("host-check-disabled", "检查更新", kit::Kind::Disabled).into_any_element()
+        } else if let Some(u) = &v.host_update {
+            if u.ready {
+                let target_ver = u.version.clone();
+                let abi_note = if v.edition == HostEdition::Online && u.runtime_abi_changed {
+                    "\n\n注意：此版本包含共享运行时更新。重启后请保持联网，应用设置将自动更新，其余插件需在插件中心同步更新。"
+                } else {
+                    ""
+                };
+                btn(cx, "host-apply", "立即升级并重启", true, move |s, _, cx| {
+                    let msg = format!(
+                        "确认立即升级至豆角 v{target_ver} 并重启？\n\n请先保存正在编辑的内容。升级期间将安全退出所有插件，完成后自动启动新版本。{abi_note}"
+                    );
+                    s.confirm(msg, cx, |s, _, cx| submit(s, P::ApplyHostUpdate, cx));
+                })
+                .into_any_element()
+            } else if u.partial_bytes > 0 && u.partial_bytes < u.size {
+                btn(cx, "host-resume", "继续下载", true, |s, _, cx| {
+                    submit(s, P::DownloadHostUpdate, cx)
+                })
+                .into_any_element()
+            } else {
+                let caption = if u.size > 0 {
+                    format!("下载更新（{}）", format_mib(u.size))
+                } else {
+                    "下载更新".to_owned()
+                };
+                btn(cx, "host-download", caption, true, |s, _, cx| {
+                    submit(s, P::DownloadHostUpdate, cx)
+                })
+                .into_any_element()
+            }
+        } else {
+            btn(cx, "host-check", "检查更新", true, |s, _, cx| {
+                submit(s, P::CheckHostUpdate, cx)
+            })
+            .into_any_element()
+        };
+
+        let header_row = row()
+            .id("host-update-header")
+            .flex_wrap()
+            .w_full()
+            .gap(kit::space(1.5))
+            .child(
+                row()
+                    .flex_none()
+                    .justify_center()
+                    .size(px(40.))
+                    .rounded(kit::radius())
+                    .bg(rgb(t.surface_subtle()))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle()))
+                    .child(kit::glyph("center", t.text, 22.)),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .gap(px(4.))
+                    .child(heading(format!("豆角 v{}", api::host_version())))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(kit::space(0.75))
+                            .child(badge_tone(
+                                edition_label(v.edition, v.install_kind),
+                                BadgeTone::Neutral,
+                            ))
+                            .child(badge_tone(status_text, status_tone)),
+                    ),
+            )
+            .child(primary_action);
+
+        let hero_header: AnyElement = if is_standalone {
+            header_row.into_any_element()
+        } else {
+            let owner = cx.weak_entity();
+            kit::row_actions(
+                header_row,
+                "host-more",
+                "更多更新操作",
+                move |mut menu, _, _| {
+                    let recheck = owner.clone();
+                    let open_cache = owner.clone();
+                    menu = menu
+                        .item(kit::menu_item("重新检查", move |_, _, cx| {
+                            let _ = recheck.update(cx, |s, cx| {
+                                if !s.busy {
+                                    submit(s, P::CheckHostUpdate, cx);
+                                }
+                            });
+                        }))
+                        .item(kit::menu_item("打开缓存目录", move |_, _, cx| {
+                            let _ = open_cache.update(cx, |s, cx| {
+                                if !s.busy {
+                                    submit(s, P::Open(Folder::HostUpdates), cx);
+                                }
+                            });
+                        }));
+                    if has_cache {
+                        let discard = owner.clone();
+                        menu = menu.item(kit::menu_item("丢弃缓存", move |_, _, cx| {
+                            let _ = discard.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.confirm(
+                                        "丢弃已下载的更新缓存？之后可随时重新下载。",
+                                        cx,
+                                        |s, _, cx| submit(s, P::DiscardHostUpdate, cx),
+                                    );
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                },
+            )
+            .into_any_element()
+        };
+
+        let mut hero = card().flex_none().gap(kit::space(1.5)).child(hero_header);
+
+        if is_downloading || is_applying {
+            let stage_msg = if !self.notice.is_empty() {
+                self.notice.clone()
+            } else if is_downloading {
+                "正在下载官方更新包…".to_owned()
+            } else {
+                "正在校验并准备切换新版本…".to_owned()
+            };
+            hero = hero.child(
+                col()
+                    .flex_none()
+                    .w_full()
+                    .gap(kit::space(1.))
+                    .p(kit::space(1.5))
+                    .rounded(kit::radius())
+                    .bg(rgb(t.surface_subtle()))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle()))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(kit::space(1.))
+                            .child(kit::glyph("loader", t.muted, 16.))
+                            .child(
+                                label(stage_msg)
+                                    .flex_1()
+                                    .text_color(rgb(t.text))
+                                    .line_clamp(2),
+                            )
+                            .when_some(self.desk.busy_percent, |d, pct| {
+                                d.child(badge_tone(format!("{pct}%"), BadgeTone::Accent))
+                            }),
+                    )
+                    .child(kit::progress_bar(self.desk.busy_percent)),
+            );
+        } else if is_checking {
+            hero = hero.child(banner(
+                BadgeTone::Accent,
+                "正在连接官方更新源并校验签名清单…",
+            ));
+        } else {
+            if let Some(u) = &v.host_update {
+                let show_sha = self.desk.prefs_panel.show_checksum;
+                let mut summary = col()
+                    .flex_none()
+                    .w_full()
+                    .gap(kit::space(1.))
+                    .p(kit::space(1.5))
+                    .rounded(kit::radius())
+                    .bg(rgb(t.surface_subtle()))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle()))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .w_full()
+                            .gap(kit::space(1.))
+                            .child(
+                                div()
+                                    .text_size(kit::font(1.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(format!("v{} → v{}", api::host_version(), u.version)),
+                            )
+                            .when(!u.tag.is_empty(), |d| {
+                                d.child(badge_tone(u.tag.clone(), BadgeTone::Neutral))
+                            })
+                            .child(div().flex_1())
+                            .child(hint(if u.size > 0 {
+                                format!("{} · {}", u.file, format_mib(u.size))
+                            } else {
+                                u.file.clone()
+                            })),
+                    );
+                if u.partial_bytes > 0 && !u.ready && u.size > 0 {
+                    summary = summary.child(hint(format!(
+                        "已缓存 {} / {}，点击「继续下载」可断点续传",
+                        format_mib(u.partial_bytes),
+                        format_mib(u.size)
+                    )));
+                }
+                if !u.notes.trim().is_empty() {
+                    summary = summary.child(
+                        div()
+                            .min_w_0()
+                            .text_size(kit::font(-1.))
+                            .text_color(rgb(t.text))
+                            .child(u.notes.trim().to_owned()),
+                    );
+                }
+                if u.runtime_abi_changed {
+                    summary = summary.child(banner(
+                        BadgeTone::Warning,
+                        "此版本变更了插件运行时接口（runtimeAbi）。重启后，在线版用户需在插件中心同步更新受影响的插件。",
+                    ));
+                }
+                if !u.sha256.is_empty() {
+                    summary = summary.child(
+                        row().child(
+                            kit::control(
+                                "host-toggle-sha",
+                                if show_sha {
+                                    "收起校验摘要"
+                                } else {
+                                    "查看 SHA-256 校验值"
+                                },
+                                kit::Kind::Ghost,
+                            )
+                            .h(kit::height(-13))
+                            .text_size(kit::font(-2.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.desk.prefs_panel.show_checksum =
+                                    !s.desk.prefs_panel.show_checksum;
+                                cx.notify();
+                            })),
+                        ),
+                    );
+                    if show_sha {
+                        summary = summary.child(
+                            col()
+                                .flex_none()
+                                .w_full()
+                                .gap(px(4.))
+                                .p(kit::space(1.))
+                                .rounded(kit::radius())
+                                .bg(rgb(t.panel))
+                                .border_1()
+                                .border_color(rgb(t.border_subtle()))
+                                .child(hint(format!("SHA-256  {}", u.sha256)))
+                                .when(!u.cached_path.is_empty(), |d| {
+                                    d.child(hint(format!("缓存文件  {}", u.cached_path)))
+                                }),
+                        );
+                    }
+                }
+                hero = hero.child(summary);
+            }
+            if let Some(r) = &v.host_update_report {
+                if !r.ok {
+                    hero = hero.child(result(r));
+                    if !is_standalone {
+                        hero = hero.child(
+                            row()
+                                .flex_wrap()
+                                .child(btn(cx, "host-retry", "重试", false, |s, _, cx| {
+                                    submit(s, P::CheckHostUpdate, cx)
+                                }))
+                                .child(btn(
+                                    cx,
+                                    "host-goto-network",
+                                    "前往网络与代理",
+                                    false,
+                                    |s, w, cx| {
+                                        s.setting_section(
+                                            super::Section::Other(Section::Network),
+                                            w,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                        );
+                    }
+                } else if v.host_update.is_none() {
+                    hero = hero.child(result(r));
+                }
+            } else if is_standalone && v.host_update.is_none() {
+                hero = hero.child(banner(
+                    BadgeTone::Neutral,
+                    "当前为开发态独立运行模式，不检查或下载官方在线更新。",
+                ));
+            }
+        }
+
+        hero = hero.child(card_divider()).child(setting_row(
+            "启动时自动检查更新",
+            "后台读取官方签名清单并提醒新版本，不会自动下载或安装。",
+            kit::switch(
+                cx,
+                "host-auto-update",
+                v.auto_host_update,
+                is_standalone,
+                |s, on, _, cx| submit(s, P::AutoHostUpdate(on), cx),
+            ),
+        ));
+
+        let startup_card = card()
+            .flex_none()
+            .gap(kit::space(1.))
+            .child(section_title("启动与系统"))
+            .child(match v.auto_start {
+                Some(on) => col()
+                    .flex_none()
+                    .child(setting_row(
+                        "开机静默启动",
+                        "登录 Windows 时在后台启动当前配置并常驻系统托盘。",
+                        kit::switch(cx, "prefs-startup", on, false, move |s, next, _, cx| {
+                            let question = if next {
+                                "为当前 Windows 用户添加豆角 2.0 启动项？\n便携包移动后需要重新设置。"
+                            } else {
+                                "移除当前用户的豆角 2.0 启动项？"
+                            };
+                            s.confirm(question, cx, move |s, _, cx| {
+                                submit(s, P::AutoStart(next), cx)
+                            });
+                        }),
+                    )),
+                None => col()
+                    .flex_none()
+                    .gap(kit::space(1.))
+                    .child(setting_row(
+                        "开机静默启动",
+                        "登录 Windows 时在后台启动当前配置并常驻系统托盘。",
+                        kit::switch(cx, "prefs-startup-disabled", false, true, |_, _, _, _| {}),
+                    ))
+                    .child(banner(
+                        BadgeTone::Warning,
+                        "此配置暂时无法管理启动项。请检查系统策略、隔离测试配置或其他安装位置的同名启动项。",
+                    )),
+            });
+
+        let chosen = !v.package.is_empty();
+        let expanded = self.desk.prefs_panel.offline_expanded;
+        let mut offline_card = card().flex_none().gap(kit::space(1.)).child(
+            kit::interactive(
+                row()
+                    .id("offline-update-toggle")
+                    .w_full()
+                    .justify_between()
+                    .rounded(kit::radius())
+                    .py(px(2.))
+                    .gap(kit::space(1.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .gap(kit::space(1.))
+                            .child(section_title("离线便携包更新"))
+                            .child(badge_tone(
+                                if chosen { "已选择" } else { "备用" },
+                                BadgeTone::Neutral,
+                            )),
+                    )
+                    .child(kit::glyph(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        t.muted,
+                        16.,
+                    )),
+            )
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.desk.prefs_panel.offline_expanded = !s.desk.prefs_panel.offline_expanded;
+                cx.notify();
+            })),
+        );
+
+        if expanded {
+            offline_card = offline_card.child(card_divider());
+            if is_setup {
+                offline_card = offline_card.child(banner(
+                    BadgeTone::Warning,
+                    "当前为安装版（Setup），已禁用离线便携包 ZIP 直接覆盖安装。请使用上方官方在线更新，或运行新版 Setup.exe 原位升级。",
+                ));
+            }
+            let (pkg_tone, pkg_status) = match v.update.as_ref() {
+                Some(r) if r.ok => (BadgeTone::Success, "校验通过"),
+                Some(_) => (BadgeTone::Danger, "校验未通过"),
+                None if chosen => (BadgeTone::Accent, "待检查"),
+                None => (BadgeTone::Neutral, "未选择"),
+            };
+            let pkg_detail = if chosen {
+                v.package.as_str()
+            } else {
+                "选择本地豆角 2.x 便携包 ZIP，比较版本号并校验包内签名清单。"
+            };
+            let pkg_action: AnyElement = if chosen && is_setup {
+                kit::control(
+                    "package-install-disabled",
+                    "安装并切换",
+                    kit::Kind::Disabled,
+                )
+                .into_any_element()
+            } else if chosen {
+                btn(cx, "package-install", "安装并切换", true, |s, _, cx| {
+                    let file = &s.desk.prefs.package;
+                    s.confirm(
+                        format!(
+                            "校验发行签名并原位更新当前程序目录？\n\n{file}\n\n请先保存工作。验证通过后将请求退出所有插件，仅替换受管文件并保留现有路径、快捷方式、配置与数据；若切换失败将自动回滚。"
+                        ),
+                        cx,
+                        |s, _, cx| submit(s, P::InstallUpdate, cx),
+                    );
+                })
+                .into_any_element()
+            } else {
+                btn(cx, "package-pick", "选择便携包", true, |s, _, cx| {
+                    s.pick(Pick::Open, cx, |s, p, _, cx| {
+                        submit(s, P::Package(Some(p)), cx)
+                    })
+                })
+                .into_any_element()
+            };
+            let pkg_row = status_row(
+                "offline-pkg-row",
+                if chosen {
+                    "已选便携包"
+                } else {
+                    "离线便携包 ZIP"
+                },
+                pkg_detail,
+                pkg_tone,
+                pkg_status,
+                Some(pkg_action),
+            );
+            let owner = cx.weak_entity();
+            offline_card = offline_card.child(kit::row_actions(
+                pkg_row,
+                "offline-pkg-actions",
+                "离线包操作",
+                move |mut menu, _, _| {
+                    let pick_owner = owner.clone();
+                    menu = menu.item(kit::menu_item(
+                        if chosen {
+                            "重新选择便携包"
+                        } else {
+                            "选择便携包"
+                        },
+                        move |_, _, cx| {
+                            let _ = pick_owner.update(cx, |s, cx| {
+                                if !s.busy {
+                                    s.pick(Pick::Open, cx, |s, p, _, cx| {
+                                        submit(s, P::Package(Some(p)), cx)
+                                    });
+                                }
+                            });
+                        },
+                    ));
+                    if chosen {
+                        let recheck = owner.clone();
+                        let open_dir = owner.clone();
+                        let clear = owner.clone();
+                        menu = menu
+                            .item(kit::menu_item("重新检查", move |_, _, cx| {
+                                let _ = recheck.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        submit(s, P::CheckUpdate, cx);
+                                    }
+                                });
+                            }))
+                            .item(kit::menu_item("打开所在目录", move |_, _, cx| {
+                                let _ = open_dir.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        submit(s, P::Open(Folder::Updates), cx);
+                                    }
+                                });
+                            }))
+                            .item(kit::menu_item("清除选择", move |_, _, cx| {
+                                let _ = clear.update(cx, |s, cx| {
+                                    if !s.busy {
+                                        submit(s, P::Package(None), cx);
+                                    }
+                                });
+                            }));
+                    }
+                    menu
+                },
+            ));
+            if let Some(r) = &v.update {
+                offline_card = offline_card.child(result(r));
+            }
+            if chosen {
+                offline_card = offline_card.child(setting_row(
+                    "打开窗口时检查此便携包",
+                    "仅在本地比较版本号与清单，不会联网。",
+                    kit::switch(
+                        cx,
+                        "package-auto",
+                        v.auto_check,
+                        false,
+                        move |s, next, _, cx| submit(s, P::AutoCheck(next), cx),
+                    ),
+                ));
+            }
+            offline_card = offline_card.child(hint(
+                "旧包仅可检查。安装要求同一发布密钥签名、完整文件清单和更高的 2.x 版本。",
+            ));
+        }
+
+        page.child(
+            page_container(780.)
+                .child(hero)
+                .child(startup_card)
+                .child(offline_card),
+        )
     }
 
     fn media_source(&self, cx: &mut Ctx) -> Div {
@@ -533,45 +1078,5 @@ impl Desktop {
                 s.confirm(format!("从以下地址下载 FFmpeg？\n\n{url}\n\n请确认已从可信来源取得 SHA-256。\n{sha256}"),cx,
                     move |s,_,cx| submit(s,P::DownloadMedia{url,sha256},cx))
             })))
-    }
-
-    fn online_source(&self, cx: &mut Ctx) -> Div {
-        let view = &self.desk.prefs;
-        let configured = !view.feed.is_empty();
-        let auto = view.auto_feed;
-        let mut card=block("在线更新", "默认仅检查本地便携包。可选填可信的 2.x 清单地址，保存不会联网。")
-            .child(kit::input(&self.desk.prefs_panel.feed))
-            .child(hint("清单需包含 version、url（HTTPS ZIP 直链）和 sha256 三个字符串字段。只支持 2.x，禁止重定向。"))
-            .child(row().flex_wrap()
-                .child(btn(cx,"feed-save","保存更新源",false,|s,_,cx|{
-                    let value=s.desk.prefs_panel.feed.read(cx).value().to_string();
-                    submit(s,P::Feed(value),cx)
-                }))
-                .when(configured, |d|d
-                    .child(btn(cx,"feed-check","检查已保存的更新源",true,|s,_,cx|{
-                        let link=&s.desk.prefs.feed;
-                        s.confirm(format!("联网读取以下 2.x 更新清单？\n\n{link}\n\n此操作只检查版本，下载便携包需单独确认。"),cx,
-                            |s,_,cx|submit(s,P::CheckFeed,cx))
-                    }))
-                    .child(btn(cx,"feed-auto",if auto {"关闭启动联网检查"} else {"开启启动联网检查"},false,move |s,_,cx|{
-                        if auto {submit(s,P::AutoFeed(false),cx)} else {
-                            let link=&s.desk.prefs.feed;
-                            s.confirm(format!("允许公共服务在启动时联网检查以下更新清单？\n\n{link}\n\n下载和安装仍需单独确认。"),cx,|s,_,cx|submit(s,P::AutoFeed(true),cx))
-                        }
-                    }))
-                    .child(btn(cx,"feed-remove","清除更新源",false,|s,_,cx|submit(s,P::Feed(String::new()),cx)))))
-            .when_some(view.online.as_ref(),|d,r|d.child(result(r)));
-        if let Some(candidate) = &view.available {
-            let value = candidate.clone();
-            card=card.child(path(&candidate.url))
-                .child(hint(format!("SHA-256  {}",candidate.sha256)))
-                .child(row().child(btn(cx,"feed-download","下载到新文件",true,move |s,_,cx|{
-                    let message=format!("下载豆角 v{} 的便携包？\n\n{}\n\n请确认信任此来源。下载后将校验版本及 SHA-256，安装与切换还需确认。",value.version,value.url);
-                    s.confirm(message,cx,|s,_,cx|{
-                        s.pick(Pick::Save("zip".into()),cx,|s,p,_,cx|{s.desk.prefs_panel.pending_update=Some(p.clone());submit(s,P::Download(p),cx)})
-                    })
-                })));
-        }
-        card
     }
 }

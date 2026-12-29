@@ -1,11 +1,15 @@
 //! Profile-scoped native settings. Only the core ever handles decrypted proxy credentials.
 use anyhow::{ensure, Context, Result};
-use dj_studio::prefs::{host_version, AlbumModelView, Folder, Mode, Op, Report, View};
+use dj_studio::prefs::{
+    host_version, AlbumModelView, Folder, HostEdition, HostInstallKind, HostUpdateView, Mode, Op,
+    Report, View,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+mod host_update;
 mod media;
 mod network;
 mod package;
@@ -15,7 +19,7 @@ mod tests;
 mod transfer;
 
 const FILE: &str = dj_profile::PREFERENCES;
-const LAST_FEED: &str = "version-check.dat";
+const LAST_HOST_UPDATE: &str = "host-update-check.dat";
 #[cfg(test)]
 #[test]
 fn selected_backup_groups_preserve_unselected_settings() -> Result<()> {
@@ -43,28 +47,78 @@ fn selected_backup_groups_preserve_unselected_settings() -> Result<()> {
     Ok(())
 }
 #[derive(Default, Serialize, Deserialize)]
-struct FeedStatus {
-    url: String,
+struct HostUpdateStatus {
+    version: String,
     result: Report,
 }
 
+fn effective_auto_host_update(cfg: &Settings, edition: dj_native::host_release::Edition) -> bool {
+    cfg.auto_host_update
+        .unwrap_or(matches!(edition, dj_native::host_release::Edition::Online))
+}
+
 #[cfg(feature = "settings")]
-pub(super) fn check_on_start(root: &Path) -> Result<()> {
-    let cfg: Settings = crate::vault::load(&root.join(FILE))?;
-    if !cfg.auto_feed || cfg.feed.is_empty() {
+pub(super) fn check_host_on_start(
+    root: &Path,
+    host: &Path,
+    manager_pid: u32,
+    class: &[u16],
+) -> Result<()> {
+    let key = dj_native::public_key()?;
+    let base = host.parent().context("缺少宿主目录")?;
+    let shape = dj_native::host_release::detect_shape(base, &key)?;
+    if matches!(shape.edition, dj_native::host_release::Edition::Standalone) {
         return Ok(());
     }
-    let result = report(
-        transfer::check(&cfg.feed, cfg.proxy()?.as_deref())
-            .map(|(msg, _)| format!("启动检查 · {msg}。下载前请重新检查更新源。")),
-    );
-    crate::vault::save(
-        &root.join(LAST_FEED),
-        &FeedStatus {
-            url: cfg.feed,
-            result,
-        },
-    )
+    if let Ok(Some(rel)) = dj_native::host_release::current(root, &key) {
+        if !host_update::is_newer(&rel.version) {
+            let _ = host_update::sweep_stale_artifacts(root, &[]);
+        }
+    }
+    let cfg: Settings = crate::vault::load(&root.join(FILE))?;
+    if !effective_auto_host_update(&cfg, shape.edition) {
+        let cached_available = dj_native::host_release::current(root, &key)
+            .ok()
+            .flatten()
+            .is_some_and(|rel| {
+                rel.artifact_for(shape).is_some() && host_update::is_newer(&rel.version)
+            });
+        host_update::notify_host(manager_pid, class, cached_available);
+        return Ok(());
+    }
+    let origin = host_update::source_origin()?;
+    let allow_http = origin.scheme() == "http";
+    let proxy = cfg.proxy()?;
+    match host_update::fetch_manifest_from(root, &origin, proxy.as_deref(), allow_http, &key) {
+        Ok(rel) => {
+            let available =
+                rel.artifact_for(shape).is_some() && host_update::is_newer(&rel.version);
+            let msg = if available {
+                format!("启动检查 · 发现新版本 v{}", rel.version)
+            } else {
+                format!("启动检查 · 当前已是最新版本（v{}）", host_version())
+            };
+            let _ = crate::vault::save(
+                &root.join(LAST_HOST_UPDATE),
+                &HostUpdateStatus {
+                    version: rel.version,
+                    result: report(Ok(msg)),
+                },
+            );
+            host_update::notify_host(manager_pid, class, available);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = crate::vault::save(
+                &root.join(LAST_HOST_UPDATE),
+                &HostUpdateStatus {
+                    version: String::new(),
+                    result: report(Err(anyhow::anyhow!("启动检查失败 · {e}"))),
+                },
+            );
+            Err(e)
+        }
+    }
 }
 const DOUYIN_AUTH_FILE: &str = dj_profile::AUTH;
 
@@ -88,17 +142,18 @@ struct Settings {
     media_hash: String,
     package: String,
     auto_check: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     auto_feed: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     feed: String,
+    #[serde(default)]
+    auto_host_update: Option<bool>,
 }
 
 pub struct Service {
     root: PathBuf,
     settings: Settings,
     status: View,
-    checked_feed: Option<std::time::Instant>,
 }
 
 fn report(result: Result<String>) -> Report {
@@ -159,7 +214,6 @@ impl Service {
             root: root.into(),
             settings,
             status: View::default(),
-            checked_feed: None,
         })
     }
     pub fn consumer_view(&self) -> View {
@@ -176,7 +230,6 @@ impl Service {
         settings.validate_network()?;
         let mut service = Self {
             root: root.to_path_buf(),
-            checked_feed: None,
             settings,
             status: View {
                 auto_start: platform::startup(root).ok(),
@@ -256,18 +309,64 @@ impl Service {
                 error: g.error,
             })
             .collect();
-        View {
-            lan: dj_profile::lan(&self.root).unwrap_or_default(),
-            auto_feed: cfg.auto_feed,
-            online: self.status.online.clone().or_else(|| {
-                if !cfg.auto_feed {
+        let shape = host_update::current_shape();
+        let edition = match shape.edition {
+            dj_native::host_release::Edition::Online => HostEdition::Online,
+            dj_native::host_release::Edition::Offline => HostEdition::Offline,
+            dj_native::host_release::Edition::Standalone => HostEdition::Standalone,
+        };
+        let install_kind = match shape.install {
+            dj_native::host_release::InstallKind::Setup => HostInstallKind::Setup,
+            dj_native::host_release::InstallKind::Portable => HostInstallKind::Portable,
+        };
+        let auto_host_update = effective_auto_host_update(cfg, shape.edition);
+        let host_base = crate::bridge::host()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_owned));
+        let host_update = dj_native::public_key()
+            .ok()
+            .and_then(|key| {
+                dj_native::host_release::current(&self.root, &key)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|rel| {
+                if !host_update::is_newer(&rel.version) {
                     return None;
                 }
-                let recent = crate::vault::load::<FeedStatus>(&self.root.join(LAST_FEED)).ok()?;
-                (recent.url == cfg.feed
-                    && dj_catalog::now().saturating_sub(recent.result.checked_at as u64) < 86400)
-                    .then_some(recent.result)
-            }),
+                let artifact = rel.artifact_for(shape)?;
+                let (partial_bytes, ready, cached_path) =
+                    host_update::cached_state(&self.root, artifact);
+                let abi_changed =
+                    host_update::runtime_abi_changed(&self.root, host_base.as_deref(), &rel);
+                Some(HostUpdateView {
+                    version: rel.version.clone(),
+                    tag: rel.tag.clone(),
+                    notes: rel.notes.clone(),
+                    file: artifact.file.clone(),
+                    size: artifact.size,
+                    sha256: artifact.sha256.clone(),
+                    partial_bytes,
+                    runtime_abi_changed: abi_changed,
+                    ready,
+                    cached_path,
+                })
+            });
+        let host_update_report = self.status.host_update_report.clone().or_else(|| {
+            let recent =
+                crate::vault::load::<HostUpdateStatus>(&self.root.join(LAST_HOST_UPDATE)).ok()?;
+            (dj_catalog::now().saturating_sub(recent.result.checked_at as u64) < 86400)
+                .then_some(recent.result)
+        });
+        View {
+            lan: dj_profile::lan(&self.root).unwrap_or_default(),
+            edition,
+            install_kind,
+            auto_host_update,
+            host_update,
+            host_update_report,
+            auto_feed: false,
+            online: None,
             mode: cfg.mode,
             address: cfg.address.clone(),
             authenticated: !cfg.user.is_empty(),
@@ -288,7 +387,7 @@ impl Service {
             media_path: cfg.media_path.clone(),
             media_hash: cfg.media_hash.clone(),
             package: cfg.package.clone(),
-            feed: cfg.feed.clone(),
+            feed: String::new(),
             auto_check: cfg.auto_check,
             ..self.status.clone()
         }
@@ -321,17 +420,20 @@ impl Service {
     }
 
     /// Limit both export and restore to whole groups. Legacy files contain all
-    /// three groups, with feed fields optional in early versions.
+    /// three groups; deprecated feed fields are accepted and ignored.
     pub fn select_backup(json: Value, selected: [bool; 3]) -> Result<Option<Value>> {
         const GROUPS: [&[&str]; 3] = [
             &["mode", "address", "user", "password"],
             &["workspace", "downloads", "media_path", "media_hash"],
-            &["package", "auto_check", "auto_feed", "feed"],
+            &["package", "auto_check", "auto_host_update"],
         ];
+        const LEGACY_IGNORED: [&str; 2] = ["auto_feed", "feed"];
         let map = json.as_object().context("应用设置备份格式无效")?;
         ensure!(
-            map.keys()
-                .all(|k| GROUPS.iter().any(|g| g.contains(&k.as_str()))),
+            map.keys().all(|k| {
+                GROUPS.iter().any(|g| g.contains(&k.as_str()))
+                    || LEGACY_IGNORED.contains(&k.as_str())
+            }),
             "未知的设置字段"
         );
         let mut result = serde_json::Map::new();
@@ -342,8 +444,7 @@ impl Service {
             for &key in fields {
                 let value = match map.get(key) {
                     Some(v) => v.clone(),
-                    None if key == "auto_feed" => false.into(),
-                    None if key == "feed" => "".into(),
+                    None if key == "auto_host_update" => Value::Null,
                     None => anyhow::bail!("应用设置备份缺少字段 {key}"),
                 };
                 result.insert(key.to_owned(), value);
@@ -361,11 +462,15 @@ impl Service {
         let mut cfg: Settings =
             serde_json::from_value(merged).map_err(|_| anyhow::anyhow!("应用设置备份格式无效"))?;
         cfg.validate_network()?;
-        // A backup cannot grant network consent to a new feed.
-        cfg.auto_feed = cfg.auto_feed && self.settings.auto_feed && cfg.feed == self.settings.feed;
-        if json.get("feed").is_some() && !cfg.feed.is_empty() {
-            transfer::feed(&cfg.feed)?;
-        }
+        // Legacy custom feed fields are ignored on restore and never persisted.
+        cfg.auto_feed = false;
+        cfg.feed.clear();
+        // A backup must never escalate auto_host_update to Some(true) without existing consent.
+        cfg.auto_host_update = match (self.settings.auto_host_update, cfg.auto_host_update) {
+            (Some(false), _) => Some(false),
+            (existing, Some(true)) | (existing, None) => existing,
+            (_, Some(false)) => Some(false),
+        };
         let mut skipped = Vec::new();
         if strict_paths {
             for dir in [&cfg.workspace, &cfg.downloads].into_iter().flatten() {
@@ -419,7 +524,6 @@ impl Service {
     pub fn import(&mut self, json: Value) -> Result<Vec<String>> {
         let (next, skipped) = self.decoded(&json, false)?;
         self.save(next)?;
-        self.checked_feed = None;
         self.status = View {
             auto_start: self.status.auto_start,
             ..Default::default()
@@ -451,6 +555,11 @@ impl Service {
             }
             Folder::AlbumModels => {
                 let dir = dj_album_models::models_dir(&self.root);
+                std::fs::create_dir_all(&dir)?;
+                dir
+            }
+            Folder::HostUpdates => {
+                let dir = dj_native::host_release::directory(&self.root);
                 std::fs::create_dir_all(&dir)?;
                 dir
             }
@@ -618,67 +727,114 @@ impl Service {
             Op::InstallUpdate => {
                 let installed = package::install(&self.root, &self.settings.package)?;
                 self.status.notice = format!(
-                    "新版本已安装到 {}，正在请求安全退出并切换。若取消退出，可以从新目录启动。",
+                    "新版本已暂存至 {}，正在请求安全退出并原位切换。若取消退出，当前版本将保持不变，可稍后重新发起切换。",
                     installed.display()
                 );
             }
-            Op::AutoFeed(on) => {
-                if on {
-                    transfer::feed(&next.feed)?;
+            Op::CheckHostUpdate => {
+                self.status.host_update_report = None;
+                let shape = host_update::current_shape();
+                if matches!(shape.edition, dj_native::host_release::Edition::Standalone) {
+                    self.status.host_update_report = Some(report(Err(anyhow::anyhow!(
+                        "当前为开发独立运行模式，不检查官方在线更新"
+                    ))));
+                } else {
+                    let outcome = (|| -> Result<String> {
+                        let base = host_update::source_origin()?;
+                        let allow_http = base.scheme() == "http";
+                        let key = dj_native::public_key()?;
+                        let rel = host_update::fetch_manifest_from(
+                            &self.root,
+                            &base,
+                            self.proxy()?.as_deref(),
+                            allow_http,
+                            &key,
+                        )?;
+                        let available = rel.artifact_for(shape).is_some()
+                            && host_update::is_newer(&rel.version);
+                        let msg = if available {
+                            format!("发现新版本 · v{}", rel.version)
+                        } else {
+                            format!("当前已是最新版本（v{}）", host_version())
+                        };
+                        let _ = crate::vault::save(
+                            &self.root.join(LAST_HOST_UPDATE),
+                            &HostUpdateStatus {
+                                version: rel.version,
+                                result: report(Ok(msg.clone())),
+                            },
+                        );
+                        host_update::notify_host_from_controller(available);
+                        Ok(msg)
+                    })();
+                    self.status.host_update_report = Some(report(outcome));
                 }
-                next.auto_feed = on;
+            }
+            Op::DownloadHostUpdate => {
+                let shape = host_update::current_shape();
+                ensure!(
+                    !matches!(shape.edition, dj_native::host_release::Edition::Standalone),
+                    "当前为开发独立运行模式，不支持在线下载更新"
+                );
+                let key = dj_native::public_key()?;
+                let rel = dj_native::host_release::current(&self.root, &key)?
+                    .context("尚未检测到更新清单，请先检查更新")?;
+                ensure!(
+                    host_update::is_newer(&rel.version),
+                    "当前已是最新版本（v{}）",
+                    host_version()
+                );
+                let artifact = rel
+                    .artifact_for(shape)
+                    .context("当前发行形态不支持自动在线更新")?;
+                let base = host_update::source_origin()?;
+                let allow_http = base.scheme() == "http";
+                let path = host_update::download_artifact_from(
+                    &self.root,
+                    &base,
+                    &rel,
+                    artifact,
+                    self.proxy()?.as_deref(),
+                    allow_http,
+                )?;
+                self.status.notice =
+                    format!("更新包 v{} 已下载并校验完成，可立即安装。", rel.version);
+                self.status.host_update_report =
+                    Some(report(Ok(format!("已就绪 · {}", path.display()))));
+                host_update::notify_host_from_controller(true);
+            }
+            Op::ApplyHostUpdate => {
+                let shape = host_update::current_shape();
+                ensure!(
+                    !matches!(shape.edition, dj_native::host_release::Edition::Standalone),
+                    "当前为开发独立运行模式，不支持自动安装更新"
+                );
+                let key = dj_native::public_key()?;
+                let rel = dj_native::host_release::current(&self.root, &key)?
+                    .context("尚未检测到更新清单，请先检查更新")?;
+                let artifact = rel
+                    .artifact_for(shape)
+                    .context("当前发行形态不支持自动在线更新")?;
+                let host = crate::bridge::host()?;
+                self.status.notice =
+                    host_update::launch_apply(&self.root, &host, shape, &rel, artifact)?;
+            }
+            Op::DiscardHostUpdate => {
+                host_update::discard(&self.root, dj_native::public_key().ok().as_ref())?;
+                self.status.host_update_report = None;
+                self.status.notice = "已清除本地更新下载缓存".into();
+                let still_available = self.view().host_update.is_some();
+                host_update::notify_host_from_controller(still_available);
+            }
+            Op::AutoHostUpdate(on) => {
+                next.auto_host_update = Some(on);
                 self.save(next)?;
                 self.status.notice = if on {
-                    "启动时自动检查在线更新"
+                    "已开启启动时自动检查官方更新"
                 } else {
-                    "已关闭启动联网检查"
+                    "已关闭启动时自动检查官方更新"
                 }
                 .into();
-            }
-            Op::Feed(value) => {
-                next.auto_feed = false;
-                next.feed = value.trim().to_owned();
-                if !next.feed.is_empty() {
-                    transfer::feed(&next.feed)?;
-                }
-                self.save(next)?;
-                self.checked_feed = None;
-                self.status.online = None;
-                self.status.available = None;
-                self.status.notice = "更新源已保存，只有手动检查时才会联网".into();
-            }
-            Op::CheckFeed => {
-                self.checked_feed = None;
-                self.status.available = None;
-                let outcome = transfer::check(&self.settings.feed, self.proxy()?.as_deref());
-                self.status.online = Some(report(outcome.map(|(message, candidate)| {
-                    self.status.available = candidate;
-                    self.checked_feed = Some(std::time::Instant::now());
-                    message
-                })));
-            }
-            Op::Download(target) => {
-                ensure!(
-                    self.checked_feed
-                        .is_some_and(|t| t.elapsed().as_secs() <= 600),
-                    "清单已过期，请重新检查"
-                );
-                let candidate = self.status.available.as_ref().context("请先检查更高版本")?;
-                let outcome =
-                    transfer::download(&self.root, &target, candidate, self.proxy()?.as_deref());
-                if let Ok(summary) = &outcome {
-                    next.package = target;
-                    self.save(next).context("下载已完成，未能记住新路径")?;
-                    self.status.update = Some(report(Ok(summary.clone())));
-                    self.status.available = None;
-                    self.checked_feed = None;
-                    self.status.notice =
-                        "新便携包已保存。可使用“安装并切换”核验发行签名并打开新版本。".into();
-                }
-                self.status.online =
-                    Some(report(outcome.map(|_| {
-                        "版本号、包内文件与清单 SHA-256 均已核对，便携包已保存".into()
-                    })));
             }
             Op::AutoCheck(on) => {
                 next.auto_check = on;
@@ -748,7 +904,8 @@ impl Service {
                             0
                         };
                         let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                        let speed = (done.saturating_sub(base) as f64 / (1024.0 * 1024.0)) / elapsed;
+                        let speed =
+                            (done.saturating_sub(base) as f64 / (1024.0 * 1024.0)) / elapsed;
                         crate::progress::report_progress(
                             format!(
                                 "正在下载相册模型「{id}」 {pct}%（{:.1} / {:.1} MiB · {speed:.2} MiB/s）",

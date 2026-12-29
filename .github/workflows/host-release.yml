@@ -1,0 +1,39 @@
+name: Publish a signed host draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Host release draft tag
+        type: string
+        required: true
+      confirmation:
+        description: Release confirmation printed by the local signing tool
+        type: string
+        required: true
+      previous:
+        description: Previous latest host tag (empty only for the first release)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: host-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    environment: host-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check signed host release bytes and promote the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          PREVIOUS: ${{ inputs.previous }}
+        run: python3 -B tools/confirm_host_release.py "$TAG" "$CONFIRMATION" --previous "$PREVIOUS" --publish-draft

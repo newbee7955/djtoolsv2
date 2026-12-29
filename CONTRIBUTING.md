@@ -144,7 +144,7 @@
 
 `CARGO_TARGET_DIR` 控制业务工作区输出，`DJ_HOST_TARGET` 控制宿主输出。增量构建不会重新生成完整 ZIP。可用 `-SkipTests` 缩短开发时的编译周期，不能据此声称完成发行验证。
 
-2.0.4 的打包、升级和修复验收见 [本版记录](tests/reports/2.0.4.md)。2.0.3 的 Samba、组件安装与插件重试见 [2.0.3 记录](tests/reports/2.0.3.md)。在线版与完整离线版首发回归见 [2.0.2 记录](tests/reports/2.0.2.md)，相册与界面修复见 [2.0.1 记录](tests/reports/2.0.1.md)，历史正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
+2.0.5 的打包、在线升级与安装向导验收见 [本版记录](tests/reports/2.0.5.md)。2.0.4 的打包、升级和修复验收见 [2.0.4 记录](tests/reports/2.0.4.md)。2.0.3 的 Samba、组件安装与插件重试见 [2.0.3 记录](tests/reports/2.0.3.md)。在线版与完整离线版首发回归见 [2.0.2 记录](tests/reports/2.0.2.md)，相册与界面修复见 [2.0.1 记录](tests/reports/2.0.1.md)，历史正式版验收步骤见 [2.0.0 记录](tests/reports/2.0.0.md)。相册实测按 [样图说明](tests/reports/S14-R4.md) 准备公开样本，将两份人脸 ONNX 权重放在 `build/retrieval/face`，也可用 `--face-models` 指向外部权重目录。仅在执行可选的 1.x 对比基准 `compare_local_text_read` 时，需要将 `DJ_V1_REFERENCE` 设为单独检出的 1.x 工程绝对路径。
 
 ### 在线插件发行
 
@@ -167,9 +167,25 @@ py -3 -B tools/plugin_release.py --previous build/previous --package $package --
 - 在线版支持 `--sync-plugins`、`--list-online`、`--install-online <id>`。批处理的 `--init` 不联网。网络代理沿用当前配置。需要镜像时通过进程环境变量 `DOUJIAO_PLUGIN_SOURCE` 设置 HTTPS Release 根地址，目录结构、签名不变。仅 `127.0.0.1` 可用 HTTP 测试。
 - 对新解压程序运行 `py -3 -B tests/perf/online.py <在线宿主> <附件目录> --full <离线宿主> --older <旧版开发者工具.djn> --all-plugins --screens <截图目录>`。增量回归用 `py -3 -B tests/perf/plugin_feed.py <在线宿主> <附件目录> <当前签名包目录> <旧版开发者工具.djn>`，模拟 GitHub 发布，实测新目录下载、升级和回滚。
 
+### 主程序官方在线发行
+
+主程序官方更新清单（`release.json` / `release.sig`）使用独立签名域 `DOUJIAO2-HOST-RELEASE-v1\0`，设计边界见 [ADR 005](ARCHITECTURE.md#adr-005--主程序官方在线升级与交接边界)。本地构建出 4 个官方产物（在线/离线 ZIP 与在线/离线 Setup）后，使用以下命令在本机生成并校验签名清单（不会上传私钥或联网发布）：
+
+```powershell
+# 生成并签名 release.json / release.sig，输出 Release confirmation 摘要
+py -3 -B tools/host_release.py --dist build/release-next --tag v2.0.5 --notes build/notes.txt --previous build/previous-host --output build/host-next
+
+# 离线复核本地草稿附件与确认摘要
+py -3 -B tools/confirm_host_release.py v2.0.5 <确认摘要> --check build/host-next/host-releases/v2.0.5
+```
+
+- `dj-pack.exe` 新增 `--host-release <release.json> <release.sig>` 与 `--verify-host-release <release.json> <release.sig>`。上一版目录须包含已验签的 `release.json` 与 `release.sig`，新版本与 `generation` 必须递增。
+- [GitHub Actions 工作流](.github/workflows/host-release.yml)仅在默认分支手动触发，使用 `host-release` 环境与 `GITHUB_TOKEN` 调用 `tools/confirm_host_release.py --publish-draft` 核对草稿全部 6 个附件（4 个产物 + 清单 + 签名）与确认摘要后再转正。无需向 GitHub 上传签名私钥。
+- 回归与镜像测试可通过环境变量 `DOUJIAO_HOST_SOURCE` 覆盖官方源（`https://github.com/newbee7955/djtoolsv2/releases`）。仅接受 HTTPS 或 `http://127.0.0.1` 回环地址，拒绝凭据、query 与 fragment。
+
 ### Windows 安装包
 
-在 Windows x64 使用 Python 3.11 以上与 Inno Setup 6.4 以上。将 `ISCC.exe` 放在 PATH 或设置环境变量 `ISCC`。完整离线构建可选 `./build.ps1 -Installer`，在线版和离线版可用 `./build.ps1 -Online -Installer` 一起生成，生成 ZIP 后再生成 Setup 和校验文件。安装版不接收单插件或仅暂存构建。保留历史包，发行前更新构建修订号和输出名称。
+在 Windows x64 使用 Python 3.11 以上与 Inno Setup 6.4 以上。将 `ISCC.exe` 放在 PATH 或设置环境变量 `ISCC`。完整离线构建可选 `./build.ps1 -Installer`，在线版和离线版可用 `./build.ps1 -Online -Installer` 一起生成，生成 ZIP 后再生成 Setup 和校验文件。构建器会调用 `tools/installer/brand.py`（仅 Python 标准库）按 100%/150%/200% DPI 动态生成向导品牌 BMP。安装版不接收单插件或仅暂存构建。保留历史包，发行前更新构建修订号和输出名称。
 
 对已发布的 ZIP 可单独运行以下命令。先给 `$trustedZipSha256` 赋值。摘要必须来自独立的可信发布记录。不要将工作区中其他插件的未发布修改合入同一修订版。
 
@@ -198,7 +214,7 @@ python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.4-win-x64.zip --sha
 | 界面规范与交互 | `python -B tests/ui-contract.py`、`./tests/native-split.ps1`、[界面回归清单](docs/UI.md#交付检查) 和隔离桌面的 rail12、workspace12、theme12、snipping12。 |
 | 配置与主题 | `cargo test --locked -p dj-profile`、[services.py](tests/perf/services.py)、[theme12.py](tests/perf/theme12.py) 验证字段兼容、配置隔离、无关模型配置损坏、主题同步。 |
 | 公共服务与权限 | [激活测试](native/tests/activation.rs) 和 [services.py](tests/perf/services.py) 检查单实例、未开设置时连接、重复连接、关闭设置后服务进程 ID 不变。授权变更另测关窗与断连后原授权被拒绝，重连需重新授权。 |
-| 主程序与公共服务更新 | [archive.py](tests/perf/archive.py)、[update.py](tests/perf/update.py) 验证清单、版本、篡改拒绝、正常退出与接管。另核对无签名包仅可检查、旧版拒绝退出时不强制切换。 |
+| 主程序与公共服务更新 | [archive.py](tests/perf/archive.py)、[update.py](tests/perf/update.py)、[installer_isolated.py](tests/installer_isolated.py) 验证 `release.json`/`release.sig` 签名域分离与篡改拒绝、回环 `DOUJIAO_HOST_SOURCE` 302 跳转、便携版 `--apply-portable` 原位替换与非受管文件保留、模拟中途失败自动回滚、正常退出交接，以及安装版品牌资源与可选 `--check-handover`（需 `ISCC.exe`）的 `--apply-setup` 交接。 |
 | 插件签名、安装和更新 | `tests/portable.ps1`、真实新版本与回滚、损坏包拒绝、同伴进程不变、独立卸载和重装。 |
 | 配置与发行 | 新目录解压，核对 ZIP 文件清单和 SHA-256。用解压副本执行隔离、窗口和升级验证。手工复核输入法、多显示器 DPI、键盘与长时间运行。 |
 

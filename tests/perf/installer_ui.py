@@ -1,10 +1,10 @@
 """Render the real Setup wizard on its own desktop, stop before installation."""
 
+import argparse
 import ctypes as c
 import os
 import secrets
 import subprocess
-import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -59,12 +59,35 @@ def check_edition(installer, wizard, visible):
     print("Installation page matches ZIP edition PASS", flush=True)
 
 
-def check_ui(installer, out):
+def _silent_run(exe, *args, cwd, env):
+    subprocess.run(
+        [str(exe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", *args],
+        cwd=cwd,
+        env=env,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=240,
+        check=True,
+    )
+
+
+def _uninstall_if_present(app_dir, cwd, env):
+    uninstaller = app_dir / "uninstall" / "unins000.exe"
+    if uninstaller.is_file():
+        _silent_run(uninstaller, cwd=cwd, env=env)
+
+
+def check_ui(installer, out, upgrade_from=None):
     out.mkdir(parents=True, exist_ok=True)
     with JobDirectory(prefix="dj2-wizard-") as temp, ExitStack() as stack:
         name = "dj2-setup-" + secrets.token_hex(6)
+        env = dict(os.environ)
         for key in ("LOCALAPPDATA", "APPDATA", "TEMP", "TMP"):
             os.environ[key] = temp
+            env[key] = temp
+        app_dir = Path(temp).resolve() / "豆角 2.0"
+        if upgrade_from is not None:
+            _silent_run(upgrade_from, f"/DIR={app_dir}", cwd=temp, env=env)
+            stack.callback(_uninstall_if_present, app_dir, temp, env)
         old = thread_desk(k.GetCurrentThreadId())
         desk = expect(desktop(name, None, None, 0, 0x01FF, None))
         stack.callback(fn(u, "CloseDesktop", B, H), desk)
@@ -76,9 +99,10 @@ def check_ui(installer, out):
         startup.cb = c.sizeof(startup)
         startup.lpDesktop = name
         proc = PROCESS()
-        cmd = subprocess.list2cmdline(
-            [str(installer), "/SP-", "/DIR=" + str(Path(temp).resolve() / "豆角 2.0")]
-        )
+        args = [str(installer), "/SP-"]
+        if upgrade_from is None:
+            args.append("/DIR=" + str(app_dir))
+        cmd = subprocess.list2cmdline(args)
         expect(
             create(
                 str(installer),
@@ -103,6 +127,21 @@ def check_ui(installer, out):
         resume(proc.ht)
         wait(lambda: showing(find("TWizardForm", None)), "setup wizard")
         wizard = find("TWizardForm", None)
+        if upgrade_from is not None:
+            time.sleep(0.55)
+            visible = visible_controls(wizard)
+            controls = {label: h for kind, label, h in visible if "Button" in kind}
+            text = "\n".join(label for _, label, _ in visible)
+            print("upgrade-0", title(wizard), list(controls), flush=True)
+            capture(wizard).save(out / "wizard-upgrade-0.png")
+            assert "安装位置" not in text and "在桌面创建快捷方式" not in text, text
+            assert "准备升级" in text and str(app_dir) in text, text
+            if not any(label.startswith("升级") for label in controls):
+                raise RuntimeError("Expected the upgrade ready page")
+            print(
+                "Upgrade wizard skipped wpSelectDir and wpSelectTasks PASS", flush=True
+            )
+            return
         for n in range(3):
             time.sleep(0.55)
             visible = visible_controls(wizard)
@@ -122,4 +161,14 @@ def check_ui(installer, out):
 
 
 if __name__ == "__main__":
-    check_ui(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("installer", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument(
+        "--upgrade-from",
+        type=Path,
+        help="Install this previous Setup first to verify upgrade skips dir/task pages",
+    )
+    opts = parser.parse_args()
+    prior = opts.upgrade_from.resolve(strict=True) if opts.upgrade_from else None
+    check_ui(opts.installer.resolve(strict=True), opts.out.resolve(), prior)
