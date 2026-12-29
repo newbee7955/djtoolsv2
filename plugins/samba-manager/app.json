@@ -2,10 +2,10 @@
   "api": 3,
   "id": "samba-manager",
   "title": "Samba 文件管理",
-  "version": "2.10.4",
-  "summary": "连接 SMB2/SMB3 共享目录，支持连接档案与测试、目录浏览与搜索、缩略图预览、流式下载上传及视频串流播放。",
+  "version": "2.11.4",
+  "summary": "连接 SMB2/SMB3 共享目录，支持连接档案与测试、目录浏览与搜索、缩略图预览、流式下载上传、视频串流播放，以及双向/单向后台定时增量同步。",
   "order": 7,
-  "background": false,
+  "background": true,
   "runtime": {
     "api": 2,
     "min": "2.2.0"
@@ -17,6 +17,9 @@
     "smb",
     "共享",
     "网络磁盘",
-    "局域网"
+    "局域网",
+    "同步",
+    "tongbu",
+    "tb"
   ]
 }

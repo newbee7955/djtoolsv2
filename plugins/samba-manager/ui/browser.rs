@@ -797,6 +797,19 @@ impl Desktop {
                     s.desk.smb_panel.show_transfers = !s.desk.smb_panel.show_transfers;
                     cx.notify();
                 },
+            ))
+            .child(small(
+                cx,
+                "smb-set-sync-dir",
+                "设为同步目录…",
+                false,
+                {
+                    let id = pid.clone();
+                    move |s, w, cx| {
+                        let cur = s.desk.smb.current_path.clone();
+                        s.smb_open_new_sync_rule(Some(id.clone()), Some(cur), w, cx);
+                    }
+                },
             ));
 
         let order = self.filtered_sorted_entries(cx);

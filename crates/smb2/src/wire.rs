@@ -58,6 +58,16 @@ pub const DIALECT_SMB2_0_2: u16 = 0x0202;
 pub const DIALECT_SMB2_1: u16 = 0x0210;
 pub const DIALECT_SMB3_0: u16 = 0x0300;
 pub const DIALECT_SMB3_0_2: u16 = 0x0302;
+pub const DIALECT_SMB3_1_1: u16 = 0x0311;
+
+pub const CAP_DFS: u32 = 0x0000_0001;
+pub const CAP_LEASING: u32 = 0x0000_0002;
+pub const CAP_LARGE_MTU: u32 = 0x0000_0004;
+
+pub const NEG_CTX_PREAUTH_INTEGRITY: u16 = 0x0001;
+pub const PREAUTH_HASH_SHA512: u16 = 0x0001;
+
+pub const DEFAULT_CREDITS_REQ: u16 = 128;
 
 pub fn build_header(
     command: u16,
@@ -80,27 +90,54 @@ pub fn build_header(
 }
 
 pub fn build_negotiate(message_id: u64, client_guid: [u8; 16]) -> Vec<u8> {
-    let mut pkt = build_header(CMD_NEGOTIATE, 0, 1, message_id, 0, 0);
+    build_negotiate_311(message_id, client_guid, [0u8; 32])
+}
+
+pub fn build_negotiate_311(
+    message_id: u64,
+    client_guid: [u8; 16],
+    preauth_salt: [u8; 32],
+) -> Vec<u8> {
+    let mut pkt = build_header(CMD_NEGOTIATE, 0, DEFAULT_CREDITS_REQ, message_id, 0, 0);
     pkt.extend_from_slice(&36u16.to_le_bytes()); // StructureSize
-    pkt.extend_from_slice(&4u16.to_le_bytes()); // DialectCount
+    pkt.extend_from_slice(&5u16.to_le_bytes()); // DialectCount
     pkt.extend_from_slice(&1u16.to_le_bytes()); // SecurityMode: signing enabled
     pkt.extend_from_slice(&0u16.to_le_bytes()); // Reserved
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Capabilities
+    pkt.extend_from_slice(&(CAP_DFS | CAP_LEASING | CAP_LARGE_MTU).to_le_bytes()); // Capabilities (no encryption)
     pkt.extend_from_slice(&client_guid);
-    pkt.extend_from_slice(&0u64.to_le_bytes()); // ClientStartTime
+    pkt.extend_from_slice(&112u32.to_le_bytes()); // NegotiateContextOffset (8-byte aligned: 64 + 36 + 10 + 2)
+    pkt.extend_from_slice(&1u16.to_le_bytes()); // NegotiateContextCount
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // Reserved2
     for d in [
         DIALECT_SMB2_0_2,
         DIALECT_SMB2_1,
         DIALECT_SMB3_0,
         DIALECT_SMB3_0_2,
+        DIALECT_SMB3_1_1,
     ] {
         pkt.extend_from_slice(&d.to_le_bytes());
     }
+    pkt.extend_from_slice(&[0u8; 2]); // Pad to offset 112
+                                      // SMB2_PREAUTH_INTEGRITY_CAPABILITIES (MS-SMB2 2.2.3.1.1)
+    pkt.extend_from_slice(&NEG_CTX_PREAUTH_INTEGRITY.to_le_bytes());
+    pkt.extend_from_slice(&38u16.to_le_bytes()); // DataLength: 2 + 2 + 2 + 32
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+    pkt.extend_from_slice(&1u16.to_le_bytes()); // HashAlgorithmCount
+    pkt.extend_from_slice(&32u16.to_le_bytes()); // SaltLength
+    pkt.extend_from_slice(&PREAUTH_HASH_SHA512.to_le_bytes()); // SHA-512
+    pkt.extend_from_slice(&preauth_salt);
     pkt
 }
 
 pub fn build_session_setup(message_id: u64, session_id: u64, security_blob: &[u8]) -> Vec<u8> {
-    let mut pkt = build_header(CMD_SESSION_SETUP, 0, 1, message_id, 0, session_id);
+    let mut pkt = build_header(
+        CMD_SESSION_SETUP,
+        0,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        0,
+        session_id,
+    );
     pkt.extend_from_slice(&25u16.to_le_bytes()); // StructureSize
     pkt.push(0); // Flags
     pkt.push(1); // SecurityMode
@@ -114,7 +151,14 @@ pub fn build_session_setup(message_id: u64, session_id: u64, security_blob: &[u8
 }
 
 pub fn build_tree_connect(message_id: u64, session_id: u64, unc_path: &str) -> Vec<u8> {
-    let mut pkt = build_header(CMD_TREE_CONNECT, 1, 1, message_id, 0, session_id);
+    let mut pkt = build_header(
+        CMD_TREE_CONNECT,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        0,
+        session_id,
+    );
     let path_bytes = utf16le(unc_path);
     pkt.extend_from_slice(&9u16.to_le_bytes()); // StructureSize
     pkt.extend_from_slice(&0u16.to_le_bytes()); // Flags
@@ -125,14 +169,28 @@ pub fn build_tree_connect(message_id: u64, session_id: u64, unc_path: &str) -> V
 }
 
 pub fn build_tree_disconnect(message_id: u64, tree_id: u32, session_id: u64) -> Vec<u8> {
-    let mut pkt = build_header(CMD_TREE_DISCONNECT, 1, 1, message_id, tree_id, session_id);
+    let mut pkt = build_header(
+        CMD_TREE_DISCONNECT,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        tree_id,
+        session_id,
+    );
     pkt.extend_from_slice(&4u16.to_le_bytes());
     pkt.extend_from_slice(&0u16.to_le_bytes());
     pkt
 }
 
 pub fn build_logoff(message_id: u64, session_id: u64) -> Vec<u8> {
-    let mut pkt = build_header(CMD_LOGOFF, 1, 1, message_id, 0, session_id);
+    let mut pkt = build_header(
+        CMD_LOGOFF,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        0,
+        session_id,
+    );
     pkt.extend_from_slice(&4u16.to_le_bytes());
     pkt.extend_from_slice(&0u16.to_le_bytes());
     pkt
@@ -149,7 +207,14 @@ pub fn build_create(
     create_disposition: u32,
     create_options: u32,
 ) -> Vec<u8> {
-    let mut pkt = build_header(CMD_CREATE, 1, 1, message_id, tree_id, session_id);
+    let mut pkt = build_header(
+        CMD_CREATE,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        tree_id,
+        session_id,
+    );
     let name_bytes = utf16le(rel_path);
     pkt.extend_from_slice(&57u16.to_le_bytes()); // StructureSize
     pkt.push(0); // SecurityFlags
@@ -175,7 +240,14 @@ pub fn build_create(
 }
 
 pub fn build_close(message_id: u64, tree_id: u32, session_id: u64, file_id: [u8; 16]) -> Vec<u8> {
-    let mut pkt = build_header(CMD_CLOSE, 1, 1, message_id, tree_id, session_id);
+    let mut pkt = build_header(
+        CMD_CLOSE,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        tree_id,
+        session_id,
+    );
     pkt.extend_from_slice(&24u16.to_le_bytes());
     pkt.extend_from_slice(&0u16.to_le_bytes());
     pkt.extend_from_slice(&0u32.to_le_bytes());
@@ -191,7 +263,14 @@ pub fn build_query_directory(
     flags: u8,
     output_len: u32,
 ) -> Vec<u8> {
-    let mut pkt = build_header(CMD_QUERY_DIRECTORY, 1, 1, message_id, tree_id, session_id);
+    let mut pkt = build_header(
+        CMD_QUERY_DIRECTORY,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        tree_id,
+        session_id,
+    );
     let pattern = utf16le("*");
     pkt.extend_from_slice(&33u16.to_le_bytes());
     pkt.push(0x25); // FileIdBothDirectoryInformation
@@ -214,10 +293,31 @@ pub fn build_read(
     length: u32,
 ) -> Vec<u8> {
     let credit_charge = ((length as u64).saturating_sub(1) / 65536 + 1).min(u16::MAX as u64) as u16;
+    build_read_with_credits(
+        message_id,
+        tree_id,
+        session_id,
+        file_id,
+        offset,
+        length,
+        credit_charge.max(DEFAULT_CREDITS_REQ),
+    )
+}
+
+pub fn build_read_with_credits(
+    message_id: u64,
+    tree_id: u32,
+    session_id: u64,
+    file_id: [u8; 16],
+    offset: u64,
+    length: u32,
+    credits_req: u16,
+) -> Vec<u8> {
+    let credit_charge = ((length as u64).saturating_sub(1) / 65536 + 1).min(u16::MAX as u64) as u16;
     let mut pkt = build_header(
         CMD_READ,
         credit_charge,
-        credit_charge.max(1),
+        credits_req.max(credit_charge),
         message_id,
         tree_id,
         session_id,
@@ -247,10 +347,32 @@ pub fn build_write(
 ) -> Vec<u8> {
     let credit_charge =
         ((data.len() as u64).saturating_sub(1) / 65536 + 1).min(u16::MAX as u64) as u16;
+    build_write_with_credits(
+        message_id,
+        tree_id,
+        session_id,
+        file_id,
+        offset,
+        data,
+        credit_charge.max(DEFAULT_CREDITS_REQ),
+    )
+}
+
+pub fn build_write_with_credits(
+    message_id: u64,
+    tree_id: u32,
+    session_id: u64,
+    file_id: [u8; 16],
+    offset: u64,
+    data: &[u8],
+    credits_req: u16,
+) -> Vec<u8> {
+    let credit_charge =
+        ((data.len() as u64).saturating_sub(1) / 65536 + 1).min(u16::MAX as u64) as u16;
     let mut pkt = build_header(
         CMD_WRITE,
         credit_charge,
-        credit_charge.max(1),
+        credits_req.max(credit_charge),
         message_id,
         tree_id,
         session_id,
@@ -293,15 +415,63 @@ pub fn build_set_info_rename(
     file_id: [u8; 16],
     new_rel_path: &str,
 ) -> Vec<u8> {
+    build_set_info_rename_replace(
+        message_id,
+        tree_id,
+        session_id,
+        file_id,
+        new_rel_path,
+        false,
+    )
+}
+
+pub fn build_set_info_rename_replace(
+    message_id: u64,
+    tree_id: u32,
+    session_id: u64,
+    file_id: [u8; 16],
+    new_rel_path: &str,
+    replace_if_exists: bool,
+) -> Vec<u8> {
     let name_bytes = utf16le(new_rel_path);
     let mut info = Vec::with_capacity(20 + name_bytes.len());
-    info.push(0); // ReplaceIfExists = 0 (never clobber)
+    info.push(u8::from(replace_if_exists));
     info.extend_from_slice(&[0u8; 7]); // Reserved
     info.extend_from_slice(&0u64.to_le_bytes()); // RootDirectory
     info.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
     info.extend_from_slice(&name_bytes);
     build_set_info(
         message_id, tree_id, session_id, file_id, 0x0A, // FileRenameInformation
+        &info,
+    )
+}
+
+pub fn build_set_info_basic_mtime(
+    message_id: u64,
+    tree_id: u32,
+    session_id: u64,
+    file_id: [u8; 16],
+    mtime_ms: i64,
+) -> Vec<u8> {
+    let mut info = [0u8; 40];
+    let ft = unix_ms_to_filetime(mtime_ms);
+    info[16..24].copy_from_slice(&ft.to_le_bytes()); // LastWriteTime
+    build_set_info(
+        message_id, tree_id, session_id, file_id, 0x04, // FileBasicInformation
+        &info,
+    )
+}
+
+pub fn build_set_info_eof(
+    message_id: u64,
+    tree_id: u32,
+    session_id: u64,
+    file_id: [u8; 16],
+    end_of_file: u64,
+) -> Vec<u8> {
+    let info = (end_of_file.min(i64::MAX as u64) as i64).to_le_bytes();
+    build_set_info(
+        message_id, tree_id, session_id, file_id, 0x14, // FileEndOfFileInformation
         &info,
     )
 }
@@ -314,7 +484,14 @@ fn build_set_info(
     file_info_class: u8,
     buffer: &[u8],
 ) -> Vec<u8> {
-    let mut pkt = build_header(CMD_SET_INFO, 1, 1, message_id, tree_id, session_id);
+    let mut pkt = build_header(
+        CMD_SET_INFO,
+        1,
+        DEFAULT_CREDITS_REQ,
+        message_id,
+        tree_id,
+        session_id,
+    );
     pkt.extend_from_slice(&33u16.to_le_bytes());
     pkt.push(0x01); // SMB2_0_INFO_FILE
     pkt.push(file_info_class);
@@ -332,4 +509,13 @@ pub fn filetime_to_unix_ms(ft: u64) -> i64 {
         return 0;
     }
     ((ft - 116_444_736_000_000_000) / 10_000) as i64
+}
+
+pub fn unix_ms_to_filetime(ms: i64) -> u64 {
+    if ms <= 0 {
+        return 0;
+    }
+    (ms as u64)
+        .saturating_add(11_644_473_600_000)
+        .saturating_mul(10_000)
 }

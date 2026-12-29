@@ -16,6 +16,7 @@ mod seek;
 pub(super) mod sidebar;
 #[path = "../../../runtime/ui/src/standby.rs"]
 mod standby;
+pub(super) mod sync;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModalKind {
@@ -23,6 +24,38 @@ pub(super) enum ModalKind {
     Profile,
     Mkdir,
     Rename,
+    SyncRule,
+    SyncDryRun,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncViewMode {
+    Browse,
+    Sync,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncDetailTab {
+    Overview,
+    Conflicts,
+    Runs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IgnoreFilter {
+    All,
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogItemFilter {
+    All,
+    Upload,
+    Download,
+    Ignored,
+    Conflict,
+    Skipped,
 }
 
 pub(crate) struct Panel {
@@ -75,6 +108,32 @@ pub(crate) struct Panel {
     pending: HashSet<String>,
     missing_ffmpeg: bool,
     failures: HashSet<String>,
+
+    // Sync workspace state (default stays Browse to preserve existing startup layout)
+    pub(super) view_tab: SyncViewMode,
+    pub(super) selected_sync_rule: Option<String>,
+    pub(super) sync_detail_tab: SyncDetailTab,
+    pub(super) ignore_filter: IgnoreFilter,
+    pub(super) log_item_filter: LogItemFilter,
+    pub(super) expanded_run_id: Option<i64>,
+    pub(super) rules_summary_expanded: bool,
+    pub(super) sync_runs_limit: usize,
+    pub(super) sync_runs_loading: bool,
+    pub(super) sync_runs_failed: bool,
+    pub(super) dry_run_filter: LogItemFilter,
+
+    // Sync rule modal form state
+    pub(super) sync_editing_id: Option<String>,
+    pub(super) sync_profile_id: String,
+    pub(super) sync_direction: api::SyncDirection,
+    pub(super) sync_interval_preset: u32, // 5/15/30/60 or 0 for custom
+    pub(super) sync_interval_custom: u32,
+    pub(super) sync_ignore_expanded: bool,
+    pub(super) sync_dry_from_form: bool,
+    pub(super) sync_name_input: Entity<InputState>,
+    pub(super) sync_remote_input: Entity<InputState>,
+    pub(super) sync_local_input: Entity<InputState>,
+    pub(super) sync_ignore_input: Entity<TextareaState>,
 }
 
 impl Panel {
@@ -142,6 +201,14 @@ impl Panel {
         })
         .detach();
 
+        let sync_name_input = cx.new(|cx| InputState::new(w, cx).placeholder("例如 工作文档"));
+        let sync_remote_input =
+            cx.new(|cx| InputState::new(w, cx).placeholder("例如 /work/docs（根目录填 /）"));
+        let sync_local_input =
+            cx.new(|cx| InputState::new(w, cx).placeholder("选择本机同步目录，如 D:\\Work\\Docs"));
+        let sync_ignore_input =
+            cx.new(|cx| TextareaState::new(w, cx).placeholder("每行一条，例如：\n*.bak\nbuild/"));
+
         Self {
             search_input,
             path_input,
@@ -186,6 +253,28 @@ impl Panel {
             pending: HashSet::new(),
             missing_ffmpeg: false,
             failures: HashSet::new(),
+            view_tab: SyncViewMode::Browse,
+            selected_sync_rule: None,
+            sync_detail_tab: SyncDetailTab::Overview,
+            ignore_filter: IgnoreFilter::All,
+            log_item_filter: LogItemFilter::All,
+            expanded_run_id: None,
+            rules_summary_expanded: false,
+            sync_runs_limit: 20,
+            sync_runs_loading: false,
+            sync_runs_failed: false,
+            dry_run_filter: LogItemFilter::All,
+            sync_editing_id: None,
+            sync_profile_id: String::new(),
+            sync_direction: api::SyncDirection::Bidirectional,
+            sync_interval_preset: 15,
+            sync_interval_custom: 15,
+            sync_ignore_expanded: false,
+            sync_dry_from_form: false,
+            sync_name_input,
+            sync_remote_input,
+            sync_local_input,
+            sync_ignore_input,
         }
     }
 
@@ -386,6 +475,8 @@ impl Desktop {
 
     pub(crate) fn samba_failed(&mut self) {
         let p = &mut self.desk.smb_panel;
+        p.sync_runs_loading = false;
+        p.sync_runs_failed = true;
         if p.picture.is_some() && p.preview_image.is_none() && p.reading.is_some() {
             p.reading = None;
             p.picture_error = Some("图片请求失败，请重试或刷新目录".into());
@@ -439,6 +530,8 @@ impl Desktop {
         if p.modal != ModalKind::None {
             if p.modal == ModalKind::Profile {
                 p.profile_fields.remove("password");
+            } else if p.modal == ModalKind::SyncDryRun {
+                self.desk.smb.sync.dry_run = None;
             }
             p.modal = ModalKind::None;
             cx.notify();
@@ -471,6 +564,29 @@ impl Desktop {
         if smb.profile_saved && p.modal == ModalKind::Profile {
             p.clear_password_field(w, cx);
             p.modal = ModalKind::None;
+        }
+        if smb.sync_rule_saved && p.modal == ModalKind::SyncRule {
+            p.modal = ModalKind::None;
+        }
+        p.sync_runs_loading = false;
+        p.sync_runs_failed = false;
+        if smb.sync.dry_run.is_some() {
+            p.dry_run_filter = LogItemFilter::All;
+            p.modal = ModalKind::SyncDryRun;
+        }
+        if let Some(ref sel) = p.selected_sync_rule {
+            if !smb.sync.rules.iter().any(|r| &r.id == sel) {
+                p.selected_sync_rule = smb.sync.rules.first().map(|r| r.id.clone());
+            }
+        } else {
+            p.selected_sync_rule = smb.sync.rules.first().map(|r| r.id.clone());
+        }
+        if p.expanded_run_id.is_none() {
+            p.expanded_run_id = smb
+                .sync
+                .detail
+                .as_ref()
+                .and_then(|d| d.runs.first().map(|r| r.id));
         }
 
         if p.requested_gen != smb.dir_gen {
@@ -692,6 +808,32 @@ impl Desktop {
                     }
                 }
             }
+            SmbEvent::SyncProgress(progress) => {
+                self.desk.smb.sync.active_progress = Some(progress);
+            }
+            SmbEvent::SyncUpdated(mut overview) => {
+                overview.dry_run = self.desk.smb.sync.dry_run.take();
+                let selected = self.desk.smb_panel.selected_sync_rule.as_deref();
+                let incoming_matches =
+                    overview.detail.as_ref().map(|d| d.rule_id.as_str()) == selected;
+                if !incoming_matches {
+                    if let Some(prev_detail) = self.desk.smb.sync.detail.take() {
+                        if Some(prev_detail.rule_id.as_str()) == selected {
+                            overview.detail = Some(prev_detail);
+                        }
+                    }
+                }
+                self.desk.smb.sync = overview;
+                let p = &mut self.desk.smb_panel;
+                if let Some(ref sel) = p.selected_sync_rule {
+                    if !self.desk.smb.sync.rules.iter().any(|r| &r.id == sel) {
+                        p.selected_sync_rule =
+                            self.desk.smb.sync.rules.first().map(|r| r.id.clone());
+                    }
+                } else {
+                    p.selected_sync_rule = self.desk.smb.sync.rules.first().map(|r| r.id.clone());
+                }
+            }
         }
         cx.notify();
     }
@@ -700,21 +842,23 @@ impl Desktop {
         if self.desk.smb_panel.hidden {
             return div().flex_1();
         }
+        let main_area = match self.desk.smb_panel.view_tab {
+            SyncViewMode::Browse => col()
+                .flex_1()
+                .min_h_0()
+                .child(self.smb_browser(cx))
+                .when(self.desk.smb_panel.show_transfers, |d| {
+                    d.child(self.smb_transfer_drawer(cx))
+                }),
+            SyncViewMode::Sync => self.smb_sync_workspace(cx),
+        };
         let base = row()
             .items_stretch()
             .flex_1()
             .min_h_0()
             .gap_0()
             .child(self.smb_sidebar(cx))
-            .child(
-                col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.smb_browser(cx))
-                    .when(self.desk.smb_panel.show_transfers, |d| {
-                        d.child(self.smb_transfer_drawer(cx))
-                    }),
-            );
+            .child(main_area);
 
         let mut overlay_host = div()
             .relative()

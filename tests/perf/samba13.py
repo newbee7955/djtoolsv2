@@ -41,6 +41,11 @@ def scenario(start, job, root, profile, win, core, screens):
             "2.10.2",
             "2.10.3",
             "2.10.4",
+            "2.11.0",
+            "2.11.1",
+            "2.11.2",
+            "2.11.3",
+            "2.11.4",
         }
         from media282 import fixture_media
 

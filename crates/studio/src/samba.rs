@@ -147,6 +147,229 @@ pub struct ThumbRequestItem {
     pub mtime_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncDirection {
+    #[default]
+    Bidirectional,
+    LocalToRemote,
+    RemoteToLocal,
+}
+
+impl SyncDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "bidi",
+            Self::LocalToRemote => "upload_only",
+            Self::RemoteToLocal => "download_only",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "upload_only" => Self::LocalToRemote,
+            "download_only" => Self::RemoteToLocal,
+            _ => Self::Bidirectional,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "双向同步",
+            Self::LocalToRemote => "单向：本机 → 远端",
+            Self::RemoteToLocal => "单向：远端 → 本机",
+        }
+    }
+
+    pub fn delete_ignore_hint(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "双向同步时，任一端删除文件均不同步删除另一端，也不会被重新拉回",
+            Self::LocalToRemote | Self::RemoteToLocal => {
+                "单向同步时，源目录删除文件不同步到目标目录"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncTaskState {
+    #[default]
+    Idle,
+    Syncing,
+    OfflineBackoff,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncRuleDraft {
+    pub id: Option<String>,
+    pub name: String,
+    pub profile_id: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub direction: SyncDirection,
+    pub interval_mins: u32,
+    pub custom_ignore: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRuleView {
+    pub id: String,
+    pub name: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub direction: SyncDirection,
+    pub interval_mins: u32,
+    pub custom_ignore: String,
+    pub enabled: bool,
+    pub state: SyncTaskState,
+    pub status_message: String,
+    pub last_sync_at: Option<i64>,
+    pub next_sync_at: Option<i64>,
+    pub backoff_until: Option<i64>,
+    pub backoff_step: u32,
+    pub tracked_files: u64,
+    pub ignored_count: usize,
+    pub conflict_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncProgress {
+    pub rule_id: String,
+    pub stage: String,
+    pub current_file: String,
+    pub done_files: u32,
+    pub total_files: u32,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub speed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgnoredDeletionItem {
+    pub rel_path: String,
+    pub side: String,
+    pub size: u64,
+    pub detected_at: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncConflictItem {
+    pub id: i64,
+    pub rel_path: String,
+    pub conflict_copy_path: String,
+    pub local_size: u64,
+    pub local_mtime_ms: i64,
+    pub remote_size: u64,
+    pub remote_mtime_ms: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictResolution {
+    KeepBoth,
+    KeepLocalDeleteCopy,
+    UseCopyReplaceLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncActionKind {
+    Upload,
+    Download,
+    IgnoredDelete,
+    ConflictCopy,
+    Skipped,
+    Error,
+}
+
+impl SyncActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::IgnoredDelete => "ignored_delete",
+            Self::ConflictCopy => "conflict_copy",
+            Self::Skipped => "skipped",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "upload" => Self::Upload,
+            "download" => Self::Download,
+            "ignored_delete" => Self::IgnoredDelete,
+            "conflict_copy" => Self::ConflictCopy,
+            "error" => Self::Error,
+            _ => Self::Skipped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRunItem {
+    pub action: SyncActionKind,
+    pub rel_path: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRunSummary {
+    pub id: i64,
+    pub rule_id: String,
+    pub trigger: String,
+    pub started_at: i64,
+    pub duration_ms: u64,
+    pub status: String,
+    pub uploaded: u32,
+    pub downloaded: u32,
+    pub ignored: u32,
+    pub conflicts: u32,
+    pub skipped: u32,
+    pub errors: u32,
+    pub items: Vec<SyncRunItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDryRunResult {
+    pub rule_id: Option<String>,
+    pub name: String,
+    pub direction: SyncDirection,
+    pub local_path: String,
+    pub remote_path: String,
+    pub uploaded: u32,
+    pub downloaded: u32,
+    pub ignored: u32,
+    pub conflicts: u32,
+    pub skipped: u32,
+    pub items: Vec<SyncRunItem>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncDetailView {
+    pub rule_id: String,
+    pub ignored: Vec<IgnoredDeletionItem>,
+    pub conflicts: Vec<SyncConflictItem>,
+    pub runs: Vec<SyncRunSummary>,
+    pub runs_total: usize,
+    pub runs_more: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncOverview {
+    pub rules: Vec<SyncRuleView>,
+    pub active_progress: Option<SyncProgress>,
+    pub background_active: bool,
+    pub detail: Option<SyncDetailView>,
+    pub dry_run: Option<SyncDryRunResult>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct View {
     pub profiles: Vec<SambaProfileView>,
@@ -166,6 +389,10 @@ pub struct View {
     pub video_info: Option<VideoInfo>,
     pub download_dir: String,
     pub notice: String,
+    #[serde(default)]
+    pub sync: SyncOverview,
+    #[serde(default)]
+    pub sync_rule_saved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +498,47 @@ pub enum Op {
     },
     ClearFinishedTransfers,
     OpenDownloadDir,
+    SyncRefresh {
+        selected_rule_id: Option<String>,
+        runs_limit: usize,
+    },
+    SyncSaveRule(SyncRuleDraft),
+    SyncDeleteRule {
+        rule_id: String,
+    },
+    SyncToggleRule {
+        rule_id: String,
+        enabled: bool,
+    },
+    SyncRunNow {
+        rule_id: String,
+    },
+    SyncCancel {
+        rule_id: String,
+    },
+    SyncDryRun {
+        draft: SyncRuleDraft,
+    },
+    SyncRecoverIgnored {
+        rule_id: String,
+        rel_path: String,
+    },
+    SyncClearIgnored {
+        rule_id: String,
+        rel_path: String,
+    },
+    SyncResolveConflict {
+        rule_id: String,
+        conflict_id: i64,
+        resolution: ConflictResolution,
+    },
+    SyncOpenLocalDir {
+        rule_id: String,
+    },
+    SyncLoadMoreRuns {
+        rule_id: String,
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,4 +572,6 @@ pub enum Event {
         session_id: u64,
         error: Option<String>,
     },
+    SyncProgress(SyncProgress),
+    SyncUpdated(SyncOverview),
 }

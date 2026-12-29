@@ -20,6 +20,26 @@ use std::{
 struct Slot {
     task: TransferTask,
     cancel: Arc<AtomicBool>,
+    abort: Arc<Mutex<Option<dj_smb2::SmbAbort>>>,
+}
+
+struct TransferAbortGuard<'a>(&'a Arc<Mutex<Option<dj_smb2::SmbAbort>>>);
+
+impl<'a> TransferAbortGuard<'a> {
+    fn install(slot: &'a Arc<Mutex<Option<dj_smb2::SmbAbort>>>, client: &SmbClient) -> Self {
+        if let Ok(mut g) = slot.lock() {
+            *g = client.abort_handle();
+        }
+        Self(slot)
+    }
+}
+
+impl Drop for TransferAbortGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = None;
+        }
+    }
 }
 
 pub struct TransferManager {
@@ -55,15 +75,24 @@ impl TransferManager {
     }
 
     pub fn cancel(&self, task_id: &str) -> Result<()> {
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(slot) = slots.get_mut(task_id) {
-            slot.cancel.store(true, Ordering::Release);
-            if slot.task.status == TransferStatus::Transferring {
-                slot.task.status = TransferStatus::Cancelled;
-                slot.task.speed = "已取消".into();
-                slot.task.error = Some("用户取消传输".into());
-                emit_transfer(&self.pipe, slot.task.clone());
+        let mut abort_handle = None;
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(slot) = slots.get_mut(task_id) {
+                slot.cancel.store(true, Ordering::Release);
+                if let Ok(g) = slot.abort.lock() {
+                    abort_handle = g.clone();
+                }
+                if slot.task.status == TransferStatus::Transferring {
+                    slot.task.status = TransferStatus::Cancelled;
+                    slot.task.speed = "已取消".into();
+                    slot.task.error = Some("用户取消传输".into());
+                    emit_transfer(&self.pipe, slot.task.clone());
+                }
             }
+        }
+        if let Some(h) = abort_handle {
+            h.abort();
         }
         Ok(())
     }
@@ -80,10 +109,19 @@ impl TransferManager {
     }
 
     pub fn shutdown(&self) {
+        let mut aborts = Vec::new();
         if let Ok(slots) = self.slots.lock() {
             for s in slots.values() {
                 s.cancel.store(true, Ordering::Release);
+                if let Ok(g) = s.abort.lock() {
+                    if let Some(h) = g.clone() {
+                        aborts.push(h);
+                    }
+                }
             }
+        }
+        for h in aborts {
+            h.abort();
         }
         if let Ok(mut hs) = self.handles.lock() {
             for h in hs.drain(..) {
@@ -140,6 +178,7 @@ impl TransferManager {
             error: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(Mutex::new(None));
         {
             self.order.lock().unwrap().insert(0, task_id.clone());
             self.slots.lock().unwrap().insert(
@@ -147,6 +186,7 @@ impl TransferManager {
                 Slot {
                     task: task.clone(),
                     cancel: cancel.clone(),
+                    abort: abort.clone(),
                 },
             );
         }
@@ -165,6 +205,7 @@ impl TransferManager {
                     explicit_target,
                     default_dir,
                     &cancel,
+                    &abort,
                     &slots,
                     &pipe,
                 );
@@ -219,6 +260,7 @@ impl TransferManager {
             error: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(Mutex::new(None));
         {
             self.order.lock().unwrap().insert(0, task_id.clone());
             self.slots.lock().unwrap().insert(
@@ -226,6 +268,7 @@ impl TransferManager {
                 Slot {
                     task: task.clone(),
                     cancel: cancel.clone(),
+                    abort: abort.clone(),
                 },
             );
         }
@@ -245,6 +288,7 @@ impl TransferManager {
                     overwrite,
                     meta.len(),
                     &cancel,
+                    &abort,
                     &slots,
                     &pipe,
                 );
@@ -280,6 +324,7 @@ fn format_speed(bps: f64) -> String {
     }
 }
 
+#[cfg(test)]
 fn tick_task(
     task_id: &str,
     transferred: u64,
@@ -359,6 +404,7 @@ fn run_download(
     explicit_target: Option<PathBuf>,
     default_dir: PathBuf,
     cancel: &Arc<AtomicBool>,
+    abort: &Arc<Mutex<Option<dj_smb2::SmbAbort>>>,
     slots: &Arc<Mutex<HashMap<String, Slot>>>,
     pipe: &Arc<Mutex<Option<crate::progress::Pipe>>>,
 ) -> Result<(String, String, u64)> {
@@ -370,45 +416,74 @@ fn run_download(
     fs::create_dir_all(&target_dir).context("无法创建下载目录")?;
 
     let mut client = SmbClient::connect(cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _abort_guard = TransferAbortGuard::install(abort, &client);
+    ensure!(!cancel.load(Ordering::Acquire), "用户取消传输");
     let (fid, total) = client
         .open_read(norm_remote)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let temp_file = tempfile::Builder::new()
+    let mut temp_file = tempfile::Builder::new()
         .prefix(".doujiao-smb-")
         .suffix(".part")
         .tempfile_in(&target_dir)
         .context("无法创建本地临时文件")?;
 
-    let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let copy_res = copy_download(
-        &mut temp_file.as_file(),
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+    let mut ema_bps = 0.0f64;
+    let read_res = client.read_stream(
+        fid,
         total,
-        client.max_read_size.min(65536),
-        |pos, len| {
+        1024 * 1024,
+        4 * 1024 * 1024,
+        |chunk, pos| -> Result<()> {
             if cancel.load(Ordering::Acquire) {
                 bail!("用户取消传输");
             }
-            client
-                .read_at(fid, pos, len)
-                .map_err(|e| anyhow::anyhow!("{e}"))
+            temp_file
+                .as_file_mut()
+                .write_all(chunk)
+                .context("写入本地文件失败")?;
+            let elapsed = last_emit.elapsed();
+            if last_bytes == 0 || elapsed >= Duration::from_millis(350) || pos >= total {
+                let dt = elapsed.as_secs_f64().max(0.05);
+                let inst = pos.saturating_sub(last_bytes) as f64 / dt;
+                ema_bps = if ema_bps <= 1.0 {
+                    inst
+                } else {
+                    ema_bps * 0.4 + inst * 0.6
+                };
+                last_emit = Instant::now();
+                last_bytes = pos;
+                let pct = if total > 0 {
+                    ((pos * 100) / total).min(99) as u8
+                } else {
+                    50
+                };
+                if let Ok(mut map) = slots.lock() {
+                    if let Some(slot) = map.get_mut(task_id) {
+                        if !slot.cancel.load(Ordering::Acquire) {
+                            slot.task.transferred_bytes = pos;
+                            slot.task.total_bytes = total;
+                            slot.task.progress = pct;
+                            slot.task.speed = format_speed(ema_bps);
+                            emit_transfer(pipe, slot.task.clone());
+                        }
+                    }
+                }
+            }
+            Ok(())
         },
-        |pos, force| {
-            tick_task(
-                task_id,
-                pos,
-                total,
-                started,
-                &mut last_emit,
-                slots,
-                pipe,
-                force,
-            )
-        },
+        |e, _| anyhow::anyhow!("{e}"),
     );
-    let _ = client.close_file(fid);
-    copy_res?;
+    if !client.is_broken() {
+        let _ = client.close_file(fid);
+    }
+    let read_total = read_res?;
+    if read_total != total {
+        bail!("远端文件可能已变化，仅读取 {read_total}/{total} 字节，未保存文件，请重试");
+    }
+    temp_file.as_file_mut().flush()?;
 
     static SMB_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
     let _pub_guard = SMB_PUBLISH_LOCK.lock().unwrap();
@@ -430,6 +505,7 @@ fn run_download(
     Ok((final_path.display().to_string(), final_name, total))
 }
 
+#[cfg(test)]
 pub(super) fn copy_download(
     out: &mut impl Write,
     total: u64,
@@ -507,57 +583,83 @@ fn run_upload(
     overwrite: bool,
     total: u64,
     cancel: &Arc<AtomicBool>,
+    abort: &Arc<Mutex<Option<dj_smb2::SmbAbort>>>,
     slots: &Arc<Mutex<HashMap<String, Slot>>>,
     pipe: &Arc<Mutex<Option<crate::progress::Pipe>>>,
 ) -> Result<(String, String, u64)> {
     let mut local_file = File::open(local_path).context("无法打开本地上传文件")?;
     let mut client = SmbClient::connect(cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _abort_guard = TransferAbortGuard::install(abort, &client);
+    ensure!(!cancel.load(Ordering::Acquire), "用户取消传输");
     let fid = client
         .open_write(target_remote, overwrite)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if total > 0 {
+        match client.set_end_of_file(fid, total) {
+            Ok(()) => {}
+            Err(dj_smb2::SmbError::Network(m)) => {
+                if !client.is_broken() {
+                    let _ = client.close_file(fid);
+                }
+                bail!("{m}");
+            }
+            Err(_) => {}
+        }
+    }
 
-    let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut pos = 0u64;
-    let chunk_cap = (client.max_write_size as usize).clamp(4096, 65536);
-    let mut buf = vec![0u8; chunk_cap];
-
-    let upload_res: Result<()> = (|| {
-        loop {
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+    let mut ema_bps = 0.0f64;
+    let upload_res = client.write_stream(
+        fid,
+        1024 * 1024,
+        8 * 1024 * 1024,
+        |buf| -> Result<usize> {
             if cancel.load(Ordering::Acquire) {
                 bail!("用户取消传输");
             }
-            let n = local_file.read(&mut buf).context("读取本地文件失败")?;
-            if n == 0 {
-                break;
+            local_file.read(buf).context("读取本地文件失败")
+        },
+        |acked| -> Result<()> {
+            if cancel.load(Ordering::Acquire) {
+                bail!("用户取消传输");
             }
-            let mut off = 0usize;
-            while off < n {
-                if cancel.load(Ordering::Acquire) {
-                    bail!("用户取消传输");
+            let elapsed = last_emit.elapsed();
+            if last_bytes == 0 || elapsed >= Duration::from_millis(350) || acked >= total {
+                let dt = elapsed.as_secs_f64().max(0.05);
+                let inst = acked.saturating_sub(last_bytes) as f64 / dt;
+                ema_bps = if ema_bps <= 1.0 {
+                    inst
+                } else {
+                    ema_bps * 0.4 + inst * 0.6
+                };
+                last_emit = Instant::now();
+                last_bytes = acked;
+                let pct = if total > 0 {
+                    ((acked * 100) / total).min(99) as u8
+                } else {
+                    50
+                };
+                if let Ok(mut map) = slots.lock() {
+                    if let Some(slot) = map.get_mut(task_id) {
+                        if !slot.cancel.load(Ordering::Acquire) {
+                            slot.task.transferred_bytes = acked;
+                            slot.task.total_bytes = total;
+                            slot.task.progress = pct;
+                            slot.task.speed = format_speed(ema_bps);
+                            emit_transfer(pipe, slot.task.clone());
+                        }
+                    }
                 }
-                let written = client
-                    .write_at(fid, pos, &buf[off..n])
-                    .map_err(|e| anyhow::anyhow!("{e}"))? as usize;
-                ensure!(written > 0, "SMB 写入返回 0 字节");
-                off += written;
-                pos += written as u64;
             }
-            tick_task(
-                task_id,
-                pos,
-                total,
-                started,
-                &mut last_emit,
-                slots,
-                pipe,
-                false,
-            );
-        }
-        Ok(())
-    })();
-    let _ = client.close_file(fid);
-    upload_res?;
+            Ok(())
+        },
+        |e, _| anyhow::anyhow!("{e}"),
+    );
+    if !client.is_broken() {
+        let _ = client.close_file(fid);
+    }
+    let pos = upload_res?;
 
     let name = local_path
         .file_name()

@@ -157,6 +157,8 @@ impl Desktop {
         let p = &self.desk.smb_panel;
         let body = match p.modal {
             ModalKind::None => return div(),
+            ModalKind::SyncRule => self.smb_sync_rule_modal(cx),
+            ModalKind::SyncDryRun => self.smb_sync_dry_run_modal(cx),
             ModalKind::Profile => {
                 let f = &p.profile_fields;
                 let report = self.desk.smb.test_report.clone();

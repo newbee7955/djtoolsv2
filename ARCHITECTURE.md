@@ -92,7 +92,7 @@ dj-core.exe
 | [开发者工具](plugins/dev-toys/ui/surface.rs) | 2.10.1 | API 2，按需 | 工具清单、参数、转换、结果和导出 |
 | [应用设置](plugins/settings/) | 2.10.4 | API 3，系统插件，按需 | 偏好、全局模型与场景、工具授权、系统集成、更新与备份入口 |
 | [视频下载器](plugins/video-downloader/) | 2.10.2 | API 3，按需 | 抖音/B站解析、作者搜索与主页滚动续载、清晰度、FFmpeg 混流、下载队列（[核心库](crates/video-downloader/)） |
-| [Samba 文件管理](plugins/samba-manager/) | 2.10.4 | API 3，按需 | SMB2/NTLMv2 客户端、连接管理、目录浏览、缩略图、流式传输、预览与范围流（[核心库](crates/smb2/)） |
+| [Samba 文件管理](plugins/samba-manager/) | 2.11.4 | API 3，按需后台 | SMB2/SMB3（含 SMB 3.1.1）客户端、连接管理、目录浏览、缩略图、流式传输、预览与范围流，以及基于 SQLite 快照的双向/单向后台定时增量同步、删除忽略与冲突副本（[核心库](crates/smb2/)） |
 | [时光相册](plugins/time-album/) | 2.10.4 | API 3，按需 | 本地与 S3/OSS/COS/MinIO/R2 只读相册、右侧悬浮时间轴、独立旅行分组、放映、EXIF、离线足迹与可选在线底图、以图搜图与重复整理、InsightFace 人物分组及视频检索（[核心库](crates/time-album/)） |
 | [剪贴板历史](plugins/clipboard-history/) | 2.10.1 | API 3，按需后台 | 由插件处理复制通知、暂停、过期清理与 DPAPI 加密。默认不监听，未开启且无需清理时退出后台控制器 |
 | [局域网快传](plugins/lan-transfer/) | 2.10.1 | API 3，按需 | 用户选网卡启动 HTTP 服务，配对、设备、共享、上传和消息由插件管理 |

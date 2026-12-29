@@ -232,7 +232,9 @@ pub fn create_type3_with_nonce(
     push_sec(&mut out, user_buf.len(), user_off);
     push_sec(&mut out, ws_buf.len(), ws_off);
     push_sec(&mut out, 0, sess_off);
-    out.extend_from_slice(&type2.flags.to_le_bytes());
+    // Never echo KEY_EXCH or SEAL since Type 1 did not request them and no encrypted session key is sent.
+    let type3_flags = type2.flags & !0x4000_0020;
+    out.extend_from_slice(&type3_flags.to_le_bytes());
 
     out.extend_from_slice(&lm_resp);
     out.extend_from_slice(&nt_resp);

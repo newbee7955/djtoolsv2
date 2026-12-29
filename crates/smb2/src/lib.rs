@@ -9,4 +9,4 @@ pub mod wire;
 #[cfg(any(test, feature = "test-server"))]
 pub mod mock;
 
-pub use client::{SmbClient, SmbConfig, SmbEntry, SmbError, SmbFileHandle, SmbStat};
+pub use client::{SmbAbort, SmbClient, SmbConfig, SmbEntry, SmbError, SmbFileHandle, SmbStat};

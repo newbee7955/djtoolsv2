@@ -32,13 +32,33 @@ impl Desktop {
             ProfileAction::Edit => self.smb_open_edit_profile(prof, w, cx),
             ProfileAction::Remove => {
                 let target = prof.id;
-                let message = format!(
+                let linked: Vec<_> = self
+                    .desk
+                    .smb
+                    .sync
+                    .rules
+                    .iter()
+                    .filter(|r| r.profile_id == target && r.enabled)
+                    .map(|r| format!("「{}」", r.name))
+                    .collect();
+                let mut message = format!(
                     "删除连接「{}」？将断开该连接并撤销串流授权。共享中的文件会保留。",
                     prof.name
                 );
-                self.confirm(message, cx, move |s, _, cx| {
-                    s.smb_dispatch(SmbOp::DeleteProfile { id: target.clone() }, cx)
-                });
+                if !linked.is_empty() {
+                    message.push_str(&format!(
+                        "\n\n该连接关联了 {} 条启用中的同步任务（{}），删除后这些任务将自动暂停，防止误同步。",
+                        linked.len(),
+                        linked.join("、")
+                    ));
+                }
+                self.confirm_danger(
+                    "删除 Samba 连接",
+                    message,
+                    "删除连接",
+                    cx,
+                    move |s, _, cx| s.smb_dispatch(SmbOp::DeleteProfile { id: target.clone() }, cx),
+                );
             }
         }
     }
@@ -60,14 +80,107 @@ impl Desktop {
     pub(super) fn smb_sidebar(&self, cx: &mut Ctx) -> Div {
         let smb = &self.desk.smb;
         let p = &self.desk.smb_panel;
-        let active_id = smb.active_profile_id.as_deref();
+        let t = kit::tokens();
+        let enabled_sync = smb.sync.rules.iter().filter(|r| r.enabled).count();
+        let conflict_sync: usize = smb.sync.rules.iter().map(|r| r.conflict_count).sum();
+        let syncing_now = smb.sync.active_progress.is_some();
 
+        let sync_tab_label = if syncing_now {
+            "目录同步 ·".to_string()
+        } else if conflict_sync > 0 {
+            format!("目录同步 ({conflict_sync})")
+        } else {
+            "目录同步".to_string()
+        };
+        let mode_switcher = kit::segmented(
+            cx,
+            "smb-side-mode",
+            ["文件浏览", sync_tab_label.as_str()],
+            if p.view_tab == SyncViewMode::Browse {
+                0
+            } else {
+                1
+            },
+            |s, idx, _, cx| {
+                s.desk.smb_panel.view_tab = if idx == 0 {
+                    SyncViewMode::Browse
+                } else {
+                    SyncViewMode::Sync
+                };
+                if idx == 1 {
+                    let sel = s.desk.smb_panel.selected_sync_rule.clone();
+                    let limit = s.desk.smb_panel.sync_runs_limit;
+                    s.smb_dispatch(
+                        SmbOp::SyncRefresh {
+                            selected_rule_id: sel,
+                            runs_limit: limit,
+                        },
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            },
+        );
+
+        let bg_card = col()
+            .w_full()
+            .flex_none()
+            .p_2()
+            .gap_1()
+            .rounded(kit::radius())
+            .border_1()
+            .border_color(gpui::rgb(if enabled_sync > 0 {
+                dj_visual::mix(t.border, t.success, 32)
+            } else {
+                t.border_subtle()
+            }))
+            .bg(gpui::rgb(if enabled_sync > 0 {
+                t.success_bg()
+            } else {
+                t.surface_subtle()
+            }))
+            .child(
+                row()
+                    .gap_1p5()
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(gpui::rgb(
+                        if enabled_sync > 0 { t.success } else { t.muted },
+                    )))
+                    .child(
+                        div()
+                            .text_size(kit::font(-2.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(if enabled_sync > 0 {
+                                t.on_success_bg()
+                            } else {
+                                t.text
+                            }))
+                            .child(if enabled_sync > 0 {
+                                "后台同步已就绪"
+                            } else {
+                                "后台同步未运行"
+                            }),
+                    ),
+            )
+            .child(
+                hint(if enabled_sync > 0 {
+                    format!("{enabled_sync} 条任务生效 · 关闭标签仍按计划执行")
+                } else {
+                    "无启用任务 · 关闭标签自动退出".into()
+                })
+                .line_clamp(2),
+            );
+
+        if p.view_tab == SyncViewMode::Sync {
+            return self.smb_sync_sidebar(mode_switcher, bg_card, cx);
+        }
+
+        let active_id = smb.active_profile_id.as_deref();
         let mut list = col()
             .id("smb-profile-list")
             .flex_1()
             .overflow_y_scrollbar()
             .gap_2();
-        let t = kit::tokens();
         if smb.profiles.is_empty() {
             list = list.child(hint("还没有连接，点击上方「新增」添加共享。").p_2());
         }
@@ -76,6 +189,12 @@ impl Desktop {
             let active = active_id == Some(id.as_str());
             let connected = active && smb.conn_status == ConnStatus::Connected;
             let pending = smb.conn_status == ConnStatus::Connecting;
+            let linked_enabled = smb
+                .sync
+                .rules
+                .iter()
+                .filter(|r| r.profile_id == id && r.enabled)
+                .count();
             let (color, status) = match (&smb.conn_status, active) {
                 (ConnStatus::Connected, true) => (t.success, "已连接"),
                 (ConnStatus::Connecting, true) => (t.warning, "正在连接"),
@@ -86,6 +205,11 @@ impl Desktop {
                 "{}:{}/{}",
                 prof.config.host, prof.config.port, prof.config.share
             );
+            let sub = if linked_enabled > 0 {
+                format!("{addr} · {linked_enabled} 条同步")
+            } else {
+                addr.clone()
+            };
             let tip = format!("{} · {}\n{addr}", prof.name, status);
             let target = id.clone();
             let main = row()
@@ -121,7 +245,7 @@ impl Desktop {
                                 .truncate()
                                 .child(prof.name.clone()),
                         )
-                        .child(hint(addr).truncate()),
+                        .child(hint(sub).truncate()),
                 );
             let card = row()
                 .id(SharedString::from(format!("smb-card-{id}")))
@@ -199,6 +323,8 @@ impl Desktop {
                     .border_t_1()
                     .border_color(gpui::rgb(kit::tokens().border))
                     .gap_2()
+                    .child(mode_switcher)
+                    .child(bg_card)
                     .child(btn(
                         cx,
                         "smb-toggle-transfers",

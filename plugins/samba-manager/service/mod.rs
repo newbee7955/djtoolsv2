@@ -6,10 +6,13 @@ mod preview;
 mod seek_tests;
 pub mod store;
 pub mod stream;
+pub mod sync;
 #[cfg(test)]
 mod tests;
 pub mod thumb;
 pub mod transfer;
+
+pub(crate) use sync::{has_background_sync, start_scheduler, stop_scheduler};
 
 use self::{
     player::VideoPlayer, store::ProfileRecord, stream::StreamServer, thumb::ThumbPool,
@@ -87,6 +90,9 @@ pub struct Service {
     previews: Option<preview::Previews>,
     video_info: Option<VideoInfo>,
     notice: String,
+    selected_sync_rule_id: Option<String>,
+    sync_runs_limit: usize,
+    pending_dry_run: Option<dj_studio::samba::SyncDryRunResult>,
 }
 
 impl Service {
@@ -113,6 +119,9 @@ impl Service {
             previews: None,
             video_info: None,
             notice: String::new(),
+            selected_sync_rule_id: None,
+            sync_runs_limit: 20,
+            pending_dry_run: None,
         }
     }
 
@@ -121,6 +130,7 @@ impl Service {
         if let Some(pool) = &self.thumbs {
             pool.attach_pipe(pipe.clone());
         }
+        sync::attach_pipe(&self.root, pipe.clone());
         self.transfers.attach_pipe(pipe.clone());
         self.player.attach_pipe(pipe);
     }
@@ -137,6 +147,8 @@ impl Service {
         self.stream.shutdown();
         self.stream = Arc::new(StreamServer::new());
         self.clients.clear();
+        // Never detach the sync pipe here because Op::Start calls shutdown() after attach_pipe().
+        // Pipe detachment happens only when Service is dropped (window closed).
     }
 
     fn update_media_generation(&self) {
@@ -237,6 +249,13 @@ impl Service {
     }
 
     fn view(&mut self, prefs: &crate::prefs::Service, send_entries: bool) -> View {
+        let mut sync_ov = sync::overview(
+            &self.root,
+            self.selected_sync_rule_id.as_deref(),
+            self.sync_runs_limit,
+        )
+        .unwrap_or_default();
+        sync_ov.dry_run = self.pending_dry_run.take();
         View {
             profiles: self.profiles.iter().map(ProfileRecord::to_public).collect(),
             active_profile_id: self.active_profile_id.clone(),
@@ -256,6 +275,8 @@ impl Service {
             video_info: self.video_info.clone(),
             download_dir: prefs.downloads_dir().display().to_string(),
             notice: self.notice.clone(),
+            sync: sync_ov,
+            sync_rule_saved: false,
         }
     }
 
@@ -288,6 +309,12 @@ impl Service {
                 self.reload_profiles()?;
             }
             Op::SaveProfile { id, name, config } => {
+                let prev_ident = id.as_deref().and_then(|eid| {
+                    self.profiles
+                        .iter()
+                        .find(|p| p.id == eid)
+                        .map(|p| (p.identity(), p.base_path.clone()))
+                });
                 let (list, saved) = match store::upsert_profile(&self.root, id, name, config) {
                     Ok(saved) => saved,
                     Err(e) => {
@@ -297,9 +324,26 @@ impl Service {
                     }
                 };
                 self.disconnect_profile(&saved.id);
+                let mut paused = 0usize;
+                if let Some((old_id, old_base)) = prev_ident {
+                    if old_id != saved.identity() || old_base != saved.base_path {
+                        paused = sync::pause_rules_for_profile(
+                            &self.root,
+                            &saved.id,
+                            "关联连接的目标地址、起始路径或账号已变更，同步任务已自动暂停，请核对后重新启用",
+                        );
+                    }
+                }
                 self.profiles = list;
                 self.test_report = None;
-                self.notice = format!("已保存连接档案「{}」", saved.name);
+                self.notice = if paused > 0 {
+                    format!(
+                        "已保存连接档案「{}」，并自动暂停 {paused} 条关联同步任务",
+                        saved.name
+                    )
+                } else {
+                    format!("已保存连接档案「{}」", saved.name)
+                };
                 let mut reply = self.view(prefs, false);
                 reply.profile_saved = true;
                 return Ok(reply);
@@ -307,7 +351,16 @@ impl Service {
             Op::DeleteProfile { id } => {
                 self.profiles = store::delete_profile(&self.root, &id)?;
                 self.disconnect_profile(&id);
-                self.notice = "已删除连接档案".into();
+                let paused = sync::pause_rules_for_profile(
+                    &self.root,
+                    &id,
+                    "关联的 Samba 连接已删除，同步任务已自动暂停",
+                );
+                self.notice = if paused > 0 {
+                    format!("已删除连接档案，并自动暂停 {paused} 条关联同步任务")
+                } else {
+                    "已删除连接档案".into()
+                };
             }
             Op::TestConnection { id, config } => {
                 self.reload_profiles()?;
@@ -640,6 +693,91 @@ impl Service {
                 prefs.open_downloads_dir()?;
                 self.notice = "已打开下载目录".into();
             }
+            Op::SyncRefresh {
+                selected_rule_id,
+                runs_limit,
+            } => {
+                if selected_rule_id.is_some() {
+                    self.selected_sync_rule_id = selected_rule_id;
+                }
+                if runs_limit > 0 {
+                    self.sync_runs_limit = runs_limit.clamp(10, 100);
+                }
+            }
+            Op::SyncSaveRule(draft) => {
+                let enabled = draft.enabled;
+                let id = sync::save_rule(&self.root, draft)?;
+                self.selected_sync_rule_id = Some(id);
+                self.sync_runs_limit = 20;
+                self.notice = if enabled {
+                    "已保存同步任务，后台定时同步已就绪".into()
+                } else {
+                    "已保存同步任务（当前为暂停状态）".into()
+                };
+                let mut reply = self.view(prefs, false);
+                reply.sync_rule_saved = true;
+                return Ok(reply);
+            }
+            Op::SyncDeleteRule { rule_id } => {
+                sync::delete_rule(&self.root, &rule_id)?;
+                if self.selected_sync_rule_id.as_deref() == Some(rule_id.as_str()) {
+                    self.selected_sync_rule_id = None;
+                }
+                self.notice = "已删除同步任务（本机和共享中的文件均保留）".into();
+            }
+            Op::SyncToggleRule { rule_id, enabled } => {
+                sync::toggle_rule(&self.root, &rule_id, enabled)?;
+                self.selected_sync_rule_id = Some(rule_id);
+                self.notice = if enabled {
+                    "已启用同步任务，关闭标签后仍将在后台按计划执行".into()
+                } else if sync::has_background_sync(&self.root) {
+                    "已暂停该同步任务".into()
+                } else {
+                    "已暂停任务；当前无启用任务，关闭标签后将自动退出后台控制器".into()
+                };
+            }
+            Op::SyncRunNow { rule_id } => {
+                sync::trigger_now(&self.root, &rule_id)?;
+                self.selected_sync_rule_id = Some(rule_id);
+                self.notice = "已加入同步队列，正在执行…".into();
+            }
+            Op::SyncCancel { rule_id } => {
+                sync::cancel_rule(&self.root, &rule_id);
+                self.notice = "正在停止当前同步任务并清理临时文件…".into();
+            }
+            Op::SyncDryRun { draft } => {
+                let result = sync::dry_run(&self.root, draft)?;
+                self.pending_dry_run = Some(result);
+                self.notice = "试跑预览已完成（未修改任何文件）".into();
+            }
+            Op::SyncRecoverIgnored { rule_id, rel_path } => {
+                let msg = sync::recover_ignored(&self.root, &rule_id, &rel_path)?;
+                self.selected_sync_rule_id = Some(rule_id);
+                self.notice = msg;
+            }
+            Op::SyncClearIgnored { rule_id, rel_path } => {
+                sync::clear_ignored(&self.root, &rule_id, &rel_path)?;
+                self.selected_sync_rule_id = Some(rule_id);
+                self.notice = "已清除该条忽略记录，下次同步将重新按快照评估".into();
+            }
+            Op::SyncResolveConflict {
+                rule_id,
+                conflict_id,
+                resolution,
+            } => {
+                let msg = sync::resolve_conflict(&self.root, &rule_id, conflict_id, resolution)?;
+                self.selected_sync_rule_id = Some(rule_id);
+                self.notice = msg;
+            }
+            Op::SyncOpenLocalDir { rule_id } => {
+                let dir = sync::rule_local_dir(&self.root, &rule_id)?;
+                crate::prefs::platform::show(&dir)?;
+                self.notice = "已打开本机同步目录".into();
+            }
+            Op::SyncLoadMoreRuns { rule_id, limit } => {
+                self.selected_sync_rule_id = Some(rule_id);
+                self.sync_runs_limit = limit.clamp(10, 100);
+            }
         }
         Ok(self.view(prefs, next_batch || before != self.dir_gen))
     }
@@ -658,10 +796,11 @@ impl Service {
                 Ok(items) => (
                     true,
                     format!(
-                        "连接测试成功！{}:{}/{} 可访问，当前目录共 {} 项。",
+                        "连接测试成功！{}:{}/{} 可访问（{}），当前目录共 {} 项。",
                         cfg.host,
                         cfg.port,
                         cfg.share,
+                        client.dialect_label(),
                         items.len()
                     ),
                 ),
@@ -678,6 +817,14 @@ impl Service {
                     draft.password.as_deref().unwrap_or_default().is_empty(),
                 ),
             ),
+        }
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(pipe) = &self.pipe {
+            sync::detach_pipe(&self.root, pipe);
         }
     }
 }

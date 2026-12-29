@@ -2,7 +2,10 @@
 use crate::{
     md4::md4,
     ntlm::{decode_utf16le, utf16le},
-    signing::sign_smb2_packet,
+    signing::{
+        derive_smb311_signing_key, derive_smb3_signing_key, sign_smb2_packet, sign_smb3_packet,
+        update_preauth_hash, verify_smb3_signature,
+    },
     spnego::extract_ntlm_payload,
     wire::*,
 };
@@ -56,13 +59,30 @@ pub struct MockSmbServer {
 
 impl MockSmbServer {
     pub fn start(root: PathBuf, policy: MockSmbPolicy) -> std::io::Result<Self> {
-        Self::start_with_read_delay(root, policy, Duration::ZERO)
+        Self::start_impl(root, policy, Duration::ZERO, DIALECT_SMB2_1)
     }
 
     pub fn start_with_read_delay(
         root: PathBuf,
         policy: MockSmbPolicy,
         delay: Duration,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(root, policy, delay, DIALECT_SMB2_1)
+    }
+
+    pub fn start_with_dialect(
+        root: PathBuf,
+        policy: MockSmbPolicy,
+        dialect: u16,
+    ) -> std::io::Result<Self> {
+        Self::start_impl(root, policy, Duration::ZERO, dialect)
+    }
+
+    fn start_impl(
+        root: PathBuf,
+        policy: MockSmbPolicy,
+        delay: Duration,
+        dialect: u16,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -78,7 +98,9 @@ impl MockSmbServer {
                         let r = root_clone.clone();
                         let p = policy.clone();
                         let s = stop_flag.clone();
-                        conns.push(thread::spawn(move || handle_client(stream, r, p, s, delay)));
+                        conns.push(thread::spawn(move || {
+                            handle_client(stream, r, p, s, delay, dialect)
+                        }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -146,9 +168,18 @@ fn read_frame(stream: &mut TcpStream) -> FrameOutcome {
     FrameOutcome::Frame(buf)
 }
 
-fn write_frame(stream: &mut TcpStream, mut pkt: Vec<u8>, key: Option<&[u8; 16]>) -> bool {
+fn write_frame(
+    stream: &mut TcpStream,
+    mut pkt: Vec<u8>,
+    key: Option<&[u8; 16]>,
+    dialect: u16,
+) -> bool {
     if let Some(k) = key {
-        sign_smb2_packet(k, &mut pkt);
+        if dialect >= DIALECT_SMB3_0 {
+            sign_smb3_packet(k, &mut pkt);
+        } else {
+            sign_smb2_packet(k, &mut pkt);
+        }
     }
     let len = pkt.len() as u32;
     let mut out = Vec::with_capacity(4 + pkt.len());
@@ -163,7 +194,8 @@ fn make_resp_hdr(req: &[u8], status: u32, session_id: u64, tree_id: u32) -> Vec<
     h[4..6].copy_from_slice(&64u16.to_le_bytes());
     h[8..12].copy_from_slice(&status.to_le_bytes());
     h[12..14].copy_from_slice(&req[12..14]);
-    h[14..16].copy_from_slice(&1u16.to_le_bytes());
+    let granted = u16::from_le_bytes(req[14..16].try_into().unwrap()).clamp(1, 128);
+    h[14..16].copy_from_slice(&granted.to_le_bytes());
     h[16..20].copy_from_slice(&FLAG_SERVER_TO_REDIR.to_le_bytes());
     h[24..32].copy_from_slice(&req[24..32]);
     h[36..40].copy_from_slice(&tree_id.to_le_bytes());
@@ -191,6 +223,7 @@ fn handle_client(
     policy: MockSmbPolicy,
     stop: Arc<AtomicBool>,
     delay: Duration,
+    dialect: u16,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
@@ -199,7 +232,10 @@ fn handle_client(
     let challenge = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
     let mut session_id = 0u64;
     let mut tree_id = 0u32;
+    let mut preauth_hash = [0u8; 64];
+    let mut derived_key: Option<[u8; 16]> = None;
     let mut session_key: Option<[u8; 16]> = None;
+    let mut is_guest = false;
     let mut handles: HashMap<[u8; 16], (PathBuf, OpenObj)> = HashMap::new();
     let mut dir_listed: HashMap<[u8; 16], bool> = HashMap::new();
     let mut next_fid = 1u64;
@@ -220,18 +256,63 @@ fn handle_client(
             session_key.as_ref()
         };
 
+        if cmd != CMD_NEGOTIATE
+            && cmd != CMD_SESSION_SETUP
+            && cmd != CMD_TREE_CONNECT
+            && dialect >= DIALECT_SMB3_0
+            && policy.require_signing
+            && !is_guest
+        {
+            let req_flags = u32::from_le_bytes(req[16..20].try_into().unwrap());
+            let sig_ok = req_flags & FLAG_SIGNED != 0
+                && session_key
+                    .as_ref()
+                    .is_some_and(|k| verify_smb3_signature(k, &req));
+            if !sig_ok {
+                let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, session_id, tree_id);
+                r.resize(72, 0);
+                let _ = write_frame(&mut stream, r, sign_key, dialect);
+                continue;
+            }
+        }
+
         match cmd {
             CMD_NEGOTIATE => {
+                let req_caps = if req.len() >= 76 {
+                    u32::from_le_bytes(req[72..76].try_into().unwrap())
+                } else {
+                    0
+                };
                 let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0, 0);
                 r.resize(128, 0);
                 r[64..66].copy_from_slice(&65u16.to_le_bytes());
                 let sec_mode: u16 = if policy.require_signing { 3 } else { 1 };
                 r[66..68].copy_from_slice(&sec_mode.to_le_bytes());
-                r[68..70].copy_from_slice(&DIALECT_SMB2_1.to_le_bytes());
-                r[92..96].copy_from_slice(&65536u32.to_le_bytes());
-                r[96..100].copy_from_slice(&65536u32.to_le_bytes());
-                r[100..104].copy_from_slice(&65536u32.to_le_bytes());
-                if !write_frame(&mut stream, r, None) {
+                r[68..70].copy_from_slice(&dialect.to_le_bytes());
+                if req_caps & CAP_LARGE_MTU != 0 {
+                    r[88..92].copy_from_slice(&CAP_LARGE_MTU.to_le_bytes());
+                    r[92..96].copy_from_slice(&1_048_576u32.to_le_bytes());
+                    r[96..100].copy_from_slice(&1_048_576u32.to_le_bytes());
+                    r[100..104].copy_from_slice(&1_048_576u32.to_le_bytes());
+                } else {
+                    r[92..96].copy_from_slice(&65536u32.to_le_bytes());
+                    r[96..100].copy_from_slice(&65536u32.to_le_bytes());
+                    r[100..104].copy_from_slice(&65536u32.to_le_bytes());
+                }
+                if dialect == DIALECT_SMB3_1_1 {
+                    r[70..72].copy_from_slice(&1u16.to_le_bytes());
+                    r[124..128].copy_from_slice(&128u32.to_le_bytes());
+                    r.extend_from_slice(&NEG_CTX_PREAUTH_INTEGRITY.to_le_bytes());
+                    r.extend_from_slice(&38u16.to_le_bytes());
+                    r.extend_from_slice(&0u32.to_le_bytes());
+                    r.extend_from_slice(&1u16.to_le_bytes());
+                    r.extend_from_slice(&32u16.to_le_bytes());
+                    r.extend_from_slice(&PREAUTH_HASH_SHA512.to_le_bytes());
+                    r.extend_from_slice(&[0xA5u8; 32]);
+                    preauth_hash = update_preauth_hash(&[0u8; 64], &req);
+                    preauth_hash = update_preauth_hash(&preauth_hash, &r);
+                }
+                if !write_frame(&mut stream, r, None, dialect) {
                     break;
                 }
             }
@@ -241,7 +322,7 @@ fn handle_client(
                 let blob = &req[sec_off..sec_off + sec_len];
                 let Ok(ntlm) = extract_ntlm_payload(blob) else {
                     let r = make_resp_hdr(&req, STATUS_LOGON_FAILURE, 0, 0);
-                    let _ = write_frame(&mut stream, r, None);
+                    let _ = write_frame(&mut stream, r, None, dialect);
                     continue;
                 };
                 let msg_type = u32::from_le_bytes(ntlm[8..12].try_into().unwrap());
@@ -264,7 +345,11 @@ fn handle_client(
                     r.extend_from_slice(&72u16.to_le_bytes());
                     r.extend_from_slice(&(type2.len() as u16).to_le_bytes());
                     r.extend_from_slice(&type2);
-                    if !write_frame(&mut stream, r, None) {
+                    if dialect == DIALECT_SMB3_1_1 {
+                        preauth_hash = update_preauth_hash(&preauth_hash, &req);
+                        preauth_hash = update_preauth_hash(&preauth_hash, &r);
+                    }
+                    if !write_frame(&mut stream, r, None, dialect) {
                         break;
                     }
                 } else if msg_type == 3 {
@@ -308,20 +393,55 @@ fn handle_client(
                         let mut r = make_resp_hdr(&req, STATUS_LOGON_FAILURE, session_id, 0);
                         r.extend_from_slice(&9u16.to_le_bytes());
                         r.extend_from_slice(&[0u8; 6]);
-                        let _ = write_frame(&mut stream, r, None);
+                        let _ = write_frame(&mut stream, r, None, dialect);
                         continue;
                     }
-                    session_key = if policy.require_signing { key } else { None };
+                    is_guest = (sess_flags & 0x0001 != 0) || key.is_none();
+                    if dialect == DIALECT_SMB3_1_1 {
+                        preauth_hash = update_preauth_hash(&preauth_hash, &req);
+                        derived_key = key.map(|sk| derive_smb311_signing_key(&sk, &preauth_hash));
+                    } else if dialect >= DIALECT_SMB3_0 {
+                        derived_key = key.map(|sk| derive_smb3_signing_key(&sk));
+                    } else {
+                        derived_key = key;
+                    }
+                    session_key = if policy.require_signing {
+                        derived_key
+                    } else {
+                        None
+                    };
                     let mut r = make_resp_hdr(&req, STATUS_SUCCESS, session_id, 0);
                     r.extend_from_slice(&9u16.to_le_bytes());
                     r.extend_from_slice(&sess_flags.to_le_bytes());
                     r.extend_from_slice(&0u32.to_le_bytes());
-                    if !write_frame(&mut stream, r, None) {
+                    let resp_sign_key = if dialect == DIALECT_SMB3_1_1 && !is_guest {
+                        derived_key.as_ref()
+                    } else {
+                        None
+                    };
+                    if !write_frame(&mut stream, r, resp_sign_key, dialect) {
                         break;
                     }
                 }
             }
             CMD_TREE_CONNECT => {
+                let tc_sign_key = if dialect == DIALECT_SMB3_1_1 && !is_guest {
+                    let req_flags = u32::from_le_bytes(req[16..20].try_into().unwrap());
+                    let sig_ok = req_flags & FLAG_SIGNED != 0
+                        && derived_key
+                            .as_ref()
+                            .is_some_and(|k| verify_smb3_signature(k, &req));
+                    if !sig_ok {
+                        let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, session_id, 0);
+                        r.extend_from_slice(&9u16.to_le_bytes());
+                        r.extend_from_slice(&[0u8; 6]);
+                        let _ = write_frame(&mut stream, r, derived_key.as_ref(), dialect);
+                        continue;
+                    }
+                    derived_key.as_ref()
+                } else {
+                    sign_key
+                };
                 let path_off = u16::from_le_bytes(req[68..70].try_into().unwrap()) as usize;
                 let path_len = u16::from_le_bytes(req[70..72].try_into().unwrap()) as usize;
                 let unc = decode_utf16le(&req[path_off..path_off + path_len]);
@@ -330,7 +450,7 @@ fn handle_client(
                     let mut r = make_resp_hdr(&req, STATUS_BAD_NETWORK_NAME, session_id, 0);
                     r.extend_from_slice(&9u16.to_le_bytes());
                     r.extend_from_slice(&[0u8; 6]);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, tc_sign_key, dialect);
                     continue;
                 }
                 tree_id = 1;
@@ -339,7 +459,7 @@ fn handle_client(
                 r.extend_from_slice(&[1, 0, 0, 0]);
                 r.extend_from_slice(&0u64.to_le_bytes());
                 r.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
-                if !write_frame(&mut stream, r, sign_key) {
+                if !write_frame(&mut stream, r, tc_sign_key, dialect) {
                     break;
                 }
             }
@@ -360,14 +480,14 @@ fn handle_client(
                 {
                     let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 }
                 let Some(full) = safe_join(&root, &rel) else {
                     let mut r =
                         make_resp_hdr(&req, STATUS_OBJECT_NAME_NOT_FOUND, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 };
 
@@ -446,17 +566,18 @@ fn handle_client(
                         r[64..66].copy_from_slice(&89u16.to_le_bytes());
                         r[72..80].copy_from_slice(&mtime.to_le_bytes());
                         r[88..96].copy_from_slice(&mtime.to_le_bytes());
+                        r[96..104].copy_from_slice(&mtime.to_le_bytes());
                         r[112..120].copy_from_slice(&size.to_le_bytes());
                         r[120..124].copy_from_slice(&attrs.to_le_bytes());
                         r[128..144].copy_from_slice(&fid);
-                        if !write_frame(&mut stream, r, sign_key) {
+                        if !write_frame(&mut stream, r, sign_key, dialect) {
                             break;
                         }
                     }
                     Err(st) => {
                         let mut r = make_resp_hdr(&req, st, session_id, tree_id);
                         r.resize(72, 0);
-                        let _ = write_frame(&mut stream, r, sign_key);
+                        let _ = write_frame(&mut stream, r, sign_key, dialect);
                     }
                 }
             }
@@ -469,14 +590,14 @@ fn handle_client(
                 if *dir_listed.get(&fid).unwrap_or(&false) {
                     let mut r = make_resp_hdr(&req, STATUS_NO_MORE_FILES, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 }
                 dir_listed.insert(fid, true);
                 let Some((_, OpenObj::Dir(dir))) = handles.get(&fid) else {
                     let mut r = make_resp_hdr(&req, STATUS_NOT_A_DIRECTORY, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 };
                 let mut items_buf = Vec::new();
@@ -511,30 +632,44 @@ fn handle_client(
                     ent[0..4].copy_from_slice(&next_off.to_le_bytes());
                     ent[8..16].copy_from_slice(&mt.to_le_bytes());
                     ent[24..32].copy_from_slice(&mt.to_le_bytes());
+                    ent[32..40].copy_from_slice(&mt.to_le_bytes());
                     ent[40..48].copy_from_slice(&sz.to_le_bytes());
                     ent[56..60].copy_from_slice(&at.to_le_bytes());
                     ent[60..64].copy_from_slice(&(name_u16.len() as u32).to_le_bytes());
+                    let fid_hash = {
+                        use sha2::{Digest, Sha256};
+                        let digest = Sha256::digest(name.as_bytes());
+                        u64::from_le_bytes(digest[..8].try_into().unwrap())
+                    };
+                    ent[96..104].copy_from_slice(&fid_hash.to_le_bytes());
                     ent[104..104 + name_u16.len()].copy_from_slice(&name_u16);
                     items_buf.extend_from_slice(&ent);
                 }
                 if items_buf.is_empty() {
                     let mut r = make_resp_hdr(&req, STATUS_NO_MORE_FILES, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                 } else {
                     let mut r = make_resp_hdr(&req, STATUS_SUCCESS, session_id, tree_id);
                     r.extend_from_slice(&9u16.to_le_bytes());
                     r.extend_from_slice(&72u16.to_le_bytes());
                     r.extend_from_slice(&(items_buf.len() as u32).to_le_bytes());
                     r.extend_from_slice(&items_buf);
-                    if !write_frame(&mut stream, r, sign_key) {
+                    if !write_frame(&mut stream, r, sign_key, dialect) {
                         break;
                     }
                 }
             }
             CMD_READ => {
                 if !delay.is_zero() {
-                    thread::sleep(delay);
+                    let deadline = std::time::Instant::now() + delay;
+                    while !stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                        thread::sleep(remain.min(Duration::from_millis(50)));
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 let len = u32::from_le_bytes(req[68..72].try_into().unwrap()) as usize;
                 let off = u64::from_le_bytes(req[72..80].try_into().unwrap());
@@ -542,7 +677,7 @@ fn handle_client(
                 let Some((_, OpenObj::File(f))) = handles.get_mut(&fid) else {
                     let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -551,7 +686,7 @@ fn handle_client(
                 if n == 0 {
                     let mut r = make_resp_hdr(&req, STATUS_END_OF_FILE, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                 } else {
                     let mut r = make_resp_hdr(&req, STATUS_SUCCESS, session_id, tree_id);
                     r.extend_from_slice(&17u16.to_le_bytes());
@@ -560,7 +695,7 @@ fn handle_client(
                     r.extend_from_slice(&(n as u32).to_le_bytes());
                     r.extend_from_slice(&[0u8; 8]);
                     r.extend_from_slice(&data[..n]);
-                    if !write_frame(&mut stream, r, sign_key) {
+                    if !write_frame(&mut stream, r, sign_key, dialect) {
                         break;
                     }
                 }
@@ -573,7 +708,7 @@ fn handle_client(
                 let Some((_, OpenObj::File(f))) = handles.get_mut(&fid) else {
                     let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, session_id, tree_id);
                     r.resize(72, 0);
-                    let _ = write_frame(&mut stream, r, sign_key);
+                    let _ = write_frame(&mut stream, r, sign_key, dialect);
                     continue;
                 };
                 let _ = f.seek(SeekFrom::Start(off));
@@ -584,7 +719,7 @@ fn handle_client(
                 r.extend_from_slice(&0u16.to_le_bytes());
                 r.extend_from_slice(&(written as u32).to_le_bytes());
                 r.extend_from_slice(&[0u8; 8]);
-                if !write_frame(&mut stream, r, sign_key) {
+                if !write_frame(&mut stream, r, sign_key, dialect) {
                     break;
                 }
             }
@@ -619,6 +754,9 @@ fn handle_client(
                                 STATUS_OBJECT_NAME_COLLISION
                             } else {
                                 handles.remove(&fid);
+                                if replace && new_path.exists() && new_path.is_file() {
+                                    let _ = fs::remove_file(&new_path);
+                                }
                                 match fs::rename(&old_path, &new_path) {
                                     Ok(_) => STATUS_SUCCESS,
                                     Err(_) => STATUS_ACCESS_DENIED,
@@ -627,6 +765,26 @@ fn handle_client(
                         } else {
                             STATUS_OBJECT_NAME_NOT_FOUND
                         }
+                    } else if cls == 0x14 && buf.len() >= 8 {
+                        let eof = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                        if let Some((_, OpenObj::File(file))) = handles.get(&fid) {
+                            match file.set_len(eof) {
+                                Ok(()) => STATUS_SUCCESS,
+                                Err(_) => STATUS_ACCESS_DENIED,
+                            }
+                        } else {
+                            STATUS_OBJECT_NAME_NOT_FOUND
+                        }
+                    } else if cls == 0x04 && buf.len() >= 40 {
+                        let ft = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+                        let ms = filetime_to_unix_ms(ft);
+                        if ms > 0 {
+                            if let Some((_, OpenObj::File(file))) = handles.get(&fid) {
+                                let target_time = UNIX_EPOCH + Duration::from_millis(ms as u64);
+                                let _ = file.set_modified(target_time);
+                            }
+                        }
+                        STATUS_SUCCESS
                     } else {
                         STATUS_ACCESS_DENIED
                     }
@@ -635,7 +793,7 @@ fn handle_client(
                 };
                 let mut r = make_resp_hdr(&req, status, session_id, tree_id);
                 r.resize(66, 0);
-                let _ = write_frame(&mut stream, r, sign_key);
+                let _ = write_frame(&mut stream, r, sign_key, dialect);
             }
             CMD_CLOSE => {
                 let fid: [u8; 16] = req[72..88].try_into().unwrap();
@@ -644,12 +802,12 @@ fn handle_client(
                 let mut r = make_resp_hdr(&req, STATUS_SUCCESS, session_id, tree_id);
                 r.resize(124, 0);
                 r[64..66].copy_from_slice(&60u16.to_le_bytes());
-                let _ = write_frame(&mut stream, r, sign_key);
+                let _ = write_frame(&mut stream, r, sign_key, dialect);
             }
             CMD_TREE_DISCONNECT | CMD_LOGOFF => {
                 let mut r = make_resp_hdr(&req, STATUS_SUCCESS, session_id, tree_id);
                 r.resize(68, 0);
-                let _ = write_frame(&mut stream, r, sign_key);
+                let _ = write_frame(&mut stream, r, sign_key, dialect);
                 if cmd == CMD_LOGOFF {
                     break;
                 }
@@ -776,5 +934,685 @@ mod tests {
         })
         .unwrap();
         assert!(!anon.list_directory("sub").unwrap().is_empty());
+
+        // Atomic rename_replace, ensure_directory_all, change_time_ms/file_id, set_mtime, delete_if_exists
+        client.ensure_directory_all("deep/a/b").unwrap();
+        client.ensure_directory_all("deep/a/b").unwrap();
+        let f1 = client.open_write("deep/a/b/tmp.part", true).unwrap();
+        client.write_at(f1, 0, b"v1").unwrap();
+        client.close_file(f1).unwrap();
+        client
+            .rename_replace("deep/a/b/tmp.part", "deep/a/b/final.txt", true)
+            .unwrap();
+        let f2 = client.open_write("deep/a/b/tmp2.part", true).unwrap();
+        client.write_at(f2, 0, b"v2-updated").unwrap();
+        client.close_file(f2).unwrap();
+        client
+            .rename_replace("deep/a/b/tmp2.part", "deep/a/b/final.txt", true)
+            .unwrap();
+        let (final_bytes, _) = client.read_range("deep/a/b/final.txt", 0, 100).unwrap();
+        assert_eq!(final_bytes, b"v2-updated");
+        let target_ms = 1_700_000_000_000i64;
+        client.set_mtime("deep/a/b/final.txt", target_ms).unwrap();
+        let entries = client.list_directory("deep/a/b").unwrap();
+        let ent = entries.iter().find(|e| e.name == "final.txt").unwrap();
+        assert!(ent.file_id != 0);
+        assert!(ent.change_time_ms > 0);
+        assert!((ent.mtime_ms - target_ms).abs() < 2000);
+        let st = client.stat("deep/a/b/final.txt").unwrap();
+        assert!(st.change_time_ms > 0);
+        client.delete_if_exists("deep/a/b/nonexistent.txt").unwrap();
+        client.delete_if_exists("deep/a/b/final.txt").unwrap();
+        client.delete_if_exists("deep/a/b/final.txt").unwrap();
+    }
+
+    #[test]
+    fn broken_socket_short_circuits_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = MockSmbServer::start(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                allow_anonymous: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv.port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        drop(srv);
+        assert!(matches!(
+            client.list_directory(""),
+            Err(SmbError::Network(_))
+        ));
+        assert!(client.is_broken());
+        let t0 = std::time::Instant::now();
+        assert!(matches!(
+            client.stat("missing.txt"),
+            Err(SmbError::Network(_))
+        ));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn abort_handle_unblocks_stalled_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("slow.bin"), vec![1u8; 64]).unwrap();
+        let srv = MockSmbServer::start_with_read_delay(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                allow_anonymous: true,
+                ..Default::default()
+            },
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv.port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let abort = client.abort_handle().unwrap();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            abort.abort();
+        });
+        let t0 = std::time::Instant::now();
+        let res = client.read_range("slow.bin", 0, 64);
+        let elapsed = t0.elapsed();
+        killer.join().unwrap();
+        assert!(matches!(res, Err(SmbError::Network(_))));
+        assert!(client.is_broken());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "abort took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn transact_skips_netbios_keepalive_and_unsolicited_notification() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            // Send NetBIOS Session Keep-Alive [0x85, 0, 0, 0].
+            let _ = stream.write_all(&[0x85, 0, 0, 0]);
+            // Send unsolicited SMB2 notification with MessageId = u64::MAX.
+            let mut notif = vec![0u8; 64];
+            notif[0..4].copy_from_slice(&SMB2_MAGIC);
+            notif[4..6].copy_from_slice(&64u16.to_le_bytes());
+            notif[16..20].copy_from_slice(&FLAG_SERVER_TO_REDIR.to_le_bytes());
+            notif[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+            let _ = write_frame(&mut stream, notif, None, DIALECT_SMB2_1);
+            // Send real NEGOTIATE error so connect() terminates deterministically after parsing it.
+            let mut r = make_resp_hdr(&req, STATUS_ACCESS_DENIED, 0, 0);
+            r.resize(128, 0);
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+        });
+        let res = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port,
+            share: "nas".into(),
+            ..Default::default()
+        });
+        server.join().unwrap();
+        assert!(matches!(res, Err(SmbError::AccessDenied(_))));
+    }
+
+    #[test]
+    fn pipelined_large_mtu_write_and_read_stream_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = MockSmbServer::start(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                allow_anonymous: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv.port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            client.max_write_size > 65536,
+            "expected LARGE_MTU max_write_size > 65536, got {}",
+            client.max_write_size
+        );
+        assert!(
+            client.credits_available() > 1,
+            "expected accumulated credits > 1, got {}",
+            client.credits_available()
+        );
+
+        let total = 1536 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+        let wf = client.open_write("big.bin", true).unwrap();
+        let mut src_pos = 0usize;
+        let mut last_acked = 0u64;
+        let written = client
+            .write_stream::<SmbError>(
+                wf,
+                256 * 1024,
+                512 * 1024,
+                |buf| {
+                    let rem = payload.len() - src_pos;
+                    let n = rem.min(buf.len());
+                    if n > 0 {
+                        buf[..n].copy_from_slice(&payload[src_pos..src_pos + n]);
+                        src_pos += n;
+                    }
+                    Ok(n)
+                },
+                |acked| {
+                    assert!(acked >= last_acked);
+                    last_acked = acked;
+                    Ok(())
+                },
+                |e, _| e,
+            )
+            .unwrap();
+        client.close_file(wf).unwrap();
+        assert_eq!(written, total as u64);
+        assert_eq!(last_acked, total as u64);
+
+        let (rf, sz) = client.open_read("big.bin").unwrap();
+        assert_eq!(sz, total as u64);
+        let mut got = Vec::with_capacity(total);
+        let read_total = client
+            .read_stream::<SmbError>(
+                rf,
+                sz,
+                256 * 1024,
+                512 * 1024,
+                |chunk, _| {
+                    got.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |e, _| e,
+            )
+            .unwrap();
+        client.close_file(rf).unwrap();
+        assert_eq!(read_total, total as u64);
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn pipelined_write_stream_handles_out_of_order_responses() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Negotiate
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0, 0);
+            r.resize(128, 0);
+            r[64..66].copy_from_slice(&65u16.to_le_bytes());
+            r[66..68].copy_from_slice(&1u16.to_le_bytes());
+            r[68..70].copy_from_slice(&DIALECT_SMB2_1.to_le_bytes());
+            r[88..92].copy_from_slice(&CAP_LARGE_MTU.to_le_bytes());
+            r[92..96].copy_from_slice(&262_144u32.to_le_bytes());
+            r[96..100].copy_from_slice(&262_144u32.to_le_bytes());
+            r[100..104].copy_from_slice(&262_144u32.to_le_bytes());
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Session setup (accept immediately)
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x2001, 0);
+            r.extend_from_slice(&9u16.to_le_bytes());
+            r.extend_from_slice(&[0u8; 6]);
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Tree connect
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x2001, 7);
+            r.extend_from_slice(&16u16.to_le_bytes());
+            r.extend_from_slice(&[1, 0, 0, 0]);
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Create
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x2001, 7);
+            r.resize(144, 0);
+            r[64..66].copy_from_slice(&89u16.to_le_bytes());
+            r[128..144].copy_from_slice(&[1u8; 16]);
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Expect 2 pipelined writes and reply to the 2nd BEFORE the 1st.
+            let w1 = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let w2 = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            for w in [w2, w1] {
+                let len = u32::from_le_bytes(w[68..72].try_into().unwrap());
+                let mut r = make_resp_hdr(&w, STATUS_SUCCESS, 0x2001, 7);
+                r.extend_from_slice(&17u16.to_le_bytes());
+                r.extend_from_slice(&0u16.to_le_bytes());
+                r.extend_from_slice(&len.to_le_bytes());
+                r.extend_from_slice(&[0u8; 8]);
+                let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+            }
+
+            // Handle any ramped-up follow-up writes until Close.
+            while let FrameOutcome::Frame(req) = read_frame(&mut stream) {
+                let cmd = u16::from_le_bytes(req[12..14].try_into().unwrap());
+                if cmd == CMD_WRITE {
+                    let len = u32::from_le_bytes(req[68..72].try_into().unwrap());
+                    let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x2001, 7);
+                    r.extend_from_slice(&17u16.to_le_bytes());
+                    r.extend_from_slice(&0u16.to_le_bytes());
+                    r.extend_from_slice(&len.to_le_bytes());
+                    r.extend_from_slice(&[0u8; 8]);
+                    let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+                } else {
+                    let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x2001, 7);
+                    r.resize(124, 0);
+                    r[64..66].copy_from_slice(&60u16.to_le_bytes());
+                    let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+                    break;
+                }
+            }
+        });
+
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let fid = client.open_write("ooo.bin", true).unwrap();
+        let total = 512 * 1024usize;
+        let data = vec![0x42u8; total];
+        let mut pos = 0usize;
+        let written = client
+            .write_stream::<SmbError>(
+                fid,
+                256 * 1024,
+                512 * 1024,
+                |buf| {
+                    let n = (data.len() - pos).min(buf.len());
+                    if n > 0 {
+                        buf[..n].copy_from_slice(&data[pos..pos + n]);
+                        pos += n;
+                    }
+                    Ok(n)
+                },
+                |_| Ok(()),
+                |e, _| e,
+            )
+            .unwrap();
+        client.close_file(fid).unwrap();
+        server.join().unwrap();
+        assert_eq!(written, total as u64);
+    }
+
+    #[test]
+    fn full_duplex_1mib_write_stream_and_eof_prealloc_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = MockSmbServer::start(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                allow_anonymous: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv.port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(client.max_write_size, 1_048_576);
+        assert!(
+            client.credits_available() >= 128,
+            "expected credits >= 128, got {}",
+            client.credits_available()
+        );
+
+        let total = 3 * 1024 * 1024 + 512 * 1024;
+        for (name, seed) in [("big1.bin", 17u8), ("big2.bin", 53u8)] {
+            let payload: Vec<u8> = (0..total)
+                .map(|i: usize| ((i.wrapping_mul(31) + seed as usize) & 0xFF) as u8)
+                .collect();
+            let wf = client.open_write(name, true).unwrap();
+            client.set_end_of_file(wf, total as u64).unwrap();
+            let mut src_pos = 0usize;
+            let written = client
+                .write_stream::<SmbError>(
+                    wf,
+                    1024 * 1024,
+                    8 * 1024 * 1024,
+                    |buf| {
+                        let rem = payload.len() - src_pos;
+                        let n = rem.min(buf.len());
+                        if n > 0 {
+                            buf[..n].copy_from_slice(&payload[src_pos..src_pos + n]);
+                            src_pos += n;
+                        }
+                        Ok(n)
+                    },
+                    |_| Ok(()),
+                    |e, _| e,
+                )
+                .unwrap();
+            client.close_file(wf).unwrap();
+            assert_eq!(written, total as u64);
+
+            let (rf, sz) = client.open_read(name).unwrap();
+            assert_eq!(sz, total as u64);
+            let mut got = Vec::with_capacity(total);
+            let read_total = client
+                .read_stream::<SmbError>(
+                    rf,
+                    sz,
+                    1024 * 1024,
+                    4 * 1024 * 1024,
+                    |chunk, _| {
+                        got.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                    |e, _| e,
+                )
+                .unwrap();
+            client.close_file(rf).unwrap();
+            assert_eq!(read_total, total as u64);
+            assert_eq!(got, payload);
+        }
+    }
+
+    #[test]
+    fn full_duplex_write_stream_abort_unblocks_promptly() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Negotiate
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0, 0);
+            r.resize(128, 0);
+            r[64..66].copy_from_slice(&65u16.to_le_bytes());
+            r[66..68].copy_from_slice(&1u16.to_le_bytes());
+            r[68..70].copy_from_slice(&DIALECT_SMB2_1.to_le_bytes());
+            r[88..92].copy_from_slice(&CAP_LARGE_MTU.to_le_bytes());
+            r[92..96].copy_from_slice(&1_048_576u32.to_le_bytes());
+            r[96..100].copy_from_slice(&1_048_576u32.to_le_bytes());
+            r[100..104].copy_from_slice(&1_048_576u32.to_le_bytes());
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Session setup
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x3001, 0);
+            r.extend_from_slice(&9u16.to_le_bytes());
+            r.extend_from_slice(&[0u8; 6]);
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Tree connect
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x3001, 9);
+            r.extend_from_slice(&16u16.to_le_bytes());
+            r.extend_from_slice(&[1, 0, 0, 0]);
+            r.extend_from_slice(&0u64.to_le_bytes());
+            r.extend_from_slice(&0x001F_01FFu32.to_le_bytes());
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Create
+            let req = match read_frame(&mut stream) {
+                FrameOutcome::Frame(f) => f,
+                _ => return,
+            };
+            let mut r = make_resp_hdr(&req, STATUS_SUCCESS, 0x3001, 9);
+            r.resize(144, 0);
+            r[64..66].copy_from_slice(&89u16.to_le_bytes());
+            r[128..144].copy_from_slice(&[2u8; 16]);
+            let _ = write_frame(&mut stream, r, None, DIALECT_SMB2_1);
+
+            // Read the first write frame, then stall without replying.
+            let _ = read_frame(&mut stream);
+            while !stop_srv.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let fid = client.open_write("stall.bin", true).unwrap();
+        let abort = client.abort_handle().unwrap();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            abort.abort();
+        });
+        let payload = vec![0x77u8; 2 * 1024 * 1024];
+        let mut pos = 0usize;
+        let t0 = std::time::Instant::now();
+        let res = client.write_stream::<SmbError>(
+            fid,
+            1024 * 1024,
+            8 * 1024 * 1024,
+            |buf| {
+                let n = (payload.len() - pos).min(buf.len());
+                if n > 0 {
+                    buf[..n].copy_from_slice(&payload[pos..pos + n]);
+                    pos += n;
+                }
+                Ok(n)
+            },
+            |_| Ok(()),
+            |e, _| e,
+        );
+        let elapsed = t0.elapsed();
+        killer.join().unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(matches!(res, Err(SmbError::Network(_))));
+        assert!(client.is_broken());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "full-duplex abort took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn smb311_preauth_signed_tree_connect_and_write_stream_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Optional signing: TREE_CONNECT must still be signed per MS-SMB2 3.2.4.2.4, data unsigned.
+        let srv_opt = MockSmbServer::start_with_dialect(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                username: "alice".into(),
+                password: "pw".into(),
+                allow_anonymous: true,
+                denied_names: vec![],
+                require_signing: false,
+            },
+            DIALECT_SMB3_1_1,
+        )
+        .unwrap();
+        let mut client = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv_opt.port,
+            share: "nas".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(client.dialect_label(), "SMB 3.1.1");
+        assert_eq!(client.max_write_size, 1_048_576);
+        assert!(client.session_diagnostics().contains("signed=false"));
+
+        let total = 3 * 1024 * 1024 + 512 * 1024;
+        let payload: Vec<u8> = (0..total)
+            .map(|i: usize| ((i.wrapping_mul(19) + 7) & 0xFF) as u8)
+            .collect();
+        let wf = client.open_write("smb311.bin", true).unwrap();
+        client.set_end_of_file(wf, total as u64).unwrap();
+        let mut pos = 0usize;
+        let written = client
+            .write_stream::<SmbError>(
+                wf,
+                1024 * 1024,
+                8 * 1024 * 1024,
+                |buf| {
+                    let n = (payload.len() - pos).min(buf.len());
+                    if n > 0 {
+                        buf[..n].copy_from_slice(&payload[pos..pos + n]);
+                        pos += n;
+                    }
+                    Ok(n)
+                },
+                |_| Ok(()),
+                |e, _| e,
+            )
+            .unwrap();
+        client.close_file(wf).unwrap();
+        assert_eq!(written, total as u64);
+
+        let (rf, sz) = client.open_read("smb311.bin").unwrap();
+        assert_eq!(sz, total as u64);
+        let mut got = Vec::with_capacity(total);
+        client
+            .read_stream::<SmbError>(
+                rf,
+                sz,
+                1024 * 1024,
+                4 * 1024 * 1024,
+                |chunk, _| {
+                    got.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |e, _| e,
+            )
+            .unwrap();
+        client.close_file(rf).unwrap();
+        assert_eq!(got, payload);
+
+        // Anonymous SMB 3.1.1 guest session leaves TREE_CONNECT unsigned.
+        let mut anon = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv_opt.port,
+            share: "nas".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(anon.dialect_label(), "SMB 3.1.1");
+        assert!(anon
+            .list_directory("")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "smb311.bin"));
+        drop(anon);
+        drop(client);
+        drop(srv_opt);
+
+        // 2. Mandatory signing: every SMB 3.1.1 request is signed & verified with AES-128-CMAC.
+        let srv_req = MockSmbServer::start_with_dialect(
+            dir.path().to_path_buf(),
+            MockSmbPolicy {
+                share: "nas".into(),
+                username: "alice".into(),
+                password: "pw".into(),
+                allow_anonymous: false,
+                denied_names: vec![],
+                require_signing: true,
+            },
+            DIALECT_SMB3_1_1,
+        )
+        .unwrap();
+        let mut signed = SmbClient::connect(&SmbConfig {
+            host: "127.0.0.1".into(),
+            port: srv_req.port,
+            share: "nas".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(signed.dialect_label(), "SMB 3.1.1");
+        assert!(signed.session_diagnostics().contains("signed=true"));
+        let sample = vec![0x9Au8; 512 * 1024];
+        let wf = signed.open_write("smb311_signed.bin", true).unwrap();
+        let mut spos = 0usize;
+        let sw = signed
+            .write_stream::<SmbError>(
+                wf,
+                256 * 1024,
+                512 * 1024,
+                |buf| {
+                    let n = (sample.len() - spos).min(buf.len());
+                    if n > 0 {
+                        buf[..n].copy_from_slice(&sample[spos..spos + n]);
+                        spos += n;
+                    }
+                    Ok(n)
+                },
+                |_| Ok(()),
+                |e, _| e,
+            )
+            .unwrap();
+        signed.close_file(wf).unwrap();
+        assert_eq!(sw, sample.len() as u64);
+        assert!(signed
+            .list_directory("")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "smb311_signed.bin"));
     }
 }

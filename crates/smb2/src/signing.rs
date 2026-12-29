@@ -1,7 +1,7 @@
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256, Sha512};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -25,6 +25,27 @@ pub fn derive_smb3_signing_key(session_key: &[u8; 16]) -> [u8; 16] {
     mac.update(b"SMB2AESCMAC\0");
     mac.update(&[0u8]);
     mac.update(b"SmbSign\0");
+    mac.update(&128u32.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    key
+}
+
+pub fn update_preauth_hash(prev: &[u8; 64], msg: &[u8]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(prev);
+    h.update(msg);
+    h.finalize().into()
+}
+
+pub fn derive_smb311_signing_key(session_key: &[u8; 16], preauth_hash: &[u8; 64]) -> [u8; 16] {
+    // MS-SMB2 3.1.4.2 KDF_CounterMode(Ki=SessionKey, Label="SMBSigningKey\0", Context=PreauthIntegrityHashValue, L=128)
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(session_key).expect("HMAC key");
+    mac.update(&1u32.to_be_bytes());
+    mac.update(b"SMBSigningKey\0");
+    mac.update(&[0u8]);
+    mac.update(preauth_hash);
     mac.update(&128u32.to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let mut key = [0u8; 16];
@@ -106,6 +127,16 @@ pub fn sign_smb3_packet(signing_key: &[u8; 16], packet: &mut [u8]) {
     packet[48..64].copy_from_slice(&sig);
 }
 
+pub fn verify_smb3_signature(signing_key: &[u8; 16], packet: &[u8]) -> bool {
+    if packet.len() < 64 {
+        return false;
+    }
+    let mut copy = packet.to_vec();
+    copy[48..64].fill(0);
+    let expected = aes_128_cmac(signing_key, &copy);
+    expected == packet[48..64]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +165,25 @@ mod tests {
                 0x28, 0x7c,
             ]
         );
+    }
+
+    #[test]
+    fn smb311_preauth_hash_and_signing_key_roundtrip() {
+        let h1 = update_preauth_hash(&[0u8; 64], b"neg-req");
+        let h2 = update_preauth_hash(&h1, b"neg-resp");
+        assert_ne!(h1, [0u8; 64]);
+        assert_ne!(h2, h1);
+        let sk = [0x42u8; 16];
+        let k311 = derive_smb311_signing_key(&sk, &h2);
+        let k300 = derive_smb3_signing_key(&sk);
+        assert_ne!(k311, k300);
+
+        let mut pkt = vec![0u8; 72];
+        pkt[0..4].copy_from_slice(&[0xFE, b'S', b'M', b'B']);
+        pkt[4..6].copy_from_slice(&64u16.to_le_bytes());
+        sign_smb3_packet(&k311, &mut pkt);
+        assert!(verify_smb3_signature(&k311, &pkt));
+        pkt[70] ^= 0x01;
+        assert!(!verify_smb3_signature(&k311, &pkt));
     }
 }

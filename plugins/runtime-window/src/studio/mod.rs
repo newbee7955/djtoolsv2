@@ -538,6 +538,8 @@ fn is_immediate_busy(op: &Op) -> bool {
                 dj_studio::samba::Op::Connect { .. }
                     | dj_studio::samba::Op::TestConnection { .. }
                     | dj_studio::samba::Op::ListDir { .. }
+                    | dj_studio::samba::Op::SyncDryRun { .. }
+                    | dj_studio::samba::Op::SyncRecoverIgnored { .. }
             ),
             Op::Album(action) => matches!(
                 &**action,
@@ -609,6 +611,8 @@ fn busy_label(op: &Op) -> &'static str {
             dj_studio::samba::Op::Connect { .. } => "正在连接 Samba 共享…",
             dj_studio::samba::Op::TestConnection { .. } => "正在测试 Samba 连接…",
             dj_studio::samba::Op::ListDir { .. } => "正在读取远程目录…",
+            dj_studio::samba::Op::SyncDryRun { .. } => "正在扫描并生成试跑预览…",
+            dj_studio::samba::Op::SyncRecoverIgnored { .. } => "正在恢复文件…",
             _ => "正在处理…",
         },
         Op::Album(action) => match &**action {

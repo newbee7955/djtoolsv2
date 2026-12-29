@@ -267,6 +267,8 @@ fn serve(
                         continue;
                     }
                 }
+                #[cfg(feature = "samba")]
+                studio::samba_svc::stop_scheduler(&root);
                 tray::finish(handle);
             }
             #[cfg(feature = "clips")]
@@ -296,6 +298,8 @@ fn serve(
                         }
                     });
                 }
+                #[cfg(feature = "samba")]
+                studio::samba_svc::start_scheduler(root.clone());
             }
             #[cfg(feature = "knowledge")]
             Event::AgentScan => {
@@ -349,7 +353,15 @@ fn serve(
                 if !studio::clips_svc::background(&root) {
                     tray::idle_exit();
                 }
-                if !cfg!(any(feature = "knowledge", feature = "clips")) {
+                #[cfg(feature = "samba")]
+                if !studio::samba_svc::has_background_sync(&root) {
+                    tray::idle_exit();
+                }
+                if !cfg!(any(
+                    feature = "knowledge",
+                    feature = "clips",
+                    feature = "samba"
+                )) {
                     tray::idle_exit();
                 }
             }
@@ -465,7 +477,11 @@ fn serve(
                     }
                 }
             }
-            Event::Exit => break,
+            Event::Exit => {
+                #[cfg(feature = "samba")]
+                studio::samba_svc::stop_scheduler(&root);
+                break;
+            }
             _ => {}
         }
     }
@@ -652,6 +668,10 @@ fn run() -> Result<()> {
     );
     #[cfg(feature = "clips")]
     if hidden && !studio::clips_svc::background(&root) {
+        return Ok(());
+    }
+    #[cfg(feature = "samba")]
+    if hidden && !studio::samba_svc::has_background_sync(&root) {
         return Ok(());
     }
     let ingest = !paths.is_empty();
