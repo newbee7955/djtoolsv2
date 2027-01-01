@@ -307,10 +307,24 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(20), async {
                     let (t, mut r) = tokio::sync::mpsc::channel(24);
                     let start = Instant::now();
-                    let (mut a, sdp) =
-                        Peer::open("a", &Value::Null, false, None, t.clone(), None).await?;
-                    let (mut b, sdp) =
-                        Peer::open("b", &Value::Null, false, Some(sdp), t, None).await?;
+                    let (mut a, sdp) = Peer::open(
+                        "a",
+                        &Value::Null,
+                        false,
+                        None,
+                        wire::Sink::local(t.clone()),
+                        None,
+                    )
+                    .await?;
+                    let (mut b, sdp) = Peer::open(
+                        "b",
+                        &Value::Null,
+                        false,
+                        Some(sdp),
+                        wire::Sink::local(t),
+                        None,
+                    )
+                    .await?;
                     a.answer(sdp).await?;
                     let mut opened = 0;
                     while opened != 2 {

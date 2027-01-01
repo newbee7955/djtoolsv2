@@ -89,6 +89,44 @@ impl Gpu {
                 .is_ok_and(|v| v.as_bool())
         }
     }
+    pub fn duplicate_on(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Result<IDXGIOutputDuplication> {
+        unsafe {
+            let adapter = self.device.cast::<IDXGIDevice>()?.GetAdapter()?;
+            for o in 0..32 {
+                let Ok(output) = adapter.EnumOutputs(o) else {
+                    break;
+                };
+                let d = output.GetDesc()?;
+                let r = d.DesktopCoordinates;
+                let name = String::from_utf16_lossy(&d.DeviceName);
+                if !d.AttachedToDesktop.as_bool()
+                    || !name
+                        .trim_end_matches('\0')
+                        .ends_with(&format!("DISPLAY{id}"))
+                    || (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                        != (x, y, w as i32, h as i32)
+                {
+                    continue;
+                }
+                ensure!(
+                    d.Rotation == DXGI_MODE_ROTATION_IDENTITY,
+                    "rotated output requires GDI"
+                );
+                let dup = output
+                    .cast::<IDXGIOutput1>()?
+                    .DuplicateOutput(&self.device)?;
+                return Ok(dup);
+            }
+        }
+        bail!("selected display not found")
+    }
     // Match both the physical display and its approved desktop rectangle. Never select the
     // first DXGI output merely because a requested monitor is no longer attached.
     pub fn duplicate(
@@ -174,12 +212,38 @@ impl Convert {
             Ok(Self { config, processor })
         }
     }
+    pub fn output_view(
+        &self,
+        gpu: &Gpu,
+        out: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        let dst = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut target = None;
+        unsafe {
+            gpu.video
+                .CreateVideoProcessorOutputView(out, &self.config, &dst, Some(&mut target))?;
+        }
+        target.context("processor output")
+    }
     pub fn blit(
         &self,
         gpu: &Gpu,
         source: &ID3D11Texture2D,
         slice: u32,
         out: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let target = self.output_view(gpu, out)?;
+        self.blit_to_view(gpu, source, slice, &target)
+    }
+    pub fn blit_to_view(
+        &self,
+        gpu: &Gpu,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        target: &ID3D11VideoProcessorOutputView,
     ) -> Result<()> {
         unsafe {
             let inp = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -192,16 +256,9 @@ impl Convert {
                     },
                 },
             };
-            let dst = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            let (mut src, mut target) = (None, None);
+            let mut src = None;
             gpu.video
                 .CreateVideoProcessorInputView(source, &self.config, &inp, Some(&mut src))?;
-            gpu.video
-                .CreateVideoProcessorOutputView(out, &self.config, &dst, Some(&mut target))?;
-            let target = target.context("processor output")?;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(src),
@@ -209,7 +266,7 @@ impl Convert {
             };
             let result = gpu.proc_ctx.VideoProcessorBlt(
                 &self.processor,
-                &target,
+                target,
                 0,
                 std::slice::from_ref(&stream),
             );

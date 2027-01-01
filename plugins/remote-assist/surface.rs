@@ -55,35 +55,69 @@ fn length(w: u32, h: u32) -> Option<usize> {
     Some((w * h * 4) as usize)
 }
 #[allow(dead_code)]
-pub(super) fn read(token: &str, w: u32, h: u32) -> Option<Vec<u8>> {
-    let len = length(w, h)?;
-    if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    unsafe {
-        let memory = OpenFileMappingW(FILE_MAP_READ, 0, name(token, "pixels").as_ptr());
-        if memory.is_null() {
+pub(super) struct Reader {
+    token: String,
+    w: u32,
+    h: u32,
+    len: usize,
+    _memory: Handle,
+    mutex: Handle,
+    mapping: Mapping,
+}
+// The view mapping and kernel handles are owned exclusively by one decode job at a time.
+unsafe impl Send for Reader {}
+
+#[allow(dead_code)]
+impl Reader {
+    pub(super) fn open(token: &str, w: u32, h: u32) -> Option<Self> {
+        let len = length(w, h)?;
+        if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        let memory = Handle(memory);
-        let mutex = OpenMutexW(
-            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
-            0,
-            name(token, "lock").as_ptr(),
-        );
-        if mutex.is_null() {
-            return None;
-        }
-        let mutex = Handle(mutex);
-        let mapping = Mapping::open(&memory, FILE_MAP_READ, len)?;
-        let mut pixels = Vec::with_capacity(len);
-        {
-            let _guard = Lock::acquire(&mutex, 16)?;
-            pixels.extend_from_slice(std::slice::from_raw_parts(
-                mapping.0.Value.cast::<u8>(),
+        unsafe {
+            let memory = OpenFileMappingW(FILE_MAP_READ, 0, name(token, "pixels").as_ptr());
+            if memory.is_null() {
+                return None;
+            }
+            let memory = Handle(memory);
+            let mutex = OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+                0,
+                name(token, "lock").as_ptr(),
+            );
+            if mutex.is_null() {
+                return None;
+            }
+            let mutex = Handle(mutex);
+            let mapping = Mapping::open(&memory, FILE_MAP_READ, len)?;
+            Some(Self {
+                token: token.to_owned(),
+                w,
+                h,
                 len,
+                _memory: memory,
+                mutex,
+                mapping,
+            })
+        }
+    }
+    pub(super) fn matches(&self, token: &str, w: u32, h: u32) -> bool {
+        self.token == token && self.w == w && self.h == h
+    }
+    pub(super) fn copy(&self) -> Option<Vec<u8>> {
+        let mut pixels = Vec::with_capacity(self.len);
+        unsafe {
+            let _guard = Lock::acquire(&self.mutex, 16)?;
+            pixels.extend_from_slice(std::slice::from_raw_parts(
+                self.mapping.0.Value.cast::<u8>(),
+                self.len,
             ));
         }
         Some(pixels)
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn read(token: &str, w: u32, h: u32) -> Option<Vec<u8>> {
+    Reader::open(token, w, h)?.copy()
 }

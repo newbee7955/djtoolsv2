@@ -27,7 +27,7 @@ fn find(name: &str) -> HWND {
 fn bundled(id: &str) -> &'static str {
     match id {
         "knowledge-base" => "2.11.4",
-        "remote-assist" => "2.10.4",
+        "remote-assist" => "2.10.5",
         "samba-manager" => "2.11.4",
         "time-album" | "settings" => "2.10.4",
         "video-downloader" => "2.10.2",

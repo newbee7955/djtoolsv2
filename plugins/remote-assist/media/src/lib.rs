@@ -24,7 +24,9 @@ mod gpu;
 mod nal;
 pub use decode::{DecodedFrame, Decoder};
 pub use encode::Encoder;
-pub use nal::{inspect, keyframe, nals, recovery_frame};
+pub use nal::{
+    attach_headers, has_picture, inspect, keyframe, nals, parameter_sets, recovery_frame,
+};
 mod packet;
 use gpu::{Convert, Gpu};
 pub use packet::{packetize, Assembler};

@@ -152,6 +152,11 @@ impl Desktop {
                             #[cfg(feature = "album")]
                             s.album_event(*ev, cx);
                         }
+                        Server::AssistEvent(view) => {
+                            let _ = &view;
+                            #[cfg(feature = "assist")]
+                            s.received_assist_event(*view, w, cx);
+                        }
                         Server::Failed(e) => s.failed(e, cx),
                         Server::RequestQuit => {
                             dock::activate(w);

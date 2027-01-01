@@ -75,6 +75,28 @@ impl Bits {
         }
         Ok((1 << n) - 1 + self.take(n)?)
     }
+    fn se(&mut self) -> Result<i32> {
+        let k = self.ue()?;
+        ensure!(k <= i32::MAX as u32);
+        Ok(if k & 1 == 1 {
+            ((k + 1) / 2) as i32
+        } else {
+            -((k / 2) as i32)
+        })
+    }
+    fn skip_scaling_list(&mut self, size: usize) -> Result<()> {
+        let mut last = 8i32;
+        let mut next = 8i32;
+        for _ in 0..size {
+            if next != 0 {
+                let delta = self.se()?;
+                ensure!((-128..=127).contains(&delta), "invalid scaling delta");
+                next = (last + delta + 256) % 256;
+            }
+            last = if next == 0 { last } else { next };
+        }
+        Ok(())
+    }
     fn crop(&mut self, w: u32, h: u32) -> Result<(u32, u32)> {
         ensure!(w <= 3840 && h <= 3840);
         let (mut x, mut y) = (0, 0);
@@ -98,7 +120,13 @@ impl Bits {
             100 => {
                 ensure!(self.ue()? == 1 && self.ue()? == 0 && self.ue()? == 0);
                 self.take(1)?;
-                ensure!(self.take(1)? == 0);
+                if self.take(1)? != 0 {
+                    for i in 0..8 {
+                        if self.take(1)? != 0 {
+                            self.skip_scaling_list(if i < 6 { 16 } else { 64 })?;
+                        }
+                    }
+                }
             }
             _ => bail!("unsupported H.264 profile"),
         }
@@ -151,6 +179,67 @@ impl Bits {
         })
     }
 }
+pub fn has_picture(codec: Codec, data: &[u8]) -> bool {
+    nals(data).any(|n| match codec {
+        Codec::Avc => matches!(n[0] & 31, 1..=5),
+        Codec::Hevc => matches!((n[0] >> 1) & 63, 0..=31),
+    })
+}
+
+pub fn parameter_sets(codec: Codec, data: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(inspect(codec, data), Ok(Some(_))) {
+        return None;
+    }
+    let (mut vps, mut sps, mut pps) = (None, None, None);
+    for n in nals(data) {
+        if n[0] & 128 != 0 || n.len() < 2 {
+            continue;
+        }
+        let kind = match codec {
+            Codec::Avc => n[0] & 31,
+            Codec::Hevc => (n[0] >> 1) & 63,
+        };
+        match (codec, kind) {
+            (Codec::Hevc, 32) => vps = Some(n),
+            (Codec::Avc, 7) | (Codec::Hevc, 33) => sps = Some(n),
+            (Codec::Avc, 8) | (Codec::Hevc, 34) => pps = Some(n),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    match codec {
+        Codec::Avc => {
+            for unit in [sps?, pps?] {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(unit);
+            }
+        }
+        Codec::Hevc => {
+            for unit in [vps?, sps?, pps?] {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(unit);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn attach_headers(codec: Codec, headers: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(headers.len() + data.len());
+    out.extend_from_slice(headers);
+    for n in nals(data) {
+        let is_param = match codec {
+            Codec::Avc => matches!(n[0] & 31, 7 | 8),
+            Codec::Hevc => matches!((n[0] >> 1) & 63, 32..=34),
+        };
+        if !is_param {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(n);
+        }
+    }
+    out
+}
+
 pub fn inspect(codec: Codec, data: &[u8]) -> Result<Option<(u32, u32)>> {
     parameters(codec, data, false)
 }
@@ -167,10 +256,22 @@ fn parameters(codec: Codec, data: &[u8], recover: bool) -> Result<Option<(u32, u
     let (mut vps, mut sps, mut pps) = (None, None, None);
     let mut key = false;
     for n in nals(data) {
-        ensure!(n[0] & 128 == 0 && n.len() >= 2);
-        let (kind, payload) = match codec {
-            Codec::Avc => (n[0] & 31, &n[1..]),
-            Codec::Hevc => ((n[0] >> 1) & 63, &n[2..]),
+        ensure!(n[0] & 128 == 0);
+        let kind = match codec {
+            Codec::Avc => n[0] & 31,
+            Codec::Hevc => (n[0] >> 1) & 63,
+        };
+        let needed = matches!(
+            (codec, kind),
+            (Codec::Avc, 7 | 8 | 5) | (Codec::Hevc, 32 | 33 | 34 | 16..=21)
+        );
+        if !needed {
+            continue;
+        }
+        ensure!(n.len() >= 2);
+        let payload = match codec {
+            Codec::Avc => &n[1..],
+            Codec::Hevc => &n[2..],
         };
         let parsed = match (codec, kind) {
             (Codec::Avc, 7) => Bits::new(payload)?.avc()?,

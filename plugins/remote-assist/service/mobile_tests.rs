@@ -31,6 +31,7 @@ impl Rig {
         let dir = tempfile::tempdir()?;
         let mut s = Service::new(dir.path())?;
         let (events, rx) = channel::channel(128);
+        let events = wire::Sink::local(events);
         let (tx, commands) = channel::channel(128);
         s.link = Some(wire::Link { tx, rx });
         s.view.online = true;

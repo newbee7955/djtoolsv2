@@ -14,7 +14,41 @@ pub(super) const CONTROL: u8 = 0;
 pub(super) const VIDEO: u8 = 1;
 pub(super) const FILE: u8 = 2;
 pub(super) const CLIP: u8 = 3;
-pub(super) type Sink = channel::Sender<Event>;
+
+#[derive(Clone)]
+pub(super) struct Sink {
+    tx: channel::Sender<Event>,
+    wake: Wake,
+}
+impl Sink {
+    pub(super) fn new(tx: channel::Sender<Event>, wake: Wake) -> Self {
+        Self { tx, wake }
+    }
+    #[cfg(test)]
+    pub(super) fn local(tx: channel::Sender<Event>) -> Self {
+        Self::new(tx, Arc::new(|| {}))
+    }
+    pub(super) async fn send(
+        &self,
+        event: Event,
+    ) -> std::result::Result<(), channel::error::SendError<Event>> {
+        let result = self.tx.send(event).await;
+        if result.is_ok() {
+            (self.wake)();
+        }
+        result
+    }
+    pub(super) fn try_send(
+        &self,
+        event: Event,
+    ) -> std::result::Result<(), channel::error::TrySendError<Event>> {
+        let result = self.tx.try_send(event);
+        if result.is_ok() {
+            (self.wake)();
+        }
+        result
+    }
+}
 #[derive(Debug)]
 pub(super) enum Event {
     Registered(bool),
@@ -30,7 +64,7 @@ pub(super) enum Event {
     Ready(String, String),
     Picture(String, String, u32, u32, usize),
     Feedback(String, bool, u8),
-    Unavailable(String),
+    Unavailable(String, String),
     Mobile(String, u32, mobile::Notice),
     Lost(String),
     Data(String, u8, Vec<u8>),
@@ -60,13 +94,15 @@ pub(super) struct Link {
     pub rx: channel::Receiver<Event>,
 }
 impl Link {
-    pub fn start(cfg: Config) -> Result<Self> {
+    pub fn start(cfg: Config, wake: Wake) -> Result<Self> {
         let (tx, input) = channel::channel(128);
-        let (out, rx) = channel::channel(192);
+        let (out_tx, rx) = channel::channel(192);
+        let out = Sink::new(out_tx, wake);
         std::thread::Builder::new()
             .name("support-transport".into())
             .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
+                let result = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
                     .enable_all()
                     .build()
                     .context("无法启动连接线程")

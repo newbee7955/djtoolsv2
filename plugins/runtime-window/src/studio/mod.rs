@@ -948,8 +948,21 @@ impl Desktop {
             self.desk.assist_panel.refreshing = self.desk.assist.phase == "connected"
                 && matches!(&op, Op::Assist(action) if matches!(**action, dj_studio::assist::Op::Refresh));
         }
+        #[cfg(feature = "assist")]
+        let skip_preflight = matches!(
+            &op,
+            Op::Assist(action)
+                if matches!(
+                    **action,
+                    dj_studio::assist::Op::Events { .. }
+                        | dj_studio::assist::Op::Refresh
+                        | dj_studio::assist::Op::Visible(_)
+                )
+        );
+        #[cfg(not(feature = "assist"))]
+        let skip_preflight = false;
         let request = Client::Studio(Box::new(op));
-        if dj_studio::write(&mut std::io::sink(), &request).is_err() {
+        if !skip_preflight && dj_studio::write(&mut std::io::sink(), &request).is_err() {
             self.failed("内容过长，请拆分".into(), cx);
             return;
         }
@@ -1635,6 +1648,16 @@ impl Desktop {
         if !self.busy {
             self.request(Op::Stash(Box::new(action)), None, cx);
         }
+    }
+    #[cfg(feature = "assist")]
+    pub(crate) fn received_assist_event(
+        &mut self,
+        view: dj_studio::assist::View,
+        w: &mut Window,
+        cx: &mut Ctx,
+    ) {
+        self.desk.assist = view;
+        self.received_assist(w, cx);
     }
     #[cfg(feature = "assist")]
     fn assist_dispatch(&mut self, action: dj_studio::assist::Op, cx: &mut Ctx) {

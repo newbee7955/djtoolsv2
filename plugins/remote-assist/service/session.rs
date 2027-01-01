@@ -409,6 +409,7 @@ impl Service {
         if self.view.sharing {
             ensure!(self.visible.is_some() && self.alive(), "共享提示未显示");
             let area = screen::find(&self.view.display)?;
+            self.display_checked = Instant::now();
             self.camera = Some(screen::Camera::start(
                 area,
                 self.mobile.codec.clone(),
@@ -418,11 +419,13 @@ impl Service {
                     .and_then(|p| p.parent())
                     .context("缺少配置目录")?
                     .to_path_buf(),
+                self.wake.clone(),
             )?);
             if self.view.control {
                 self.held = Some(input::Held::start())
             }
         }
+        self.timer = Some(timer::TimerGuard::acquire());
         self.view.route = route;
         self.view.fps = self.session_fps(self.view.fps);
         if !self.view.mobile {
@@ -447,20 +450,43 @@ impl Service {
     // A completed frame or remote input must not wait for the next GPUI redraw.
     // Keep the same permission, display, lease and heartbeat checks on every turn.
     pub(crate) fn pump_interval(&self) -> Option<Duration> {
-        (self.view.phase == "connected" && self.view.sharing && !self.view.mobile).then(|| {
-            Duration::from_millis(if self.view.fps > 30 {
+        if self.view.phase != "connected" {
+            return None;
+        }
+        if self.view.sharing {
+            Some(Duration::from_millis(if self.view.fps > 30 {
                 2
             } else if self.view.fast {
-                6
+                4
             } else {
-                12
-            })
-        })
+                8
+            }))
+        } else {
+            Some(Duration::from_millis(80))
+        }
     }
     pub(crate) fn pump_background(&mut self) {
         if let Err(e) = self.pump() {
             self.stop(&e.to_string());
         }
+    }
+    pub(crate) fn pump_and_push(&mut self) -> Option<View> {
+        if self.view.session.is_empty() && !self.view.online && !self.view.connecting {
+            return None;
+        }
+        let before_phase = self.view.phase.clone();
+        self.pump_background();
+        self.describe();
+        let frame = self.view.frame.take();
+        let has_frame = frame.is_some();
+        let changed = self.pushed.as_ref() != Some(&self.view) || before_phase != self.view.phase;
+        if !has_frame && !changed {
+            return None;
+        }
+        self.pushed = Some(self.view.clone());
+        let mut out = self.view.clone();
+        out.frame = frame;
+        Some(out)
     }
     pub(super) fn pump(&mut self) -> Result<()> {
         if let Err(e) = self.check_lease() {
@@ -476,8 +502,12 @@ impl Service {
         }
         if self.view.sharing && matches!(self.view.phase.as_str(), "connecting" | "connected") {
             ensure!(self.alive(), "共享提示已关闭或失去响应，已停止共享");
-            if self.visible.is_some() {
+            if self.visible.is_some()
+                && (self.view.phase != "connected"
+                    || self.display_checked.elapsed() >= Duration::from_millis(150))
+            {
                 screen::find(&self.view.display)?;
+                self.display_checked = Instant::now();
             }
         }
         if matches!(
@@ -576,10 +606,10 @@ impl Service {
                 {
                     self.adaptation.feedback(key, loss);
                 }
-                Event::Unavailable(sid)
+                Event::Unavailable(sid, reason)
                     if sid == self.view.session && self.view.phase == "connected" =>
                 {
-                    self.fallback(true)?;
+                    self.fallback_with(true, &reason)?;
                 }
                 Event::Lost(sid) if self.view.session == sid => {
                     self.stop("点对点连接失败或已中断，请检查网络及中继设置")

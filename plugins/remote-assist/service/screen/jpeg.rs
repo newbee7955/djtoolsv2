@@ -87,14 +87,31 @@ thread_local! {
 }
 
 pub(super) fn encode(pixels: &[u8], width: u32, height: u32, tier: u8) -> Result<Vec<u8>> {
-    let quality = match tier {
+    encode_with(pixels, width, height, tier, None)
+}
+
+pub(super) fn encode_with(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    tier: u8,
+    cap: Option<u8>,
+) -> Result<Vec<u8>> {
+    let base = match tier {
         0 => 46,
         1 => 66,
         _ => 84,
     };
+    let quality = cap.map_or(base, |c| base.min(c.clamp(12, 95)));
+    let candidates = [quality, quality.min(46), quality.min(32), 12, 1];
     ENCODER.with(|entry| {
         let mut rgb = None;
-        for q in [quality, 32, 8, 1] {
+        let mut last = 0u8;
+        for q in candidates {
+            if q == last {
+                continue;
+            }
+            last = q;
             let data = match entry
                 .as_ref()
                 .and_then(|enc| enc.frame(pixels, width, height, q).ok())

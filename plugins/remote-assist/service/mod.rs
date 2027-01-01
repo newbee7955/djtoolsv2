@@ -28,9 +28,11 @@ mod stream;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod timer;
 mod transfer;
 mod video_rtc;
 mod wire;
+pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 use account::{field, permission, Config};
 use lease::{AccountResult, Lease};
 use stream::{Control, Meter};
@@ -75,6 +77,10 @@ pub(crate) struct Service {
     transfers: transfer::Transfers,
     meter: Meter,
     attempts: std::collections::VecDeque<Instant>,
+    wake: Wake,
+    timer: Option<timer::TimerGuard>,
+    display_checked: Instant,
+    pushed: Option<View>,
 }
 impl Service {
     pub fn new(root: &Path) -> Result<Self> {
@@ -123,10 +129,17 @@ impl Service {
             transfers: Default::default(),
             meter: Meter::new(),
             attempts: Default::default(),
+            wake: Arc::new(|| {}),
+            timer: None,
+            display_checked: Instant::now() - Duration::from_secs(1),
+            pushed: None,
         };
         s.displays();
         s.describe();
         Ok(s)
+    }
+    pub(crate) fn attach_wake(&mut self, wake: Wake) {
+        self.wake = wake;
     }
     fn displays(&mut self) {
         self.view.displays = screen::displays()
@@ -161,6 +174,8 @@ impl Service {
     }
     fn stop(&mut self, why: &str) {
         self.camera = None;
+        self.timer = None;
+        self.pushed = None;
         if let Some(mut held) = self.held.take() {
             held.release()
         }
@@ -256,6 +271,7 @@ impl Service {
             self.stop("共享提示不可见");
             out = self.view.clone();
         }
+        self.pushed = Some(self.view.clone());
         Ok(out)
     }
     fn action(&mut self, op: Op) -> Result<()> {
@@ -281,7 +297,7 @@ impl Service {
                 }
                 self.save()?;
                 self.displays();
-                self.link = Some(wire::Link::start(self.cfg.clone())?);
+                self.link = Some(wire::Link::start(self.cfg.clone(), self.wake.clone())?);
                 self.view.connecting = true;
                 self.view.status = "正在连接信令服务…".into();
                 self.view.message.clear();

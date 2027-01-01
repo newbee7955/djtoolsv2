@@ -45,6 +45,7 @@ pub(crate) struct Panel {
     buttons: [bool; 3],
     bounds: Rc<Cell<Bounds<Pixels>>>,
     image: Option<Arc<RenderImage>>,
+    reader: Option<surface::Reader>,
     decoding: bool,
     decode_error: bool,
     latest: Option<(String, u32, u32)>,
@@ -100,6 +101,7 @@ impl Panel {
             buttons: [false; 3],
             bounds: Default::default(),
             image: None,
+            reader: None,
             decoding: false,
             decode_error: false,
             latest: None,
@@ -258,6 +260,7 @@ impl Desktop {
             if let Some(old) = p.image.take() {
                 cx.drop_image(old, Some(w))
             }
+            p.reader = None;
             p.latest = None;
             p.decode_error = false;
         }
@@ -285,6 +288,9 @@ impl Desktop {
             p.events.clear();
             p.modifiers = [false; 3];
             p.buttons = [false; 3];
+        }
+        if !viewer(v) {
+            p.reader = None;
         }
         if let Some(ask) = v
             .transfers
@@ -347,17 +353,12 @@ impl Desktop {
                             cx.notify()
                         }
                         let v = &s.desk.assist;
-                        let ms = if viewer(v) && v.fast {
-                            // Receive independently of the camera period. An outstanding
-                            // refresh is never queued a second time.
-                            if v.fps > 30 {
-                                8
-                            } else {
-                                16
-                            }
-                        } else if sharing(v) && !v.mobile && connected(v) {
-                            // The controller pumps the desktop stream independently.
-                            100
+                        let ms = if (viewer(v) && connected(v))
+                            || (sharing(v) && !v.mobile && connected(v))
+                        {
+                            // Connected streams push updates via Server::AssistEvent;
+                            // keep a light fallback refresh for timeouts and health checks.
+                            250
                         } else if viewer(v) || sharing(v) {
                             1000 / v.fps.clamp(5, 60) as u64
                         } else {

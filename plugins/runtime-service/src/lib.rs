@@ -76,6 +76,8 @@ enum Event {
     Idle(usize),
     Wake(usize),
     Started,
+    #[cfg(feature = "assist")]
+    AssistTick,
     #[cfg(feature = "knowledge")]
     AgentScan,
     Capture(u8),
@@ -88,6 +90,8 @@ struct Window {
     child: Child,
     pipe: progress::Pipe,
     stop: progress::Cancel,
+    #[cfg(feature = "assist")]
+    assist_wake: std::sync::Arc<std::sync::atomic::AtomicBool>,
     id: u64,
     #[cfg(feature = "tools")]
     session: Session,
@@ -121,6 +125,18 @@ impl Window {
         let session = Session::new(root, profile, &dir.join("bundled"), key, kill.clone())?;
         let begin = std::time::Instant::now();
         let mut docs = studio::Studio::new(root, profile, &dir.join("bundled"), key)?;
+        #[cfg(feature = "assist")]
+        let assist_wake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(feature = "assist")]
+        {
+            let wake_flag = assist_wake.clone();
+            let wake_tx = tx.clone();
+            docs.assist.attach_wake(std::sync::Arc::new(move || {
+                if !wake_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    let _ = wake_tx.send(Event::AssistTick);
+                }
+            }));
+        }
         dj_native::timing::current("services", begin);
         let engine =
             PathBuf::from(std::env::var_os("DOUJIAO_UI").context("请使用配套的共享运行时")?);
@@ -194,6 +210,8 @@ impl Window {
             child,
             pipe,
             stop,
+            #[cfg(feature = "assist")]
+            assist_wake,
             id,
             #[cfg(feature = "tools")]
             session,
@@ -216,14 +234,20 @@ fn serve(
 
     loop {
         #[cfg(feature = "assist")]
-        let event = if let Some((service, delay)) = window.as_mut().and_then(|w| {
-            let delay = w.docs.assist.pump_interval()?;
-            Some((&mut w.docs.assist, delay))
-        }) {
+        let event = if let Some(delay) = window.as_ref().and_then(|w| w.docs.assist.pump_interval())
+        {
             match rx.recv_timeout(delay) {
                 Ok(event) => Ok(event),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    service.pump_background();
+                    if let Some(w) = window.as_mut() {
+                        w.assist_wake
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        if let Some(view) = w.docs.assist.pump_and_push() {
+                            if w.respond(Server::AssistEvent(Box::new(view))).is_err() {
+                                window.take();
+                            }
+                        }
+                    }
                     continue;
                 }
                 Err(_) => break,
@@ -235,6 +259,18 @@ fn serve(
         let event = rx.recv();
         let Ok(event) = event else { break };
         match event {
+            #[cfg(feature = "assist")]
+            Event::AssistTick => {
+                if let Some(w) = window.as_mut() {
+                    w.assist_wake
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    if let Some(view) = w.docs.assist.pump_and_push() {
+                        if w.respond(Server::AssistEvent(Box::new(view))).is_err() {
+                            window.take();
+                        }
+                    }
+                }
+            }
             Event::Wake(handle) => {
                 if let Some(w) = window.as_mut() {
                     let mut owner = 0;

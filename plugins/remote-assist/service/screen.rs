@@ -234,6 +234,7 @@ impl Dib {
         &mut self,
         encoder: &mut Option<phone_video::Encoder>,
         force: bool,
+        jpeg_quality: Option<u8>,
     ) -> Result<Option<Vec<u8>>> {
         let a = self.area;
         ensure!(displays().contains(&a), "显示器已脱离，停止共享");
@@ -269,7 +270,14 @@ impl Dib {
         if let Some(encoder) = encoder {
             encoder.encode(pixels, refresh)
         } else {
-            encode(pixels, self.w, self.h, self.quality).map(Some)
+            jpeg::encode_with(
+                pixels,
+                self.w as u32,
+                self.h as u32,
+                self.quality,
+                jpeg_quality,
+            )
+            .map(Some)
         }
     }
 }
@@ -329,6 +337,7 @@ struct Request {
     keyframe: bool,
     video: Option<Codec>,
     bps: u32,
+    jpeg_quality: Option<u8>,
 }
 struct DesktopEncoder {
     config: (Codec, u8, u8),
@@ -341,6 +350,7 @@ pub(super) struct Camera {
     pub generation: u64,
     pub last: Instant,
     pub last_cursor: (String, u16, u16),
+    pub output_size: (u32, u32),
 }
 impl Camera {
     pub fn start(
@@ -348,9 +358,11 @@ impl Camera {
         codec: Option<phone_video::Codec>,
         extended: bool,
         root: PathBuf,
+        wake: Wake,
     ) -> Result<Self> {
         let (trigger, rx) = sync_channel::<Request>(0);
         let (send, result) = sync_channel(1);
+        let initial_size = area.size(2);
         std::thread::Builder::new()
             .name("support-display".into())
             .spawn(move || {
@@ -368,6 +380,7 @@ impl Camera {
                     keyframe,
                     video,
                     bps,
+                    jpeg_quality,
                 }) = rx.recv()
                 {
                     let start = Instant::now();
@@ -444,7 +457,9 @@ impl Camera {
                             let active = desktop.as_mut().context("视频编码器不可用")?;
                             let hardware = &mut active.encoder;
                             if active.bitrate != bps {
-                                hardware.bitrate(bps)?;
+                                // Some integrated GPU MFTs reject dynamic bitrate updates mid-stream.
+                                // Keep hardware video alive with the driver's active rate instead.
+                                let _ = hardware.bitrate(bps);
                                 active.bitrate = bps;
                             }
                             #[cfg(test)]
@@ -526,7 +541,10 @@ impl Camera {
                         if dib.as_ref().is_none_or(|d| d.quality != quality) {
                             dib = Some(Dib::new(area, quality, codec.is_some(), extended)?)
                         }
-                        let bytes = dib.as_mut().unwrap().capture(&mut encoder, keyframe)?;
+                        let bytes =
+                            dib.as_mut()
+                                .unwrap()
+                                .capture(&mut encoder, keyframe, jpeg_quality)?;
                         Ok(Frame {
                             bytes,
                             cursor: cursor(area),
@@ -536,6 +554,7 @@ impl Camera {
                     if send.send((generation, result)).is_err() {
                         break;
                     }
+                    wake();
                 }
             })?;
         Ok(Self {
@@ -544,6 +563,7 @@ impl Camera {
             generation: 0,
             last: Instant::now() - Duration::from_secs(2),
             last_cursor: Default::default(),
+            output_size: (initial_size.0 as u32, initial_size.1 as u32),
         })
     }
     pub fn request(
@@ -553,6 +573,7 @@ impl Camera {
         keyframe: bool,
         video: Option<Codec>,
         bps: u32,
+        jpeg_quality: Option<u8>,
     ) -> bool {
         let now = Instant::now();
         let period = Duration::from_nanos(1_000_000_000 / fps.max(1) as u64);
@@ -566,6 +587,7 @@ impl Camera {
                     keyframe,
                     video,
                     bps,
+                    jpeg_quality,
                 })
                 .is_ok()
         {
@@ -618,7 +640,13 @@ mod desktop_tests {
     #[test]
     #[ignore = "requires a hardware AVC MFT, synthetic UHD frames only"]
     fn uhd_reopens_after_failed_60fps_switch() -> Result<()> {
-        let camera = Camera::start(find("synthetic-uhd")?, None, true, PathBuf::new())?;
+        let camera = Camera::start(
+            find("synthetic-uhd")?,
+            None,
+            true,
+            PathBuf::new(),
+            Arc::new(|| {}),
+        )?;
         let capture = |fps, bps| -> Result<()> {
             camera.trigger.send(Request {
                 generation: 0,
@@ -627,6 +655,7 @@ mod desktop_tests {
                 keyframe: true,
                 video: Some(Codec::Avc),
                 bps,
+                jpeg_quality: None,
             })?;
             let frame = camera.result.recv_timeout(Duration::from_secs(15))?.1?;
             ensure!(frame.bytes.is_some_and(|b| !b.is_empty()));
@@ -662,6 +691,7 @@ mod desktop_tests {
             generation: 0,
             last: Instant::now(),
             last_cursor: Default::default(),
+            output_size: (3840, 2160),
         });
         s.receive_control(&serde_json::to_vec(&Control::Quality(60, 4, true))?)?;
         s.tick()?;
@@ -699,6 +729,7 @@ mod desktop_tests {
             keyframe: false,
             video: s.video,
             bps: 1,
+            jpeg_quality: None,
         })?;
         s.camera = Some(Camera {
             trigger,
@@ -706,9 +737,11 @@ mod desktop_tests {
             generation: 0,
             last: Instant::now(),
             last_cursor: Default::default(),
+            output_size: (1920, 1080),
         });
-        s.control(Control::Ping(1))?;
-        s.control(Control::Ping(2))?;
+        for i in 1..=5 {
+            s.control(Control::Ping(i))?;
+        }
         s.adaptation.force = false;
         s.adaptation.feedback(false, 0);
         s.adaptation.feedback(true, 0);
@@ -758,7 +791,13 @@ mod desktop_tests {
 
     #[test]
     fn synthetic_camera_switches_tiers_without_restart() -> Result<()> {
-        let camera = Camera::start(find("synthetic-uhd")?, None, true, PathBuf::new())?;
+        let camera = Camera::start(
+            find("synthetic-uhd")?,
+            None,
+            true,
+            PathBuf::new(),
+            Arc::new(|| {}),
+        )?;
         for (q, size, gray) in [
             (2, (1920, 1080), 120),
             (3, (2560, 1440), 108),
@@ -771,6 +810,7 @@ mod desktop_tests {
                 keyframe: false,
                 video: None,
                 bps: 0,
+                jpeg_quality: None,
             })?;
             let bytes = camera
                 .result

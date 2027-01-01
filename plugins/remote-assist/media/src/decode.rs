@@ -4,6 +4,7 @@ pub struct Decoder {
     transform: Transform,
     convert: Convert,
     bgra: ID3D11Texture2D,
+    bgra_view: ID3D11VideoProcessorOutputView,
     staging: ID3D11Texture2D,
     gpu: Gpu,
     size: (u32, u32),
@@ -37,11 +38,13 @@ impl Decoder {
                 Ok(transform) => {
                     let convert = Convert::new(&gpu, size, size, 60)?;
                     let bgra = gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
+                    let bgra_view = convert.output_view(&gpu, &bgra)?;
                     let staging = gpu.texture(size, DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
                     return Ok(Self {
                         transform,
                         convert,
                         bgra,
+                        bgra_view,
                         staging,
                         gpu,
                         size,
@@ -110,12 +113,13 @@ impl Decoder {
                 desc.Format == DXGI_FORMAT_NV12
                     && desc.Width >= w
                     && desc.Height >= h
-                    && desc.Width <= w + 128
-                    && desc.Height <= h + 128
+                    && desc.Width <= w + 256
+                    && desc.Height <= h + 256
                     && sub < desc.ArraySize,
                 "unexpected decoder texture"
             );
-            self.convert.blit(&self.gpu, &tex, sub, &self.bgra)?;
+            self.convert
+                .blit_to_view(&self.gpu, &tex, sub, &self.bgra_view)?;
             self.gpu.ctx.CopyResource(&self.staging, &self.bgra);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.gpu
@@ -168,7 +172,7 @@ fn nv12(t: &Transform, (w, h): (u32, u32)) -> Result<()> {
                 let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
                 let (width, height) = ((size >> 32) as u32, size as u32);
                 ensure!(
-                    (w..=w + 128).contains(&width) && (h..=h + 128).contains(&height),
+                    (w..=w + 256).contains(&width) && (h..=h + 256).contains(&height),
                     "decoder size changed"
                 );
                 t.mft

@@ -46,7 +46,7 @@ impl Surface {
     }
     pub(super) fn publish(&mut self, copy: impl FnOnce(&mut [u8])) -> bool {
         // The decoder owns a single mapping. Bound contention with a busy reader.
-        let Some(_guard) = Lock::acquire(&self.mutex, 3) else {
+        let Some(_guard) = Lock::acquire(&self.mutex, 16) else {
             return false;
         };
         unsafe {

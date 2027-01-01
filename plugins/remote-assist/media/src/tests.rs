@@ -84,9 +84,12 @@ fn packetization_roundtrip_and_loss() -> Result<()> {
             }
         }
         rx.push(packets.len() as u16 - 2, 15, false, &packets[0])?;
+        // A gap now waits in the bounded reorder window so NACK can fill it,
+        // without ever emitting a truncated frame.
         assert!(rx
-            .push(packets.len() as u16, 15, true, &packets[2])
-            .is_err());
+            .push(packets.len() as u16, 15, true, &packets[2])?
+            .is_none());
+        assert!(rx.expire(Duration::ZERO));
         assert!(rx.push(77, 20, true, &[]).is_err());
         assert!(inspect(codec, &[0, 0, 1, 0x67]).is_err() || codec == Codec::Hevc);
     }
@@ -120,14 +123,15 @@ fn lost_sps_never_emits_the_idr_tail() -> Result<()> {
         let mut rx = Assembler::new(codec);
         let p = recovery_packets(codec);
         assert!(rx.push(1, 42, false, p[0])?.is_none());
-        assert!(rx.push(3, 42, false, p[2]).is_err());
+        assert!(rx.push(3, 42, false, p[2])?.is_none());
         assert!(rx.push(4, 42, true, p[3])?.is_none(), "{codec:?}");
+        assert!(rx.expire(Duration::ZERO));
     }
     Ok(())
 }
 
 #[test]
-fn whole_frame_recovers_after_loss_and_reordering() -> Result<()> {
+fn whole_frame_recovers_after_loss() -> Result<()> {
     for codec in [Codec::Avc, Codec::Hevc] {
         let p = recovery_packets(codec);
         let expected: Vec<_> = p
@@ -135,35 +139,138 @@ fn whole_frame_recovers_after_loss_and_reordering() -> Result<()> {
             .flat_map(|n| [0, 0, 0, 1].into_iter().chain(n.iter().copied()))
             .collect();
         assert_eq!(inspect(codec, &expected)?, Some((16, 16)));
-        for order in [
-            &[1, 2, 3][..],
-            &[0, 2, 3],
-            &[0, 1, 3],
-            &[0, 1, 2],
-            &[0, 2, 1, 3],
-        ] {
+        for order in [&[1, 2, 3][..], &[0, 2, 3], &[0, 1, 3], &[0, 1, 2]] {
             let mut rx = Assembler::new(codec);
             rx.push(0, u32::MAX - 2, true, p[3])?;
-            let mut lost = false;
             for &i in order {
-                match rx.push(i as u16 + 1, u32::MAX, i == 3, p[i]) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => panic!("partial {codec:?} frame after {order:?}"),
-                    Err(_) => lost = true,
-                }
+                assert!(
+                    rx.push(i as u16 + 1, u32::MAX, i == 3, p[i])?.is_none(),
+                    "partial {codec:?} frame after {order:?}"
+                );
             }
+            assert!(rx.expire(Duration::ZERO), "incomplete frame must expire");
             let mut ready = None;
             for (i, part) in p.iter().enumerate() {
-                match rx.push(i as u16 + 5, 15, i == 3, part) {
-                    Ok(frame) => ready = frame,
-                    Err(_) => lost = true,
-                }
+                ready = rx.push(i as u16 + 5, 15, i == 3, part)?;
             }
-            assert!(lost, "receiver must request a keyframe");
             assert_eq!(ready.as_ref(), Some(&expected), "{codec:?} {order:?}");
             assert!(rx.push(4, u32::MAX, true, p[3])?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn in_frame_reordering_and_wrap_complete_without_pli() -> Result<()> {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let p = recovery_packets(codec);
+        let expected: Vec<_> = p
+            .iter()
+            .flat_map(|n| [0, 0, 0, 1].into_iter().chain(n.iter().copied()))
+            .collect();
+        let mut rx = Assembler::new(codec);
+        assert!(rx.push(u16::MAX - 2, 100, true, p[3])?.is_some());
+        let seqs = [u16::MAX - 1, u16::MAX, 0, 1];
+        let mut ready = None;
+        for idx in [0, 2, 1, 3] {
+            ready = rx.push(seqs[idx], 101, idx == 3, p[idx])?;
+        }
+        assert_eq!(ready.as_ref(), Some(&expected), "{codec:?} reordered");
+        assert!(rx.drain_ready()?.is_none());
+
+        // NACK fills a gap in frame 102 after frame 103 has already arrived.
+        let mut rx = Assembler::new(codec);
+        assert!(rx.push(10, 102, false, p[0])?.is_none());
+        assert!(rx.push(12, 102, false, p[2])?.is_none());
+        assert!(rx.push(13, 102, true, p[3])?.is_none());
+        assert!(rx.push(14, 103, false, p[0])?.is_none());
+        assert!(rx.push(15, 103, false, p[1])?.is_none());
+        assert!(rx.push(16, 103, false, p[2])?.is_none());
+        assert!(rx.push(17, 103, true, p[3])?.is_none());
+        assert_eq!(rx.push(11, 102, false, p[1])?.as_ref(), Some(&expected));
+        assert_eq!(rx.drain_ready()?.as_ref(), Some(&expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_parameter_sets_repair_keyframe_and_detect_pictures() {
+    for codec in [Codec::Avc, Codec::Hevc] {
+        let p = recovery_packets(codec);
+        let full: Vec<_> = p
+            .iter()
+            .flat_map(|n| [0, 0, 0, 1].into_iter().chain(n.iter().copied()))
+            .collect();
+        let headers = parameter_sets(codec, &full).expect("parameter sets");
+        assert!(has_picture(codec, &full));
+        assert!(!has_picture(codec, &headers));
+        let mut bare_idr = vec![0, 0, 0, 1];
+        bare_idr.extend_from_slice(p[3]);
+        assert!(keyframe(codec, &bare_idr));
+        assert!(!recovery_frame(codec, &bare_idr));
+        let repaired = attach_headers(codec, &headers, &bare_idr);
+        assert!(recovery_frame(codec, &repaired));
+        // Duplicate/partial parameter sets in the input are stripped before attaching.
+        let mut partial = vec![0, 0, 0, 1];
+        partial.extend_from_slice(p[2]);
+        partial.extend_from_slice(&bare_idr);
+        let repaired2 = attach_headers(codec, &headers, &partial);
+        assert!(recovery_frame(codec, &repaired2));
+    }
+}
+
+#[test]
+fn avc_high_profile_with_scaling_matrix_parses() -> Result<()> {
+    // High profile (100), chroma_format_idc=1, 8-bit, scaling matrix present with
+    // all 8 lists marked absent (0), 16x16 progressive frame.
+    let bits: &[u8] = &[
+        100, 0x00,
+        0x1f, // profile, constraints, level
+             // Bit stream constructed below via helper bytes is verbose; test via Bits directly.
+    ];
+    let _ = bits;
+    let mut sps = vec![0x67, 100, 0x00, 0x1f];
+    // Encode RBSP payload using a tiny bit writer:
+    // sps_id=0 (1), chroma=1 (010), bit_depth_luma=0 (1), bit_depth_chroma=0 (1),
+    // qpprime=0 (0), scaling_matrix_present=1 (1), 8x scaling_list_present=0 (00000000),
+    // log2_max_frame_num_minus4=0 (1), pic_order_cnt_type=2 (011), max_num_ref_frames=1 (010),
+    // gaps_in_frame_num_value_allowed=0 (0), pic_width_in_mbs_minus1=0 (1),
+    // pic_height_in_map_units_minus1=0 (1), frame_mbs_only=1 (1), direct_8x8=1 (1),
+    // frame_cropping=0 (0), vui=0 (0), rbsp_stop=1
+    let mut writer = 0u64;
+    let mut len = 0usize;
+    let mut push = |val: u64, n: usize| {
+        writer = (writer << n) | val;
+        len += n;
+    };
+    push(0b1, 1); // sps_id = 0
+    push(0b010, 3); // chroma_format_idc = 1
+    push(0b1, 1); // bit_depth_luma_minus8 = 0
+    push(0b1, 1); // bit_depth_chroma_minus8 = 0
+    push(0b0, 1); // qpprime_y_zero_transform_bypass_flag = 0
+    push(0b1, 1); // seq_scaling_matrix_present_flag = 1
+    push(0b0000_0000, 8); // 8 lists absent
+    push(0b1, 1); // log2_max_frame_num_minus4 = 0
+    push(0b011, 3); // pic_order_cnt_type = 2
+    push(0b010, 3); // max_num_ref_frames = 1
+    push(0b0, 1); // gaps_in_frame_num_value_allowed_flag = 0
+    push(0b1, 1); // pic_width_in_mbs_minus1 = 0 => 16
+    push(0b1, 1); // pic_height_in_map_units_minus1 = 0 => 16
+    push(0b1, 1); // frame_mbs_only_flag = 1
+    push(0b1, 1); // direct_8x8_inference_flag = 1
+    push(0b0, 1); // frame_cropping_flag = 0
+    push(0b0, 1); // vui_parameters_present_flag = 0
+    push(0b1, 1); // stop bit
+    let rem = (8 - (len % 8)) % 8;
+    writer <<= rem;
+    len += rem;
+    let total_bytes = len / 8;
+    for i in (0..total_bytes).rev() {
+        sps.push((writer >> (i * 8)) as u8);
+    }
+    let mut annex = vec![0, 0, 0, 1];
+    annex.extend_from_slice(&sps);
+    assert_eq!(inspect(Codec::Avc, &annex)?, Some((16, 16)));
     Ok(())
 }
 

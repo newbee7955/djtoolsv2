@@ -310,6 +310,7 @@ pub enum Server {
         percent: Option<u8>,
     },
     AlbumEvent(Box<album::Event>),
+    AssistEvent(Box<assist::View>),
     DownloaderEvent(Box<downloader::Event>),
     SambaEvent(Box<samba::Event>),
     Capture(u8),

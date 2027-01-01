@@ -50,18 +50,34 @@ impl Desktop {
         };
         let session = p.session.clone();
         let stream_id = p.stream_id;
+        let mut reader = p.reader.take();
         p.decoding = true;
         let job = cx.background_executor().spawn(async move {
             if let Some(token) = data.strip_prefix('@') {
-                let bgra = surface::read(token, width, height)?;
-                let img = image::RgbaImage::from_raw(width, height, bgra)?;
-                Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+                if !reader
+                    .as_ref()
+                    .is_some_and(|r| r.matches(token, width, height))
+                {
+                    // Drop any old mapping before opening the replacement session/size.
+                    drop(reader.take());
+                    reader = surface::Reader::open(token, width, height);
+                }
+                let bgra = match reader.as_ref().and_then(surface::Reader::copy) {
+                    Some(pixels) => pixels,
+                    None => {
+                        drop(reader);
+                        return (None, None);
+                    }
+                };
+                let image = image::RgbaImage::from_raw(width, height, bgra)
+                    .map(|img| Arc::new(RenderImage::new(vec![image::Frame::new(img)])));
+                (image, reader)
             } else {
-                jpeg(data)
+                (jpeg(data), None)
             }
         });
         cx.spawn_in(w, async move |this, cx| {
-            let image = job.await;
+            let (image, reader) = job.await;
             let _ = this.update_in(cx, |s, w, cx| {
                 let p = &mut s.desk.assist_panel;
                 p.decoding = false;
@@ -70,6 +86,7 @@ impl Desktop {
                     && viewer(&s.desk.assist)
                     && (width, height) == (s.desk.assist.width, s.desk.assist.height)
                 {
+                    p.reader = reader;
                     p.decode_error = image.is_none();
                     if let Some(img) = image {
                         // Route local shortcuts here on first frame. Control still
@@ -84,6 +101,8 @@ impl Desktop {
                         s.assist_release(cx);
                     }
                     cx.notify();
+                } else {
+                    drop(reader);
                 }
                 s.assist_decode(w, cx);
             });

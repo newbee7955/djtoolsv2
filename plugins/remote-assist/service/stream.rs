@@ -104,20 +104,33 @@ impl Service {
             Control::Pong(t)
                 if self.meter.ping.duration_since(self.meter.start).as_micros() == t as u128 =>
             {
-                self.meter.delay = Some(self.meter.ping.elapsed().as_millis())
+                let delay = self.meter.ping.elapsed().as_millis();
+                self.meter.delay = Some(delay);
+                self.adaptation.observe_rtt(delay);
             }
             _ => {}
         }
         Ok(())
     }
     pub(super) fn video_expired(&self) -> bool {
-        !self.view.sharing
-            && self.video.is_some()
-            && self.adaptation.received.unwrap_or(self.since).elapsed() > Duration::from_secs(6)
+        if self.view.sharing || self.video.is_none() {
+            return false;
+        }
+        let limit = if self.adaptation.received.is_some() {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(6)
+        };
+        self.adaptation.received.unwrap_or(self.since).elapsed() > limit
     }
     pub(super) fn tick(&mut self) -> Result<()> {
         if self.video_expired() {
-            self.fallback(true)?;
+            let reason = if self.adaptation.received.is_some() {
+                "接收硬件画面超时"
+            } else {
+                "6 秒未收到硬件画面"
+            };
+            self.fallback_with(true, reason)?;
         }
         let sid = self.view.session.clone();
         let tx = &self.link.as_ref().context("协助已断开")?.tx;
@@ -127,9 +140,38 @@ impl Service {
             })?;
         }
         if let Some(camera) = &mut self.camera {
+            let relayed = self.view.route.contains("TURN") || self.view.relay;
+            let actual_size = self
+                .view
+                .display
+                .parse::<usize>()
+                .ok()
+                .map(|_| camera.output_size)
+                .unwrap_or_else(|| {
+                    screen::find(&self.view.display)
+                        .map(|a| {
+                            let (w, h) = a.size(self.view.quality);
+                            (w as u32, h as u32 & !1)
+                        })
+                        .unwrap_or(camera.output_size)
+                });
+            let effective_fps = if self.video.is_some() {
+                self.view.fps
+            } else {
+                self.adaptation
+                    .jpeg_fps(self.view.fps, relayed, self.meter.delay)
+            };
+            let jpeg_q = if self.video.is_none() && !self.view.mobile {
+                Some(
+                    self.adaptation
+                        .jpeg_quality(self.view.quality, relayed, self.meter.delay),
+                )
+            } else {
+                None
+            };
             let bps = self
                 .adaptation
-                .bps(self.view.quality, self.view.fps, self.video);
+                .bps_for(actual_size, self.view.fps, self.video, relayed);
             if let Some(h) = self.held.as_mut() {
                 h.local();
             }
@@ -138,39 +180,53 @@ impl Service {
                 Ok((_, Err(e))) if self.video.is_some() => {
                     #[cfg(test)]
                     eprintln!("encoder: {e:#}");
-                    let _ = e;
                     // Some hardware profiles permit UHD only at 30 Hz.
                     if self.view.fps > 30 && self.view.quality == 4 {
                         self.stream_quality(30, 4, self.view.fast);
                         self.view.message = "当前设备以 4K 30 帧重试".into();
                         return self.control(Control::Quality(30, 4, self.view.fast));
                     }
-                    return self.fallback(true);
+                    let text = e.to_string();
+                    let reason = if text.contains("display") || text.contains("显示器") {
+                        "采集设备断开"
+                    } else if text.contains("stalled") {
+                        "编码超时"
+                    } else if text.contains("DXGI") || text.contains("duplicate") {
+                        "采集恢复超时"
+                    } else if text.contains("oversized") {
+                        "单帧超出上限"
+                    } else {
+                        "编码器异常"
+                    };
+                    return self.fallback_with(true, reason);
                 }
                 Ok((_, f)) => Some(f?),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(_) => bail!("屏幕采集已停止"),
             };
-            // The low-latency preset lets only one frame wait behind a
-            // blocked transport. A slower link can never accumulate a video backlog.
-            let reserve = if self.view.fast { 127 } else { 124 };
-            if tx.capacity() >= reserve {
+            // Leave headroom for cursor/ping control messages so they never
+            // falsely starve capture or force a keyframe reset.
+            let request_reserve = if self.view.fast { 124 } else { 120 };
+            if tx.capacity() >= request_reserve {
                 if camera.request(
                     self.view.quality,
-                    self.view.fps,
+                    effective_fps,
                     self.mobile.keyframe || (self.video.is_some() && self.adaptation.force),
                     self.video,
                     bps,
+                    jpeg_q,
                 ) {
                     self.adaptation.force = false;
                     self.mobile.keyframe = false;
                 }
             }
             if let Some(f) = frame {
-                self.meter.cost = f.cost;
+                if f.bytes.is_some() || !self.view.mobile && f.cost > 0 {
+                    self.meter.cost = f.cost;
+                }
                 if let Some(bytes) = f.bytes {
                     let n = bytes.len();
-                    if tx.capacity() >= reserve
+                    if tx.capacity() >= 96
                         && tx
                             .try_send(Command::Data(self.view.session.clone(), wire::VIDEO, bytes))
                             .is_ok()

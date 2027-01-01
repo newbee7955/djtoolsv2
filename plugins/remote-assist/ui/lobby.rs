@@ -314,7 +314,7 @@ impl Desktop {
             } else {
                 "正在连接"
             };
-            let details = format!("{}  {}  {}", v.display, v.route, v.stats);
+            let details = format!("{}  {}  {}  {}", v.display, v.route, v.media, v.stats);
             body = body.child(
                 card()
                     .flex_none()
