@@ -7,8 +7,145 @@ mod tests;
 mod search_page;
 #[path = "vector_plan.rs"]
 mod vector_plan;
-pub(super) use search_page::EmbeddingPage;
+pub(super) use search_page::{is_index_paused, EmbeddingPage};
 pub(super) use vector_plan::FillGrant;
+
+pub(super) const PAUSED_INDEX_NOTICE: &str = "索引已暂停，新发布或修改的资料暂不会进入检索";
+
+pub(super) fn join_notice(base: &str, extra: &str) -> String {
+    [base.trim(), extra.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub(super) fn coverage_notice(c: &dj_knowledge::VectorCoverage) -> String {
+    if c.expected == 0 || !c.reason.is_empty() || !c.is_partial() {
+        return String::new();
+    }
+    let ratio = c.ratio();
+    let pct = (ratio * 100.0).round() as u32;
+    let weight = c.semantic_weight();
+    if weight <= 0.0 {
+        format!(
+            "向量索引仅覆盖 {pct}%（{}/{} 段），暂不融合以免偏差，建议补建索引",
+            c.valid, c.expected
+        )
+    } else if weight < 1.0 {
+        format!(
+            "向量索引仅覆盖 {pct}%（{}/{} 段），已按 {:.0}% 权重降权融合，建议补建索引",
+            c.valid,
+            c.expected,
+            weight * 100.0
+        )
+    } else {
+        format!(
+            "语义覆盖 {pct}%（{}/{} 段），未覆盖的资料仅用全文检索",
+            c.valid, c.expected
+        )
+    }
+}
+
+fn extract_http_status(lower: &str) -> Option<u16> {
+    let mut rest = lower;
+    while let Some(idx) = rest.find("http") {
+        let after = rest[idx + 4..]
+            .trim_start_matches([' ', ':', '/', '-'])
+            .trim_start();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            if let Ok(code) = digits.parse::<u16>() {
+                if (100..600).contains(&code) {
+                    return Some(code);
+                }
+            }
+        }
+        rest = &rest[idx + 4..];
+    }
+    None
+}
+
+pub(super) fn classify_embedding_error(err: &anyhow::Error) -> String {
+    let mut combined = String::new();
+    for cause in err.chain() {
+        if !combined.is_empty() {
+            combined.push_str(" | ");
+        }
+        combined.push_str(&cause.to_string());
+    }
+    let lower = combined.to_ascii_lowercase();
+    if let Some(code) = extract_http_status(&lower) {
+        return match code {
+            401 => "向量服务鉴权失败（HTTP 401），请检查 API Key".into(),
+            403 => "向量服务无权访问（HTTP 403），请检查 API Key 或权限".into(),
+            404 => "向量服务地址或模型不存在（HTTP 404），请检查配置".into(),
+            429 => "向量服务限流（HTTP 429），请稍后重试".into(),
+            500..=599 => format!("向量服务暂不可用（HTTP {code}），请稍后重试"),
+            _ => format!("向量服务返回异常（HTTP {code}）"),
+        };
+    }
+    if lower.contains("unauthorized") {
+        return "向量服务鉴权失败（HTTP 401），请检查 API Key".into();
+    }
+    if lower.contains("forbidden") {
+        return "向量服务无权访问（HTTP 403），请检查 API Key 或权限".into();
+    }
+    if lower.contains("rate limit") || lower.contains("too many requests") {
+        return "向量服务限流（HTTP 429），请稍后重试".into();
+    }
+    if combined.contains("响应超时") || lower.contains("timeout") || lower.contains("timed out") {
+        return "向量服务响应超时，请检查网络或服务负载".into();
+    }
+    if combined.contains("缺少 ONNX Runtime")
+        || lower.contains("onnxruntime")
+        || combined.contains("ONNX")
+    {
+        return "本地 ONNX 运行时缺失或不兼容，请更新 Windows 或改用 Ollama".into();
+    }
+    if combined.contains("本地模型文件缺失") || combined.contains("不完整") {
+        return "本地向量模型未就绪或不完整，请在应用设置中下载或导入".into();
+    }
+    if combined.contains("连接失败")
+        || lower.contains("connection refused")
+        || lower.contains("dns")
+        || lower.contains("tls")
+        || lower.contains("network")
+    {
+        return "无法连接向量服务，请检查服务地址和网络".into();
+    }
+    if lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("token=")
+        || lower.contains("password=")
+        || lower.contains("authorization")
+    {
+        return "向量模型调用失败（详情已脱敏）".into();
+    }
+    let sanitized: String = err
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(80)
+        .collect();
+    let sanitized = sanitized.trim();
+    if sanitized.is_empty() {
+        "向量模型调用失败".into()
+    } else {
+        format!("向量模型调用失败（{sanitized}）")
+    }
+}
+
+pub(super) fn local_truncation_hint(
+    mode: dj_studio::ai::EmbeddingMode,
+    text: &str,
+) -> Option<&'static str> {
+    if mode == dj_studio::ai::EmbeddingMode::Local && text.chars().count() > 420 {
+        Some("查询较长，本地模型超过 512 token 的部分可能被截断")
+    } else {
+        None
+    }
+}
 impl Studio {
     pub(super) fn remind_vectors(&self, items: &[(i64, i64)]) -> bool {
         if items.is_empty() || self.ai.view().embedding_id().is_empty() {
@@ -54,8 +191,14 @@ impl Studio {
             };
             return Ok((None, format!("{why} · 仅使用全文检索")));
         }
+        if c.semantic_weight() <= 0.0 {
+            let cov = coverage_notice(&c);
+            return Ok((None, join_notice(&cov, "仅使用全文检索")));
+        }
         crate::progress::check()?;
         check_embedding(&self.root, &self.home, key)?;
+        let mode = self.ai.view().roles.mode;
+        let trunc_hint = local_truncation_hint(mode, text);
         let v = self.ai.embed_query(text);
         check_embedding(&self.root, &self.home, key)?;
         Ok(match v {
@@ -63,18 +206,17 @@ impl Studio {
                 None,
                 "向量维度已变化 · 本次仅使用全文检索，请重建语义索引".into(),
             ),
-            Ok(vector) => (
-                Some(vector),
-                if c.missing == 0 {
-                    String::new()
-                } else {
-                    format!(
-                        "语义覆盖 {}/{} 段，未覆盖的资料仅用全文检索",
-                        c.valid, c.expected
-                    )
-                },
+            Ok(vector) => {
+                let mut msg = coverage_notice(&c);
+                if let Some(hint) = trunc_hint {
+                    msg = join_notice(&msg, hint);
+                }
+                (Some(vector), msg)
+            }
+            Err(err) => (
+                None,
+                format!("{} · 本次已改用全文检索", classify_embedding_error(&err)),
             ),
-            Err(_) => (None, "向量模型调用失败 · 本次已改用全文检索".into()),
         })
     }
     pub(super) fn query(&mut self, op: Op) -> Result<Update> {
@@ -100,6 +242,7 @@ impl Studio {
             );
         }
         let mut notice = String::new();
+        let mut check_paused_notice = false;
         let mut view = match op {
             Op::IndexStatus => {
                 return Ok(Update::Index {
@@ -243,14 +386,26 @@ impl Studio {
                 };
                 let exact = !private && self.kb.exact_issue(&question, &facets)?;
                 if rewrite && !exact {
-                    ensure!(
-                        !private && vectors.is_none() && facets.empty(),
-                        "改写追问仅可使用未筛选的普通对话"
-                    );
-                    let view = self.kb.assisted_followup(
-                        conversation.context("请先开始对话")?,
+                    ensure!(!private, "私密问答不允许改写追问");
+                    let conv_id = conversation.context("请先开始对话")?;
+                    let binding_ref = binding.as_ref().context("请配置问答模型")?;
+                    let continuation = Knowledge::is_continuation(&question);
+                    let embedding =
+                        if let Some(key) = vectors.as_ref().filter(|_| !continuation) {
+                            let (vec, msg) = self.approved_embedding(key, &question, &facets)?;
+                            notice = msg;
+                            vec
+                        } else {
+                            None
+                        };
+                    crate::progress::check()?;
+                    let vec = vectors.as_deref().zip(embedding.as_deref());
+                    let mut view = self.kb.assisted_followup_scoped(
+                        conv_id,
                         &question,
-                        binding.as_ref().context("请配置问答模型")?,
+                        binding_ref,
+                        vec,
+                        &facets,
                         |prompt| {
                             check_ask()?;
                             let answer = self.ai.chat("ask", prompt)?;
@@ -258,6 +413,12 @@ impl Studio {
                             Ok(answer)
                         },
                     )?;
+                    if !notice.is_empty() {
+                        view.notice = join_notice(&view.notice, &notice);
+                    }
+                    if is_index_paused(&self.home) {
+                        view.notice = join_notice(&view.notice, PAUSED_INDEX_NOTICE);
+                    }
                     return Ok(Update::Knowledge(Box::new(view)));
                 }
                 if private {
@@ -297,6 +458,7 @@ impl Studio {
                         None
                     };
                 crate::progress::check()?;
+                check_paused_notice = true;
                 let vec = vectors.as_deref().zip(embedding.as_deref());
                 if binding.is_some() {
                     self.kb.scoped_dialog(
@@ -318,12 +480,11 @@ impl Studio {
             }
             _ => bail!("无效检索请求"),
         };
+        if check_paused_notice && is_index_paused(&self.home) {
+            notice = join_notice(&notice, PAUSED_INDEX_NOTICE);
+        }
         if !notice.is_empty() {
-            view.notice = [view.notice.as_str(), &notice]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
+            view.notice = join_notice(&view.notice, &notice);
         }
         Ok(Update::Knowledge(Box::new(view)))
     }

@@ -159,6 +159,15 @@ pub struct RunItem {
     pub reason: String,
     pub entry: Option<(i64, i64)>,
 }
+impl RunItem {
+    /// True when this run item failed or did not complete cleanly and may warrant review/retry.
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "失败" | "已阻止" | "整理未完成" | "已中断"
+        )
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Details {
     pub run: i64,
@@ -196,6 +205,17 @@ pub struct View {
     pub changed: bool,
     #[serde(default)]
     pub ai_enabled: bool,
+    /// Total count of unlinked local-origin items (connector == 0) across all pages, when populated.
+    #[serde(default)]
+    pub local_unlinked_total: Option<usize>,
+}
+impl View {
+    /// Whether any unlinked local-origin item exists across all pages.
+    /// Falls back to checking the currently loaded page when the total is unset.
+    pub fn has_local_unlinked(&self) -> bool {
+        self.local_unlinked_total
+            .map_or_else(|| self.local.iter().any(|i| i.connector == 0), |n| n > 0)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Op {
@@ -224,6 +244,13 @@ pub enum Op {
     ApplyRemap(u64, Vec<i64>),
     Forget(Vec<i64>),
     Details(i64, String, usize),
+    /// Filter run details by both pipeline stage (`step`) and item `status` (e.g. "失败").
+    DetailsByStatus {
+        run: i64,
+        step: String,
+        status: String,
+        offset: usize,
+    },
     Retry(i64),
     Trial {
         id: u64,

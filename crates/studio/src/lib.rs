@@ -244,6 +244,12 @@ pub struct VectorPlan {
     pub reason: String,
     pub total_valid: usize,
     pub notice: String,
+    #[serde(default)]
+    pub coverage_ratio: f64,
+    #[serde(default)]
+    pub is_partial: bool,
+    #[serde(default)]
+    pub semantic_weight: f64,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Update {
