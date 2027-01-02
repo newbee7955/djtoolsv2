@@ -8,7 +8,7 @@ impl Desktop {
         let chat_model = d.external.then(|| d.ai.chat("ask")).flatten();
         let selection = chat_model.map(dj_studio::selection);
         let chat_endpoint = chat_model.map(|p| p.base_url.clone());
-        let vectors = (!rewrite && !private && d.options.semantic && self.vector_remote())
+        let vectors = (!private && d.options.semantic && self.vector_remote())
             .then(|| d.ai.embedding_id())
             .filter(|k| !k.is_empty());
         let vector_endpoint = vectors.as_ref().map(|_| match d.ai.roles.mode {
@@ -41,11 +41,8 @@ impl Desktop {
         if facets.invalid_dates {
             return self.alert("请修正筛选日期", cx);
         }
-        if rewrite && !facets.empty() {
-            return self.alert("请清空筛选条件后改写追问，或直接提问", cx);
-        }
         let d = &self.desk;
-        let uses_ai = d.external || (!rewrite && !private && d.options.semantic);
+        let uses_ai = d.external || (!private && d.options.semantic);
         if uses_ai && !d.capture.prefs.ai {
             self.alert("知识库 AI 已停用。请在收录与审核中启用，或切换为本地摘录与全文检索", cx);
             return;
@@ -78,10 +75,19 @@ impl Desktop {
         } else {
             None
         };
+        let vectors = (!private && d.options.semantic)
+            .then(|| d.ai.embedding_id())
+            .filter(|k| !k.is_empty());
         if rewrite {
-            targets.push("本次将使用上述模型改写检索词和增量整理较早的有效问答，再以全文检索结果回答。最多调用两次，不调用向量模型。".into());
+            let mode = if vectors.is_some() {
+                "当前筛选范围内的混合检索"
+            } else {
+                "当前筛选范围内的全文检索"
+            };
+            targets.push(format!(
+                "本次将使用上述模型改写检索词和增量整理较早的有效问答，再以{mode}结果回答。最多调用两次。"
+            ));
         }
-        let vectors = (!rewrite && !private && d.options.semantic).then(|| d.ai.embedding_id());
         if vectors.is_some() && self.vector_remote() {
             targets.push(format!("向量模型  {}\n仅发送问题。", self.vector_label()));
         }
