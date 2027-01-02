@@ -119,6 +119,8 @@ pub(crate) struct Panel {
     cache: Vec<Session>,
     partial: Vec<Session>,
     result: String,
+    progress_collapsed: bool,
+    batch_options_open: Option<bool>,
 }
 impl Panel {
     pub(crate) fn new(w: &mut Window, cx: &mut Ctx) -> Self {
@@ -148,15 +150,25 @@ impl Panel {
                 break;
             }
         });
+        let fields = [
+            "搜索标题、项目、路径或 UUID",
+            "起始 YYYY-MM-DD",
+            "结束 YYYY-MM-DD",
+        ]
+        .map(|label| {
+            let entry = cx.new(|cx| InputState::new(w, cx).placeholder(label));
+            cx.subscribe_in(&entry, w, |s, _, e: &InputEvent, _, cx| {
+                if !s.busy && s.desk.page == Page::Agents && matches!(e, InputEvent::PressEnter { .. }) {
+                    s.apply_agent_filters(cx);
+                }
+            })
+            .detach();
+            entry
+        });
         Self {
             _timer: timer,
             initialized: false,
-            fields: [
-                "搜索标题、项目、路径或 UUID",
-                "起始 YYYY-MM-DD",
-                "结束 YYYY-MM-DD",
-            ]
-            .map(|label| cx.new(|cx| InputState::new(w, cx).placeholder(label))),
+            fields,
             filters: Default::default(),
             loaded: Default::default(),
             rows: Default::default(),
@@ -176,6 +188,8 @@ impl Panel {
             cache: vec![],
             partial: vec![],
             result: String::new(),
+            progress_collapsed: false,
+            batch_options_open: None,
         }
     }
     fn filter(&mut self) {
@@ -187,6 +201,25 @@ impl Panel {
     }
 }
 impl Desktop {
+    fn apply_agent_filters(&mut self, cx: &mut Ctx) {
+        let p = &mut self.desk.agents_panel;
+        let [search, from, to] = p
+            .fields
+            .each_ref()
+            .map(|e| e.read(cx).value().trim().to_lowercase());
+        if [&from, &to].iter().any(|x| {
+            !x.is_empty() && chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").is_err()
+        }) || (!to.is_empty() && from > to)
+        {
+            self.alert("请按 YYYY-MM-DD 输入有效日期范围", cx);
+            return;
+        }
+        p.filters.search = search;
+        p.filters.from = from;
+        p.filters.to = to;
+        p.filter();
+        cx.notify();
+    }
     fn agent_send(&mut self, op: Command, cx: &mut Ctx) {
         self.dispatch(Op::Agents(Box::new(op)), cx)
     }
@@ -661,27 +694,52 @@ impl Desktop {
                             .min_w(px(160.))
                             .child(kit::search(&p.fields[0])),
                     )
-                    .child(div().w(px(158.)).child(kit::input(&p.fields[1])))
-                    .child(div().w(px(158.)).child(kit::input(&p.fields[2])))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(130.))
+                            .max_w(px(176.))
+                            .child(kit::input(&p.fields[1])),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(130.))
+                            .max_w(px(176.))
+                            .child(kit::input(&p.fields[2])),
+                    )
+                    .children((0..3).map(|idx| {
+                        let label = ["近7天", "近30天", "本月"][idx];
+                        small(
+                            cx,
+                            format!("ses-date-preset-{idx}"),
+                            label,
+                            false,
+                            move |s, w, cx| {
+                                use chrono::Datelike;
+                                let today = chrono::Local::now().date_naive();
+                                let start = match idx {
+                                    0 => today - chrono::Duration::days(6),
+                                    1 => today - chrono::Duration::days(29),
+                                    _ => chrono::NaiveDate::from_ymd_opt(
+                                        today.year(),
+                                        today.month(),
+                                        1,
+                                    )
+                                    .unwrap_or(today),
+                                };
+                                let from = start.format("%Y-%m-%d").to_string();
+                                let to = today.format("%Y-%m-%d").to_string();
+                                s.desk.agents_panel.fields[1]
+                                    .update(cx, |f, cx| f.set_value(from, w, cx));
+                                s.desk.agents_panel.fields[2]
+                                    .update(cx, |f, cx| f.set_value(to, w, cx));
+                                s.apply_agent_filters(cx);
+                            },
+                        )
+                    }))
                     .child(btn(cx, "ses-filter", "筛选", false, |s, _, cx| {
-                        let p = &mut s.desk.agents_panel;
-                        let [search, from, to] = p
-                            .fields
-                            .each_ref()
-                            .map(|e| e.read(cx).value().trim().to_lowercase());
-                        if [&from, &to].iter().any(|x| {
-                            !x.is_empty()
-                                && chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").is_err()
-                        }) || !to.is_empty() && from > to
-                        {
-                            s.alert("请按 YYYY-MM-DD 输入有效日期范围", cx);
-                            return;
-                        }
-                        p.filters.search = search;
-                        p.filters.from = from;
-                        p.filters.to = to;
-                        p.filter();
-                        cx.notify()
+                        s.apply_agent_filters(cx)
                     }))
                     .child(ghost_tool(
                         cx,
@@ -717,11 +775,20 @@ impl Desktop {
             let id = previous.id;
             panel = panel.child(
                 row()
-                    .child(badge(if previous.suspended {
-                        "已暂停"
-                    } else {
-                        "已保留"
-                    }))
+                    .flex_wrap()
+                    .gap_2()
+                    .child(badge_tone(
+                        if previous.suspended {
+                            "已暂停"
+                        } else {
+                            "已保留"
+                        },
+                        if previous.suspended {
+                            BadgeTone::Warning
+                        } else {
+                            BadgeTone::Success
+                        },
+                    ))
                     .child(label(format!("{}  {}", when(previous.at), previous.text)).flex_1())
                     .child(small(
                         cx,
@@ -735,16 +802,62 @@ impl Desktop {
                     )),
             )
         }
+        if t.state == State::Review {
+            let eligible_ids: Vec<String> = r
+                .claims
+                .iter()
+                .filter(|c| c.eligible())
+                .map(|c| c.id.clone())
+                .collect();
+            if !eligible_ids.is_empty() {
+                let all_checked = eligible_ids
+                    .iter()
+                    .all(|k| p.approved.get(&t.id).is_some_and(|x| x.contains(k)));
+                let session_id = t.id.clone();
+                let count = eligible_ids.len();
+                panel = panel.child(
+                    row().flex_wrap().gap_2().child(small(
+                        cx,
+                        format!("ses-approve-all-{}", t.id.key),
+                        if all_checked {
+                            format!("取消全选 ({count})")
+                        } else {
+                            format!("全选可入库结论 ({count})")
+                        },
+                        all_checked,
+                        move |s, _, cx| {
+                            let set = s
+                                .desk
+                                .agents_panel
+                                .approved
+                                .entry(session_id.clone())
+                                .or_default();
+                            if all_checked {
+                                for k in &eligible_ids {
+                                    set.remove(k);
+                                }
+                            } else {
+                                set.extend(eligible_ids.iter().cloned());
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+        }
         if r.claims.is_empty() {
             panel = panel.child(label("本版本没有可查看的摘要条目"))
         }
         for (i, c) in r.claims.iter().enumerate() {
-            let mut top = row().flex_wrap().child(badge(c.label()));
+            let mut top = row()
+                .flex_wrap()
+                .gap_2()
+                .child(badge_tone(c.label(), BadgeTone::Accent));
             if c.reviewed {
                 top = top.child(hint("已由模型复核"))
             }
             if c.automatic {
-                top = top.child(badge("已自动私密收录"))
+                top = top.child(badge_tone("已自动私密收录", BadgeTone::Success))
             }
             if !c.implementation.is_empty() {
                 top = top.child(hint(c.implementation.clone()))
@@ -753,19 +866,18 @@ impl Desktop {
                 let id = t.id.clone();
                 let key = c.id.clone();
                 let on = p.approved.get(&id).is_some_and(|x| x.contains(&key));
-                top = top.child(small(
+                top = top.child(checkbox(
                     cx,
                     format!("ses-approve-{i}"),
-                    if on {
-                        "✓ 已核实，选中入库"
-                    } else {
-                        "○ 核实这条结论并选中"
-                    },
+                    "核实此结论并选中入库",
                     on,
-                    move |s, _, cx| {
+                    false,
+                    move |s, next, _, cx| {
                         let set = s.desk.agents_panel.approved.entry(id.clone()).or_default();
-                        if !set.remove(&key) {
+                        if next {
                             set.insert(key.clone());
+                        } else {
+                            set.remove(&key);
                         }
                         cx.notify()
                     },
@@ -785,7 +897,7 @@ impl Desktop {
                 panel = panel.child(label(note.clone()))
             }
             if !c.blocked.is_empty() {
-                panel = panel.child(badge(c.blocked.clone()))
+                panel = panel.child(badge_tone(c.blocked.clone(), BadgeTone::Danger))
             }
         }
         panel
@@ -871,7 +983,7 @@ impl Desktop {
             ));
         }
 
-        let mut body = kb_card_body().child(heading).child(hint(format!(
+        let meta_text = format!(
             "{} · 开始 {} · 最后活动 {} · 版本 {} · 已入库 {} 条（自动私密 {}）",
             projects(t).join(" · "),
             when(t.started),
@@ -879,10 +991,20 @@ impl Desktop {
             t.id.revision,
             t.published,
             t.automatic
-        )));
-        if !t.uuid.is_empty() {
-            body = body.child(hint(format!("UUID · {}", t.uuid)));
-        }
+        );
+        let uuid_tip = t.uuid.clone();
+        let meta_el = div()
+            .id(format!("ses-meta-{}", t.id.key))
+            .w_full()
+            .min_w_0()
+            .when(!uuid_tip.is_empty(), |d| {
+                d.tooltip(move |w, cx| {
+                    gpui::component::tooltip::Tooltip::new(format!("会话 UUID：{uuid_tip}"))
+                        .build(w, cx)
+                })
+            })
+            .child(hint(meta_text));
+        let mut body = kb_card_body().child(heading).child(meta_el);
         if !t.reason.is_empty() {
             body = body.child(label(t.reason.clone()));
         }
@@ -1054,7 +1176,7 @@ impl Desktop {
         let p = &self.desk.agents_panel;
         let v = &self.desk.agents;
         let f = &p.filters;
-        let mut top = page_header(
+        let header = page_header(
             row()
                 .gap_2()
                 .child(title("AI 会话"))
@@ -1077,7 +1199,7 @@ impl Desktop {
                     s.agent_send(Command::Scan, cx)
                 })),
         );
-        if p.total > 0 || v.progress.is_some() {
+        let progress_banner = (p.total > 0 || v.progress.is_some()).then(|| {
             let msg = v
                 .progress
                 .as_ref()
@@ -1088,32 +1210,51 @@ impl Desktop {
                     )
                 })
                 .unwrap_or_default();
-            top = banner(
-                BadgeTone::Accent,
+            let collapsed = p.progress_collapsed;
+            let text = if collapsed {
+                format!(
+                    "处理中 {}/{}（{} 秒）",
+                    p.done,
+                    p.total,
+                    p.started.elapsed().as_secs()
+                )
+            } else {
                 format!(
                     "第 {} 批 · 累计 {}/{} · {msg} · 已耗时 {} 秒",
                     p.done / 200 + 1,
                     p.done,
                     p.total,
                     p.started.elapsed().as_secs()
-                ),
-            )
-            .child(btn(
-                cx,
-                "ses-stop",
-                if p.cancel {
-                    "正在停止…"
-                } else {
-                    "停止后续处理"
-                },
-                false,
-                |s, _, cx| {
-                    s.desk.agents_panel.cancel = true;
-                    s.desk.agents_panel.queue.clear();
-                    cx.notify()
-                },
-            ));
-        }
+                )
+            };
+            banner(BadgeTone::Accent, text)
+                .child(small(
+                    cx,
+                    "ses-progress-toggle",
+                    if collapsed { "展开" } else { "收起" },
+                    false,
+                    |s, _, cx| {
+                        s.desk.agents_panel.progress_collapsed =
+                            !s.desk.agents_panel.progress_collapsed;
+                        cx.notify();
+                    },
+                ))
+                .child(btn(
+                    cx,
+                    "ses-stop",
+                    if p.cancel {
+                        "正在停止…"
+                    } else {
+                        "停止后续处理"
+                    },
+                    false,
+                    |s, _, cx| {
+                        s.desk.agents_panel.cancel = true;
+                        s.desk.agents_panel.queue.clear();
+                        cx.notify()
+                    },
+                ))
+        });
         let matched = v
             .tasks
             .iter()
@@ -1179,15 +1320,21 @@ impl Desktop {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let show_opts = p
+            .batch_options_open
+            .unwrap_or(!self.desk.records_panel.short);
+        let mut secondary = col().gap_2().flex_none().w_full();
+        let mut has_secondary = false;
         let mut bottom = col().gap_2().flex_none().w_full();
         if !selected.is_empty() || matches!(f.status, 5 | 6 | 9 | 1) {
+            has_secondary = true;
             let mode_idx = match p.mode {
                 Ingest::Auto => 0,
                 Ingest::Manual => 1,
                 Ingest::Summary => 2,
                 Ingest::Local => 0,
             };
-            bottom = bottom.child(
+            secondary = secondary.child(
                 row()
                     .flex_wrap()
                     .gap_2()
@@ -1229,6 +1376,7 @@ impl Desktop {
             candidates
                 .retain(|(_, p)| p.recipe == Some(dj_studio::processing::Recipe::Conversation));
             if !candidates.is_empty() {
+                has_secondary = true;
                 let item = selected[0].id.clone();
                 let token = v.token;
                 let labels = candidates
@@ -1241,7 +1389,7 @@ impl Desktop {
                         }
                     })
                     .collect::<Vec<_>>();
-                bottom = bottom.child(
+                secondary = secondary.child(
                     row()
                         .flex_wrap()
                         .gap_2()
@@ -1294,8 +1442,9 @@ impl Desktop {
                     }
                 }
                 if !actions.is_empty() {
+                    has_secondary = true;
                     let items = selected.clone();
-                    bottom = bottom.child(
+                    secondary = secondary.child(
                         row()
                             .flex_wrap()
                             .gap_2()
@@ -1314,6 +1463,11 @@ impl Desktop {
                     );
                 }
             }
+        }
+        if has_secondary && show_opts {
+            bottom = bottom.child(secondary);
+        }
+        if !selected.is_empty() {
             let mut batch = row()
                 .flex_wrap()
                 .gap_2()
@@ -1325,6 +1479,18 @@ impl Desktop {
                     s.desk.agents_panel.selected.clear();
                     cx.notify()
                 }));
+            if has_secondary {
+                batch = batch.child(small(
+                    cx,
+                    "ses-opts-toggle",
+                    if show_opts { "收起处理选项" } else { "更多处理选项" },
+                    show_opts,
+                    move |s, _, cx| {
+                        s.desk.agents_panel.batch_options_open = Some(!show_opts);
+                        cx.notify();
+                    },
+                ));
+            }
             if !matches!(f.status, 6 | 9) {
                 let items = selected.clone();
                 batch = batch.child(btn(
@@ -1351,6 +1517,17 @@ impl Desktop {
                 batch = batch.child(hint("请在知识库设置中开启 AI 处理并配置全局模型"))
             }
             bottom = bottom.child(batch)
+        } else if has_secondary && !show_opts {
+            bottom = bottom.child(row().flex_wrap().gap_2().child(small(
+                cx,
+                "ses-opts-toggle",
+                "更多处理选项",
+                false,
+                move |s, _, cx| {
+                    s.desk.agents_panel.batch_options_open = Some(!show_opts);
+                    cx.notify();
+                },
+            )));
         }
         if !approved.is_empty() {
             let count: usize = approved.iter().map(|t| p.approved[&t.id].len()).sum();
@@ -1394,7 +1571,8 @@ impl Desktop {
         stack()
             .p_5()
             .gap(kit::space(1.5))
-            .child(top)
+            .child(header)
+            .when_some(progress_banner, |el, b| el.child(b))
             .child(area)
             .child(bottom)
     }

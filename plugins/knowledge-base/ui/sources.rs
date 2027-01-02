@@ -13,11 +13,21 @@ mod editor;
 mod review;
 use dj_studio::processing::{choose, Policy, Recipe};
 
+fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Jira => "Jira",
+        Provider::Confluence => "Confluence",
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Panel {
     fields: HashMap<&'static str, Entity<InputState>>,
     edit: Option<Config>,
+    edit_baseline: Option<Config>,
+    num_error: String,
     choices: Vec<(String, String)>,
+    choice_query: String,
     scope: continuation::Batch,
     choice_rows: Rows,
     quick: u64,
@@ -27,6 +37,7 @@ pub(crate) struct Panel {
     policies: Vec<(String, Policy)>,
     detail_rows: Rows,
     detail_pending: bool,
+    detail_status: String,
     details: Option<dj_studio::sources::Details>,
     types: Vec<(String, String)>,
     refresh_ai: bool,
@@ -45,6 +56,7 @@ impl Panel {
             ("account", "用户名 / 邮箱"),
             ("token", "编辑时留空保留凭据"),
             ("keys", "ERP, DOCS"),
+            ("choice_filter", "筛选空间/项目 Key 或名称"),
             ("pages", "123456, 789012"),
             ("labels", "可选，以逗号分隔"),
             ("extra", "与所选范围按 AND 组合"),
@@ -57,19 +69,68 @@ impl Panel {
             ("quick", "页面链接、页面 ID、问题 Key 或数字 ID"),
             ("find", "搜索标题、路径或分类"),
         ] {
-            fields.insert(
-                id,
-                cx.new(|cx| {
-                    InputState::new(w, cx)
-                        .placeholder(prompt)
-                        .masked(id == "token")
-                }),
-            );
+            let input = cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(prompt)
+                    .masked(id == "token")
+            });
+            if id == "choice_filter" {
+                cx.subscribe_in(&input, w, |s, f, e: &InputEvent, _, cx| {
+                    if matches!(e, InputEvent::Change) {
+                        let p = &mut s.desk.sources_panel;
+                        p.choice_query = f.read(cx).value().trim().to_lowercase();
+                        p.scope.reset();
+                        p.choice_rows.reset();
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+            fields.insert(id, input);
         }
         Self {
             fields,
             ..Default::default()
         }
+    }
+    fn is_edit_dirty(&self, cx: &App) -> bool {
+        let (Some(edit), Some(base)) = (&self.edit, &self.edit_baseline) else {
+            return false;
+        };
+        if !self.val("token", cx).is_empty() {
+            return true;
+        }
+        let split_csv = |s: String| -> Vec<String> {
+            s.split([',', '，', '、', ';', '；', '\n'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        edit.provider != base.provider
+            || edit.cloud != base.cloud
+            || edit.basic != base.basic
+            || edit.direct != base.direct
+            || edit.allow_http != base.allow_http
+            || edit.private != base.private
+            || edit.mirror != base.mirror
+            || edit.comments != base.comments
+            || edit.enabled != base.enabled
+            || edit.ai != base.ai
+            || edit.recipe != base.recipe
+            || self.val("name", cx) != base.name
+            || self.val("base", cx) != base.base
+            || self.val("account", cx) != base.account
+            || split_csv(self.val("keys", cx)) != base.keys
+            || split_csv(self.val("pages", cx)) != base.pages
+            || split_csv(self.val("labels", cx)) != base.labels
+            || self.val("extra", cx) != base.extra
+            || self.val("space", cx) != base.space
+            || self.val("category", cx) != base.category
+            || self.val("kind", cx) != base.kind
+            || self.val("minutes", cx) != base.minutes.to_string()
+            || self.val("limit", cx) != base.limit.to_string()
+            || self.val("delay", cx) != base.delay.to_string()
     }
     fn val(&self, id: &str, cx: &App) -> String {
         self.fields[id].read(cx).value().trim().to_string()
@@ -80,6 +141,7 @@ impl Panel {
     fn field(&self, id: &str, text: impl Into<SharedString>) -> Div {
         col()
             .flex_1()
+            .min_w(px(140.))
             .gap_1()
             .child(hint(text))
             .child(kit::input(&self.fields[id]))
@@ -111,6 +173,9 @@ impl Desktop {
         if let Some(details) = &v.details {
             if details.offset == 0 {
                 p.detail_rows.reset();
+                if p.details.as_ref().is_some_and(|old| old.run != details.run) {
+                    p.detail_status.clear();
+                }
                 p.details = Some(details.clone());
             } else if let Some(list) = p.details.as_mut().filter(|l| {
                 l.run == details.run
@@ -136,29 +201,40 @@ impl Desktop {
         }
         if v.saved || v.reset || v.inspected {
             p.edit = None;
+            p.edit_baseline = None;
+            p.num_error.clear();
             p.choices.clear();
+            p.choice_query.clear();
+            p.set("choice_filter", "", w, cx);
             p.clear_token(w, cx);
         }
         if let Some(choices) = &v.choices {
             p.choices = choices.clone();
+            p.choice_query.clear();
+            p.set("choice_filter", "", w, cx);
             p.scope.reset();
             p.choice_rows.reset();
         }
         if v.inspected || v.remap.is_some() || v.local_total > 0 {
             p.local = true;
             p.edit = None;
+            p.edit_baseline = None;
         }
         if let Some(plan) = &v.preview {
-            p.local = false;
-            p.focus = None;
-            if p.nonce != plan.nonce {
-                p.nonce = plan.nonce;
-                p.exceptions.clear();
-                p.groups = match plan.mode {
-                    PlanMode::Range => [true, false, false, false],
-                    PlanMode::Quick(_) => [true, true, true, false],
-                    _ => [true, true, false, true],
-                };
+            if p.edit.is_some() {
+                self.notice = "后台同步预览已就绪，请先保存或取消当前连接器编辑。".into();
+            } else {
+                p.local = false;
+                p.focus = None;
+                if p.nonce != plan.nonce {
+                    p.nonce = plan.nonce;
+                    p.exceptions.clear();
+                    p.groups = match plan.mode {
+                        PlanMode::Range => [true, false, false, false],
+                        PlanMode::Quick(_) => [true, true, true, false],
+                        _ => [true, true, false, true],
+                    };
+                }
             }
         }
         if !v.configs.iter().any(|c| c.id == p.quick) {
@@ -167,7 +243,7 @@ impl Desktop {
         if v.changed {
             self.desk.count = 0;
         }
-        if p.polling || p.edit.is_some() || p.local || v.preview.is_some() {
+        if p.polling || v.preview.is_some() {
             return;
         }
         let next = p
@@ -186,8 +262,6 @@ impl Desktop {
                     if s.desk.page == Page::Connections
                         && !s.busy
                         && p.details.is_none()
-                        && !p.local
-                        && p.edit.is_none()
                         && s.desk.sources.preview.is_none()
                     {
                         s.source_send(S::Poll(id), cx)
@@ -203,6 +277,8 @@ impl Desktop {
             S::Refresh => {
                 p.local = false;
                 p.edit = None;
+                p.edit_baseline = None;
+                p.num_error.clear();
                 p.focus = None;
                 p.selected.clear();
             }
@@ -276,7 +352,7 @@ impl Desktop {
                     .flex_wrap()
                     .w_full()
                     .gap_2()
-                    .child(badge_tone(format!("{:?}", c.provider), BadgeTone::Accent))
+                    .child(badge_tone(provider_label(c.provider), BadgeTone::Accent))
                     .child(section_title(short(&c.name, 30)))
                     .child(badge_tone(
                         if c.private || self.desk.options.private_first {
@@ -504,9 +580,15 @@ impl Desktop {
                     .when(v.configs.len() > 1, |c| c.child(picker))
                     .child(
                         row()
+                            .flex_wrap()
                             .w_full()
                             .gap_2()
-                            .child(div().flex_1().child(kit::input(&p.fields["quick"])))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .child(kit::input(&p.fields["quick"])),
+                            )
                             .child(btn(
                                 cx,
                                 "quick-fetch",

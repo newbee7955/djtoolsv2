@@ -2,14 +2,7 @@ use super::*;
 
 impl Desktop {
     fn kind_label(&self, kind: &str) -> String {
-        self.desk
-            .records
-            .config
-            .templates
-            .iter()
-            .find(|t| t.id == kind)
-            .map(|t| t.label.clone())
-            .unwrap_or_else(|| kind.into())
+        super::filters::localized_filter_value(&self.desk.records.config.templates, kind)
     }
     pub(super) fn record_item(&self, item: &NoteRow, cx: &mut Ctx) -> AnyElement {
         let v = &self.desk.records;
@@ -60,10 +53,21 @@ impl Desktop {
             );
         }
         if item.score > 0 {
-            heading = heading.child(badge_tone(
-                format!("相似 {}%", item.score),
-                BadgeTone::Accent,
-            ));
+            heading = heading.child(
+                div()
+                    .id(format!("r-sim-{id}"))
+                    .flex_none()
+                    .tooltip(|w, cx| {
+                        gpui::component::tooltip::Tooltip::new(
+                            "综合文本与向量相似度分值（非准确率百分比）",
+                        )
+                        .build(w, cx)
+                    })
+                    .child(badge_tone(
+                        format!("文本/向量相似度 {}", item.score),
+                        BadgeTone::Accent,
+                    )),
+            );
         }
         if item.replaced {
             heading = heading.child(badge_tone("已被取代", BadgeTone::Warning));
