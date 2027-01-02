@@ -1,5 +1,43 @@
 use super::*;
 
+pub(super) fn localized_filter_value(templates: &[Template], raw: &str) -> String {
+    if let Some(t) = templates.iter().find(|t| t.id == raw) {
+        return t.label.clone();
+    }
+    match raw {
+        "knowledge" => "知识笔记",
+        "problem" => "问题解决",
+        "reference" => "参考资料",
+        "journal" => "日志总结",
+        "idea" => "想法待办",
+        "decision" => "用户决策",
+        "implemented" => "已实施",
+        "agent" => "AI 会话",
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "chatgpt" => "ChatGPT",
+        "jira" => "Jira",
+        "confluence" => "Confluence",
+        other => return other.to_owned(),
+    }
+    .to_owned()
+}
+
+fn quick_date_range(preset: usize) -> (String, String) {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    let start = match preset {
+        0 => today - chrono::Duration::days(6),
+        1 => today - chrono::Duration::days(29),
+        _ => chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today),
+    };
+    (
+        start.format("%Y-%m-%d").to_string(),
+        today.format("%Y-%m-%d").to_string(),
+    )
+}
+
 fn toggle(value: &mut String, selected: &str) {
     if value == selected {
         value.clear()
@@ -13,11 +51,13 @@ impl Desktop {
         let p = &self.desk.records_panel;
         let query = &v.query;
         let t = kit::tokens();
+        let rail_w = if p.compact { 196. } else { 232. };
+        let rail_min = if p.compact { 180. } else { 232. };
         let mut nav = col()
             .id("r-rail")
             .overflow_y_scrollbar()
-            .w(px(232.))
-            .min_w(px(232.))
+            .w(px(rail_w))
+            .min_w(px(rail_min))
             .flex_none()
             .px_2()
             .py_3()
@@ -113,7 +153,7 @@ impl Desktop {
                 )));
         }
         let filter = &p.tag_filter;
-        nav = nav.child(rail_section("空间与分类")).child(
+        nav = nav.child(rail_section("过滤目录/标签")).child(
             div()
                 .flex_none()
                 .px_1()
@@ -437,8 +477,14 @@ impl Desktop {
                     .child(div().flex_1().min_w(px(130.)).child(p.input("start")))
                     .child(hint("至"))
                     .child(div().flex_1().min_w(px(130.)).child(p.input("end")))
-                    .child(btn(cx, "r-date-go", "应用", false, |s, _, cx| {
-                        s.record_filter(cx)
+                    .children((0..3).map(|idx| {
+                        let label = ["近7天", "近30天", "本月"][idx];
+                        small(cx, format!("r-date-preset-{idx}"), label, false, move |s, w, cx| {
+                            let (from, to) = quick_date_range(idx);
+                            s.desk.records_panel.set("start", &from, w, cx);
+                            s.desk.records_panel.set("end", &to, w, cx);
+                            s.record_filter(cx);
+                        })
                     })),
             );
         }
@@ -462,10 +508,16 @@ impl Desktop {
             pills.push(format!("分类：{}", q.category));
         }
         if !q.source.is_empty() {
-            pills.push(format!("来源：{}", q.source));
+            pills.push(format!(
+                "来源：{}",
+                localized_filter_value(&self.desk.records.config.templates, &q.source)
+            ));
         }
         if !q.kind.is_empty() {
-            pills.push(format!("类型：{}", q.kind));
+            pills.push(format!(
+                "类型：{}",
+                localized_filter_value(&self.desk.records.config.templates, &q.kind)
+            ));
         }
         if !q.tag.is_empty() {
             pills.push(format!("#{}", q.tag));
@@ -499,11 +551,13 @@ impl Desktop {
             )
             .child(
                 row()
+                    .flex_wrap()
                     .w_full()
                     .gap_2()
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(160.))
                             .child(self.desk.records_panel.input("target")),
                     )
                     .child(btn(cx, "r-rename-confirm", "应用", true, move |s, _, cx| {

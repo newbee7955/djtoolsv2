@@ -1030,3 +1030,138 @@ fn optional_attachment_does_not_mask_revoked_access() -> Result<()> {
         .contains("授权已变化"));
     Ok(())
 }
+
+#[test]
+fn incremental_query_uses_utc_and_orders_confluence_cql() {
+    let mut c = cfg("https://example.org".into());
+    c.provider = Provider::Confluence;
+    let q = http::query(&c, Some(1735689600)).unwrap(); // 2025-01-01 00:00:00 UTC
+    // minus 600s = 2024-12-31 23:50 UTC
+    assert!(q.contains("lastmodified >= \"2024-12-31 23:50\""), "{q}");
+    assert!(q.ends_with("order by lastmodified asc"), "{q}");
+}
+
+#[test]
+fn skipped_item_records_stamp_and_breaks_resync_loop() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    let row = Summary {
+        id: "55".into(),
+        version: "v1".into(),
+        title: "人工编辑".into(),
+        ..Default::default()
+    };
+    let d = kb::Draft {
+        reference: "55".into(),
+        title: "人工编辑".into(),
+        body: "原文".into(),
+        ..Default::default()
+    };
+    jobs::record(&mut kb, &db, &conn, d.clone(), &row, "")?;
+    db.execute("UPDATE entries SET modified=1 WHERE reference='55'", [])?;
+    let mut updated = d;
+    updated.body = "远端新版".into();
+    let row2 = Summary {
+        version: "v2".into(),
+        ..row
+    };
+    let stats = jobs::record(&mut kb, &db, &conn, updated, &row2, "")?;
+    assert_eq!(stats.skipped, 1);
+    let saved = jobs::existing(&db, &conn)?;
+    assert_eq!(diff(vec![row2], &saved, false)[0].action, Action::Unchanged);
+    Ok(())
+}
+
+#[test]
+fn confluence_stamp_hashes_space_ancestors_and_attachments_and_sanitizes_category() -> Result<()> {
+    let page_a = json!({"id":"99","title":"页","space":{"key":"ABC"},"version":{"number":2},"ancestors":[{"id":"1","title":"根/目录:测试?超长名称超长名称超长名称超长名称超长名称超长名称超长名称超长名称超长名称超长名称"}],"children":{"attachment":{"results":[{"id":"10","title":"spec.pdf","version":{"number":1}}]}},"body":{"storage":{"value":"<p>正文</p>"}}});
+    let page_b = json!({"id":"99","title":"页","space":{"key":"ABC"},"version":{"number":2},"ancestors":[{"id":"1","title":"新目录"}],"children":{"attachment":{"results":[{"id":"10","title":"spec.pdf","version":{"number":2}}]}},"body":{"storage":{"value":"<p>正文</p>"}}});
+    let (base, t) = fixture(vec![page_a.clone(), page_b, page_a]);
+    let c = Config {
+        base,
+        name: "知识库".into(),
+        mirror: true,
+        ..Config::new(Provider::Confluence)
+    };
+    let conn = Store::default().resolve(secret(c), true)?;
+    let client = http::Client::new(&conn, None, None)?;
+    let s1 = client.quick("99")?;
+    let s2 = client.quick("99")?;
+    assert_ne!(s1.version, s2.version, "stamp should reflect ancestor/attachment changes");
+    let (doc, _, _) = client.fetch("99")?;
+    assert!(doc.body.contains("附件 spec.pdf"), "{}", doc.body);
+    assert!(doc.body.contains("版本 2"), "display version should stay clean: {}", doc.body);
+    assert!(
+        doc.category.split('/').all(|seg| !seg.contains([':', '?', '\\']) && seg.chars().count() <= 40),
+        "unsanitized category: {}",
+        doc.category
+    );
+    t.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn jira_fetch_honors_32_tag_limit() -> Result<()> {
+    let labels: Vec<_> = (0..40).map(|i| format!("tag{i}")).collect();
+    let issue = json!({"id":"77","key":"ERP-77","fields":{"summary":"标签","project":{"key":"ERP"},"labels":labels,"description":"正文"}});
+    let (base, t) = fixture(vec![issue]);
+    let mut c = cfg(base);
+    c.comments = false;
+    let conn = Store::default().resolve(secret(c), true)?;
+    let client = http::Client::new(&conn, None, None)?;
+    let (doc, _, _) = client.fetch("77")?;
+    assert_eq!(doc.tags.len(), 32);
+    t.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn runs_failures_allows_retrying_blocked_partial_and_interrupted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let _kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    let conn = Store::default().resolve(secret(cfg("https://example.org".into())), true)?;
+    let run = runs::begin(&db, &conn, 1)?;
+    let rows: Vec<_> = (1..=4)
+        .map(|i| Summary {
+            id: i.to_string(),
+            version: "v1".into(),
+            ..Default::default()
+        })
+        .collect();
+    runs::pending(&db, run, &rows, &HashMap::new())?;
+    runs::mark(&db, run, 1, "获取", "失败", "err")?;
+    runs::mark(&db, run, 2, "核对", "已阻止", "err")?;
+    runs::mark(&db, run, 3, "整理", "整理未完成", "err")?;
+    runs::mark(&db, run, 4, "入库", "已中断", "err")?;
+    runs::finish(&db, conn.config.id, run, false)?;
+    assert_eq!(runs::failures(&db, &conn, run, 1)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn recovered_links_include_local_references() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(tmp.path())?;
+    let db = connection(tmp.path())?;
+    kb.handle(kb::Op::Sync {
+        source: "本地引用".into(),
+        items: vec![kb::Draft {
+            title: "大文件".into(),
+            body: "仅链接".into(),
+            reference: "big".into(),
+            ..Default::default()
+        }],
+    })?;
+    let id = db.query_row("SELECT id FROM entries", [], |r| r.get::<_, i64>(0))?;
+    db.execute(
+        "INSERT INTO source_hashes(entry,bytes,digest,archived) VALUES(?,200000000,'metadata:1:2',0)",
+        [id],
+    )?;
+    let items = local::recovered(&db)?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, id);
+    Ok(())
+}

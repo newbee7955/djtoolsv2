@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Default)]
 pub(super) struct Panel {
-    expanded: Option<usize>,
+    expanded: BTreeSet<usize>,
     excluded: BTreeSet<(i64, i64)>,
     unavailable: BTreeSet<(i64, i64)>,
     checking: Option<(i64, i64)>,
@@ -17,6 +17,12 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+    pub(super) fn close_reading(&mut self) {
+        self.reading = None;
+    }
     pub(super) fn unavailable(&self, key: (i64, i64)) -> bool {
         self.unavailable.contains(&key)
     }
@@ -43,10 +49,13 @@ struct Focus {
     version: i64,
     excerpt: String,
     pos: Option<(usize, usize)>,
+    allow_private: bool,
 }
 
 struct Reading {
     card: kb::Card,
+    excerpt: String,
+    is_private: bool,
     rows: Rows,
     parts: Vec<Range<usize>>,
     focus: Option<(usize, usize)>,
@@ -90,6 +99,18 @@ mod tests {
         assert!(body[ranges[selected].clone()].starts_with("七天"));
         assert!(ranges.iter().all(|r| !r.is_empty()));
     }
+    #[test]
+    fn multi_expand_allows_side_by_side_comparison() {
+        let mut panel = Panel::default();
+        panel.expanded.insert(0);
+        panel.expanded.insert(2);
+        assert!(panel.expanded.contains(&0));
+        assert!(panel.expanded.contains(&2));
+        assert!(!panel.expanded.contains(&1));
+        panel.expanded.remove(&0);
+        assert!(!panel.expanded.contains(&0));
+        assert!(panel.expanded.contains(&2));
+    }
 }
 
 fn text_ranges(text: &str, focus: Option<(usize, usize)>) -> (Vec<Range<usize>>, usize) {
@@ -97,9 +118,19 @@ fn text_ranges(text: &str, focus: Option<(usize, usize)>) -> (Vec<Range<usize>>,
     let mut parts = Vec::new();
     let mut target = 0;
     let mut n = 0;
+    let mut in_fence = false;
+    let mut prev = '\0';
     for (at, c) in text.char_indices() {
         let hit = focus.is_some_and(|p| p.0 == at);
-        if at > start && (hit || n >= 320 || (n >= 120 && c == '\n')) {
+        let at_line_start = at == 0 || prev == '\n';
+        if at_line_start && text[at..].starts_with("```") {
+            in_fence = !in_fence;
+        }
+        let section_break = !in_fence
+            && at > start
+            && at_line_start
+            && (c == '\n' || c == '#' || n >= 1200);
+        if at > start && (hit || section_break || n >= 1600) {
             parts.push(start..at);
             start = at;
             n = 0;
@@ -108,6 +139,7 @@ fn text_ranges(text: &str, focus: Option<(usize, usize)>) -> (Vec<Range<usize>>,
             target = parts.len();
         }
         n += 1;
+        prev = c;
     }
     if start < text.len() {
         parts.push(start..text.len());
@@ -126,28 +158,8 @@ impl Reading {
     }
 }
 
-fn describe(f: &Facets) -> String {
-    let mut parts: Vec<String> = [
-        &f.space,
-        &f.category,
-        &f.source,
-        &f.kind,
-        &f.agent,
-        &f.project,
-        &f.claim,
-        &f.implementation,
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .cloned()
-    .collect();
-    parts.extend(f.tags.iter().map(|t| format!("#{t}")));
-    if let Some(from) = f.from {
-        parts.push(format!("从 {}", date(from)));
-    }
-    if let Some(to) = f.until {
-        parts.push(format!("至 {}", date(to.saturating_sub(1))));
-    }
+fn describe(f: &Facets, templates: &[dj_studio::records::Template]) -> String {
+    let parts = filters::localized_facet_parts(f, templates);
     if parts.is_empty() {
         "全部已发布资料".into()
     } else {
@@ -169,10 +181,9 @@ impl Desktop {
                 .position(|c| (c.id, c.version) == key)
             {
                 let panel = &mut self.desk.filters_panel.evidence;
-                if panel.expanded == Some(i) {
-                    panel.expanded = None;
+                if panel.expanded.remove(&i) {
+                    self.kb_rows(Feed::Notes).remeasure(i);
                 }
-                self.kb_rows(Feed::Notes).remeasure(i);
             }
         }
     }
@@ -195,7 +206,7 @@ impl Desktop {
         };
         let e = &mut self.desk.filters_panel.evidence;
         e.checking = checking;
-        if !matches!(op, Op::Knowledge(K::Citation { .. })) {
+        if !matches!(op, Op::Knowledge(K::Citation { .. } | K::Version { .. })) {
             e.pending = None;
         }
         if !matches!(op, Op::FillVectors { .. }) {
@@ -209,7 +220,9 @@ impl Desktop {
     }
 
     pub(super) fn index_coverage(&self, cx: &mut Ctx) -> Div {
-        let scope = self.facets(cx);
+        let scope = self.facets_for(false, cx);
+        let templates = &self.desk.records.config.templates;
+        let scope_label = describe(&scope, templates);
         let key = self.desk.ai.embedding_id();
         let state = self
             .desk
@@ -218,14 +231,15 @@ impl Desktop {
             .coverage
             .as_ref()
             .filter(|v| v.key == key && v.facets == scope);
-        let mut text = format!("范围跟随检索筛选 · {}", describe(&scope));
+        let mut text = format!("范围跟随检索筛选 · {scope_label}");
+        let mut extra_badges = row().flex_wrap().gap_1();
         let mut buttons =
             kb_btn_bar().child(btn(cx, "kb-coverage", "检查覆盖", false, |s, _, cx| {
                 let key = s.desk.ai.embedding_id();
                 if key.is_empty() {
                     return s.alert("请先在应用设置中选择向量模型", cx);
                 }
-                let facets = s.facets(cx);
+                let facets = s.facets_for(false, cx);
                 s.request(
                     Op::CheckCoverage {
                         key,
@@ -239,10 +253,28 @@ impl Desktop {
             if p.expected == 0 {
                 text.push_str("\n无可索引原文");
             } else {
+                let ratio_pct = (p.coverage_ratio.clamp(0.0, 1.0) * 100.0).round() as usize;
                 text.push_str(&format!(
-                    "\n已覆盖 {}/{} 段 · 缺失 {} 段",
+                    "\n已覆盖 {}/{} 段 · 缺失 {} 段 · 覆盖率 {ratio_pct}%",
                     p.valid, p.expected, p.missing
                 ));
+                if p.is_partial {
+                    extra_badges = extra_badges.child(badge_tone("部分覆盖", BadgeTone::Warning));
+                    if p.semantic_weight <= 0.0 {
+                        extra_badges = extra_badges.child(badge_tone(
+                            "覆盖过低 · 仅用全文检索",
+                            BadgeTone::Warning,
+                        ));
+                    } else {
+                        let w_pct = (p.semantic_weight.clamp(0.0, 1.0) * 100.0).round() as usize;
+                        extra_badges = extra_badges.child(badge_tone(
+                            format!("语义权重 {w_pct}%"),
+                            BadgeTone::Neutral,
+                        ));
+                    }
+                } else {
+                    extra_badges = extra_badges.child(badge_tone("完整覆盖", BadgeTone::Success));
+                }
             }
             if !p.reason.is_empty() {
                 text.push_str(&format!(" · {}", p.reason));
@@ -256,7 +288,7 @@ impl Desktop {
                 } else {
                     "仅在本机处理，使用"
                 };
-                let note = format!("补建 {} 的 {total} 个缺失片段？\n\n{mode} {target}。只处理当前可用的发布版，保留有效向量和全文索引。", describe(&scope));
+                let note = format!("补建 {scope_label} 的 {total} 个缺失片段？\n\n{mode} {target}。只处理当前可用的发布版，保留有效向量和全文索引。");
                 buttons =
                     buttons.child(btn(cx, "kb-fill", "补建缺失", true, move |s, _, cx| {
                         let key = key.clone();
@@ -266,7 +298,12 @@ impl Desktop {
                     }));
             }
         }
-        setting_row("语义覆盖", text, buttons)
+        col()
+            .gap_1()
+            .child(setting_row("语义覆盖", text, buttons))
+            .when(state.is_some_and(|p| p.expected > 0), |c| {
+                c.child(extra_badges)
+            })
     }
 
     pub(super) fn show_evidence(
@@ -285,8 +322,30 @@ impl Desktop {
             version,
             excerpt,
             pos,
+            allow_private: false,
         });
         self.request(Op::Knowledge(K::Citation { id, version }), None, cx);
+    }
+
+    pub(super) fn show_private_evidence(
+        &mut self,
+        id: i64,
+        version: i64,
+        excerpt: String,
+        pos: Option<(usize, usize)>,
+        cx: &mut Ctx,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.desk.filters_panel.evidence.pending = Some(Focus {
+            id,
+            version,
+            excerpt,
+            pos,
+            allow_private: true,
+        });
+        self.request(Op::Knowledge(K::Version { id, version }), None, cx);
     }
 
     pub(crate) fn receive_citation(&mut self, update: &mut Update) -> bool {
@@ -308,14 +367,15 @@ impl Desktop {
         let Some(card) = v.selected.take().filter(|c| {
             c.id == request.id
                 && c.version == request.version
-                && c.published == Some(c.version)
-                && !c.private
-                && !c.paused
-                && !c.archived
-                && !c.trashed
+                && (request.allow_private
+                    || (c.published == Some(c.version)
+                        && !c.private
+                        && !c.paused
+                        && !c.archived
+                        && !c.trashed))
         }) else {
             self.evidence_failed();
-            self.notice = "引用已失效，请重新检索".into();
+            self.set_error("引用已失效，请重新检索");
             return true;
         };
         let focus = kb::locate(&card.body, request.pos, &request.excerpt);
@@ -331,13 +391,15 @@ impl Desktop {
             };
         if focus.is_none() && !request.excerpt.is_empty() && alternatives.len() < 2 {
             self.evidence_failed();
-            self.notice = "无法核对这条引用的原文位置，请重新检索".into();
+            self.set_error("无法核对这条引用的原文位置，请重新检索");
             return true;
         }
         e.checking = None;
         let (parts, target) = text_ranges(&card.body, focus);
         let rows = Rows::reading(parts.len(), target);
         e.reading = Some(Reading {
+            is_private: request.allow_private && card.private,
+            excerpt: request.excerpt.clone(),
             card,
             rows,
             parts,
@@ -356,47 +418,148 @@ impl Desktop {
         let Some(range) = r.parts.get(index) else {
             return div().into_any_element();
         };
-        let t = kit::tokens();
-        let mut line = StyledText::new(r.card.body[range.clone()].to_owned());
-        if let Some((lo, hi)) = r.focus {
-            let a = range.start.max(lo);
-            let b = range.end.min(hi);
-            if a < b {
-                line = line.with_highlights([(
-                    a - range.start..b - range.start,
-                    HighlightStyle {
-                        color: Some(rgb(t.on_selected).into()),
-                        background_color: Some(rgb(t.selected).into()),
-                        ..Default::default()
-                    },
-                )]);
-            }
+        let slice = &r.card.body[range.clone()];
+        let has_hit = r
+            .focus
+            .is_some_and(|(lo, hi)| range.start.max(lo) < range.end.min(hi));
+        if !has_hit {
+            return div()
+                .w_full()
+                .max_w(px(860.))
+                .mx_auto()
+                .px_4()
+                .py_1()
+                .child(md(slice))
+                .into_any_element();
         }
+        let t = kit::tokens();
+        let (lo, hi) = r.focus.unwrap();
+        let a = range.start.max(lo);
+        let b = range.end.min(hi);
+        let line = StyledText::new(slice.to_owned()).with_highlights([(
+            a - range.start..b - range.start,
+            HighlightStyle {
+                color: Some(rgb(t.on_selected).into()),
+                background_color: Some(rgb(t.selected).into()),
+                ..Default::default()
+            },
+        )]);
         div()
             .w_full()
             .max_w(px(860.))
             .mx_auto()
             .px_4()
-            .py_1()
+            .py_2()
+            .rounded(kit::radius())
+            .bg(rgb(t.surface_subtle()))
+            .border_l_2()
+            .border_color(rgb(t.accent))
             .child(line)
             .into_any_element()
     }
     pub(super) fn readonly_evidence(&self, cx: &mut Ctx) -> Option<AnyElement> {
         let r = self.desk.filters_panel.evidence.reading.as_ref()?;
-        let mut page = stack().p_5().min_h_0().child(page_header(
-            col()
-                .min_w_0()
-                .flex_1()
-                .child(section_title(short(&r.card.title, 70)))
-                .child(hint(format!(
-                    "已发布原文 · 第 {} 版 · 只读",
-                    r.card.version
-                ))),
-            btn(cx, "back-to-citations", "返回", false, |s, _, cx| {
-                s.desk.filters_panel.evidence.reading = None;
-                cx.notify();
-            }),
-        ));
+        let parent_label = match self.desk.page {
+            Page::Ask => "AI 问答",
+            _ => "知识检索",
+        };
+        let mut page = stack()
+            .p(if self.desk.records_panel.compact {
+                kit::space(1.25)
+            } else {
+                px(20.)
+            })
+            .min_h_0()
+            .child(page_header(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(2.))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(hint(parent_label))
+                            .child(hint("/"))
+                            .child(badge_tone(
+                                if r.is_private {
+                                    "私密原文核对"
+                                } else {
+                                    "只读原文核对"
+                                },
+                                if r.is_private {
+                                    BadgeTone::Warning
+                                } else {
+                                    BadgeTone::Neutral
+                                },
+                            )),
+                    )
+                    .child(section_title(short(&r.card.title, 70)))
+                    .child(hint(format!(
+                        "{} · 第 {} 版 · 只读",
+                        if r.is_private {
+                            "私密资料"
+                        } else {
+                            "已发布原文"
+                        },
+                        r.card.version
+                    ))),
+                kb_btn_bar()
+                    .child(btn(
+                        cx,
+                        "open-evidence-article",
+                        "打开完整资料",
+                        false,
+                        {
+                            let id = r.card.id;
+                            let version = r.card.version;
+                            let is_private = r.is_private;
+                            let return_to = self.desk.page;
+                            move |s, _, cx| {
+                                s.desk.filters_panel.evidence.reading = None;
+                                s.desk.return_to = return_to;
+                                let op = if is_private {
+                                    K::Version { id, version }
+                                } else {
+                                    K::Citation { id, version }
+                                };
+                                s.request(Op::Knowledge(op), Some(Page::Article), cx)
+                            }
+                        },
+                    ))
+                    .child(btn(
+                        cx,
+                        "back-to-citations",
+                        "返回 (Esc)",
+                        false,
+                        |s, _, cx| {
+                            s.desk.filters_panel.evidence.reading = None;
+                            cx.notify();
+                        },
+                    )),
+            ));
+        if !r.excerpt.trim().is_empty() {
+            page = page.child(
+                soft_box()
+                    .flex_none()
+                    .child(
+                        col()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(badge_tone("引用摘录", BadgeTone::Accent))
+                                    .child(hint("已固定于顶部，方便对照正文核对")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(kit::font(-1.))
+                                    .line_clamp(3)
+                                    .child(r.excerpt.trim().to_owned()),
+                            ),
+                    ),
+            );
+        }
         if !r.alternatives.is_empty() {
             let label = if r.focus.is_none() {
                 "旧引用匹配多处，请选择位置".to_owned()
@@ -549,7 +712,7 @@ impl Desktop {
         }
         let hits = self.hits_for(c);
         let (id, version) = (c.id, c.version);
-        let open = evidence.expanded == Some(i);
+        let open = evidence.expanded.contains(&i);
         let count = hits.len();
         let caption = if open {
             "收起详情".to_owned()
@@ -567,12 +730,8 @@ impl Desktop {
                 open,
                 move |s, _, cx| {
                     let panel = &mut s.desk.filters_panel.evidence;
-                    let old = panel.expanded.take();
-                    if old != Some(i) {
-                        panel.expanded = Some(i);
-                    }
-                    if let Some(n) = old {
-                        s.kb_rows(Feed::Notes).remeasure(n);
+                    if !panel.expanded.insert(i) {
+                        panel.expanded.remove(&i);
                     }
                     s.kb_rows(Feed::Notes).remeasure(i);
                     cx.notify();
@@ -615,7 +774,10 @@ impl Desktop {
         if open {
             block = block.child(card_divider()).child(hint(format!(
                 "检索范围 · {}",
-                describe(&d.filters_panel.lists.scope())
+                describe(
+                    &d.filters_panel.lists.scope(),
+                    &d.records.config.templates
+                )
             )));
             if !d.lib.notice.is_empty() {
                 block = block.child(hint(d.lib.notice.clone()));

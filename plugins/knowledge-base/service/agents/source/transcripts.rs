@@ -41,7 +41,8 @@ fn text(v: &Value) -> String {
             .join("\n")
     };
     let t = if let Some((_, x)) = raw.split_once("<USER_REQUEST>") {
-        x.split_once("</USER_REQUEST>").map_or("", |p| p.0)
+        // Keep text after an unclosed <USER_REQUEST> instead of erasing the message.
+        x.split_once("</USER_REQUEST>").map_or(x, |p| p.0)
     } else {
         raw.as_str()
     };
@@ -98,7 +99,7 @@ fn tool(v: &Value, at: i64) -> Option<Event> {
             | "rejected"
             | "denied"
     ) || exit.is_some_and(|n| n != 0.)
-        || rx!(r"(?i)\b([1-9]\d*\s+(tests?\s+)?failed|fail(ed)?\s*:?\s*[1-9]\d*|rollback)\b")
+        || rx!(r"(?i)\b([1-9]\d*\s+(tests?\s+)?failed|fail(ed)?\s*:?\s*[1-9]\d*|rolled\s+back|rollback\s+failed|transaction\s+rollback)\b|已回滚|执行回滚|发生回滚")
             .is_match(raw);
     if !failed
         && !matches!(
@@ -171,26 +172,64 @@ fn codex_markers(db: &Connection, id: Option<&str>) -> Result<HashMap<String, St
     }
     Ok(all)
 }
-pub(super) fn scan_codex(root: &Path) -> Result<Vec<Source>> {
+fn trim_trailing_pending(events: &mut Vec<Event>) -> bool {
+    if events
+        .iter()
+        .rev()
+        .find(|e| e.role != "tool")
+        .is_some_and(|e| e.role == "assistant")
+    {
+        return false;
+    }
+    if !events.iter().any(|e| e.role == "assistant") {
+        return false;
+    }
+    while let Some(last) = events.last() {
+        if last.role == "assistant" {
+            break;
+        }
+        events.pop();
+    }
+    true
+}
+pub(super) fn scan_codex(root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
+    let mut warnings = vec![];
     let state = newest(root, "state_")?;
     let history = newest(root, "thread_history_")?;
-    let mut known=state.as_deref().and_then(|p|with_db(p,|db|{
-        let records=list(db,"threads","id title cwd created_at updated_at created_at_ms updated_at_ms archived source parent_id parent_thread_id rollout_path deleted deleted_at archived_at attached_thread_parent_id","",&[])?;
-        let mut known=by_id(records,&["id"]);
-        for table in ["thread_spawn_edges","thread_spawn"] {
-            if let Ok(edges)=list(db,table,"child_thread_id parent_thread_id","",&[]) {
-                for edge in edges{
-                    if let Some(v)=known.get_mut(get(&edge,&["child_thread_id"])){v["parent_thread_id"]=edge["parent_thread_id"].clone()}
+    let mut known = match state.as_deref() {
+        Some(p) => match with_db(p, |db| {
+            let records=list(db,"threads","id title cwd created_at updated_at created_at_ms updated_at_ms archived source parent_id parent_thread_id rollout_path deleted deleted_at archived_at attached_thread_parent_id","",&[])?;
+            let mut known = by_id(records, &["id"]);
+            for table in ["thread_spawn_edges", "thread_spawn"] {
+                if let Ok(edges) = list(db, table, "child_thread_id parent_thread_id", "", &[]) {
+                    for edge in edges {
+                        if let Some(v) = known.get_mut(get(&edge, &["child_thread_id"])) {
+                            v["parent_thread_id"] = edge["parent_thread_id"].clone()
+                        }
+                    }
                 }
             }
-        }
-        Ok(known)
-    }).ok()).unwrap_or_default();
+            Ok(known)
+        }) {
+            Ok(k) => k,
+            Err(e) => {
+                warnings.push(format!("Codex 状态库读取失败（{e}），将仅扫描会话文件"));
+                HashMap::new()
+            }
+        },
+        None => HashMap::new(),
+    };
     let indexed = !known.is_empty();
-    let marks = history
-        .as_deref()
-        .and_then(|p| with_db(p, |db| codex_markers(db, None)).ok())
-        .unwrap_or_default();
+    let marks = match history.as_deref() {
+        Some(p) => match with_db(p, |db| codex_markers(db, None)) {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("Codex 历史库读取失败（{e}），将仅扫描会话文件"));
+                HashMap::new()
+            }
+        },
+        None => HashMap::new(),
+    };
     let explicit = known
         .iter()
         .filter_map(|(id, v)| {
@@ -288,7 +327,7 @@ pub(super) fn scan_codex(root: &Path) -> Result<Vec<Source>> {
         }
         found.push(row);
     }
-    Ok(found)
+    Ok((found, warnings))
 }
 pub(super) fn read_history(row: &Source) -> Result<Vec<Event>> {
     with_db(row.db.as_deref().context(INDEX_ONLY)?, |db| {
@@ -315,14 +354,14 @@ pub(super) fn read_history(row: &Source) -> Result<Vec<Event>> {
                 codex_event(&v, kind, time(&r, &["created_at_ms"])),
             );
         }
-        ensure!(
-            events
-                .iter()
-                .rev()
-                .find(|e| e.role != "tool")
-                .is_some_and(|e| e.role == "assistant"),
-            INCOMPLETE
-        );
+        if !events
+            .iter()
+            .rev()
+            .find(|e| e.role != "tool")
+            .is_some_and(|e| e.role == "assistant")
+        {
+            ensure!(trim_trailing_pending(&mut events), INCOMPLETE);
+        }
         Ok(events)
     })
 }
@@ -370,15 +409,16 @@ pub(super) fn rollout(row: &Source) -> Result<Vec<Event>> {
         Ok(())
     })?;
     finish(&mut turn, &mut events);
-    ensure!(
-        seen && !active
-            && events
-                .iter()
-                .rev()
-                .find(|e| e.role != "tool")
-                .is_some_and(|e| e.role == "assistant"),
-        INCOMPLETE
-    );
+    ensure!(seen, INCOMPLETE);
+    if active
+        || !events
+            .iter()
+            .rev()
+            .find(|e| e.role != "tool")
+            .is_some_and(|e| e.role == "assistant")
+    {
+        ensure!(trim_trailing_pending(&mut events), INCOMPLETE);
+    }
     Ok(events)
 }
 pub(super) fn scan_claude(root: &Path) -> Result<Vec<Source>> {
@@ -553,7 +593,10 @@ pub(super) fn read_claude(row: &Source) -> Result<Vec<Event>> {
             }
         }
     }
-    ensure!(!awaiting, INCOMPLETE);
+    if awaiting {
+        ensure!(trim_trailing_pending(&mut events), INCOMPLETE);
+    }
+    ensure!(!events.is_empty(), INCOMPLETE);
     Ok(events)
 }
 
@@ -564,11 +607,36 @@ fn zmarkers(db: &Connection, id: Option<&str>) -> Result<HashMap<String, String>
     }
     Ok(rows)
 }
-pub(super) fn scan_zcode(root: &Path) -> Result<Vec<Source>> {
+pub(super) fn scan_zcode(root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
+    let mut warnings = vec![];
     let index_path = root.join("v2/tasks-index.sqlite");
     let dbpath = root.join("cli/db/db.sqlite");
-    let mut tasks=with_db(&index_path, |db|Ok(by_id(list(db,"tasks","task_id id title name path cwd directory workspace_path created_at time_created updated_at time_updated deleted is_deleted deleted_at time_deleted archived is_archived archived_at time_archived parent_id status","",&[])?,&["task_id","id"]))).unwrap_or_default();
-    let (mut sessions,marks)=with_db(&dbpath, |db|Ok((by_id(list(db,"session","id parent_id title directory project_id time_created time_updated version task_type time_archived time_deleted deleted deleted_at archived","",&[])?,&["id"]),zmarkers(db,None)?))).unwrap_or_default();
+    let mut tasks = if index_path.exists() {
+        match with_db(&index_path, |db| {
+            Ok(by_id(list(db,"tasks","task_id id title name path cwd directory workspace_path created_at time_created updated_at time_updated deleted is_deleted deleted_at time_deleted archived is_archived archived_at time_archived parent_id status","",&[])?,&["task_id","id"]))
+        }) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("ZCode 任务索引读取失败：{e}"));
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
+    let (mut sessions, marks) = if dbpath.exists() {
+        match with_db(&dbpath, |db| {
+            Ok((by_id(list(db,"session","id parent_id title directory project_id time_created time_updated version task_type time_archived time_deleted deleted deleted_at archived","",&[])?,&["id"]),zmarkers(db,None)?))
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("ZCode 会话数据库读取失败：{e}"));
+                (HashMap::new(), HashMap::new())
+            }
+        }
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
     let keys = tasks
         .keys()
         .chain(sessions.keys())
@@ -615,7 +683,7 @@ pub(super) fn scan_zcode(root: &Path) -> Result<Vec<Source>> {
         }
         found.push(row)
     }
-    Ok(found)
+    Ok((found, warnings))
 }
 fn visible(v: &Value) -> bool {
     let s = &v["semantics"];
@@ -719,7 +787,10 @@ pub(super) fn read_zcode(row: &Source) -> Result<Vec<Event>> {
                 })
             }
         }
-        ensure!(!awaiting, INCOMPLETE);
+        if awaiting {
+            ensure!(trim_trailing_pending(&mut events), INCOMPLETE);
+        }
+        ensure!(!events.is_empty(), INCOMPLETE);
         Ok(events)
     })
 }
@@ -734,11 +805,25 @@ fn truncated(v: &Value) -> bool {
         || ["type", "step_type", "status"]
             .iter()
             .any(|&k| v[k] == "truncated")
-        || rx!(r"(?i)(\[truncated( for length)?\]|<truncated\s*/?>|…\s*\(truncated\))\s*$")
+        || rx!(r"(?im)(?:^|\n)\s*(?:\[truncated(?:\s+for\s+length)?\]|<truncated\s*/?>|…\s*\(truncated\))\s*$")
             .is_match(get(v, &["content", "text", "output"]))
 }
-pub(super) fn scan_antigravity(root: &Path) -> Result<Vec<Source>> {
-    let mut known=with_db(&root.join("conversation_summaries.db"),|db|Ok(by_id(list(db,"conversation_summaries","conversation_id cascade_id id title name preview parent_conversation_id parent_cascade_id parent_id created_at start_time started_at updated_at last_modified last_modified_at last_modified_time last_user_input_time modified_at step_count num_steps cwd workspace_path project project_name deleted deleted_at archived is_archived workspace_uris project_id not_fully_idle status killed","",&[])?,&["conversation_id","cascade_id","id"]))).unwrap_or_default();
+pub(super) fn scan_antigravity(root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
+    let mut warnings = vec![];
+    let summaries_db = root.join("conversation_summaries.db");
+    let mut known = if summaries_db.exists() {
+        match with_db(&summaries_db, |db| {
+            Ok(by_id(list(db,"conversation_summaries","conversation_id cascade_id id title name preview parent_conversation_id parent_cascade_id parent_id created_at start_time started_at updated_at last_modified last_modified_at last_modified_time last_user_input_time modified_at step_count num_steps cwd workspace_path project project_name deleted deleted_at archived is_archived workspace_uris project_id not_fully_idle status killed","",&[])?,&["conversation_id","cascade_id","id"]))
+        }) {
+            Ok(k) => k,
+            Err(e) => {
+                warnings.push(format!("Antigravity 摘要库读取失败（{e}），将仅扫描目录"));
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
     let brain = root.join("brain");
     if let Ok(_hold) = valid_dir(&brain) {
         for (i, e) in fs::read_dir(&brain)?.enumerate() {
@@ -809,7 +894,7 @@ pub(super) fn scan_antigravity(root: &Path) -> Result<Vec<Source>> {
         }
         found.push(row);
     }
-    Ok(found)
+    Ok((found, warnings))
 }
 fn transcript(path: &Path) -> Result<Vec<Event>> {
     let mut steps = vec![];
@@ -871,8 +956,11 @@ fn transcript(path: &Path) -> Result<Vec<Event>> {
             events.push(e)
         }
     }
+    if awaiting {
+        trim_trailing_pending(&mut events);
+    }
     ensure!(
-        !awaiting && !events.is_empty(),
+        !events.is_empty(),
         "正文缺少最后一轮的最终答复，请补齐后重新扫描"
     );
     Ok(events)

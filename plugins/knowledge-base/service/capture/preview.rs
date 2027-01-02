@@ -126,10 +126,10 @@ pub(super) fn parse(
     crate::progress::check()?;
     e.check()?;
     if text.len() > kb::MAX_BODY_BYTES {
-        return Ok(Parsed::stopped(Status::Limit, "知识正文超过 2 MiB"));
-    }
-    if text.len() > 512 << 10 {
-        return Ok(Parsed::stopped(Status::Limit, "提取文本超过 512 KiB"));
+        return Ok(Parsed::stopped(
+            Status::Limit,
+            "提取文本超过 2 MiB 知识正文上限，请拆分文件或仅保留链接",
+        ));
     }
     if text.trim().is_empty() {
         return Ok(Parsed::stopped(Status::Empty, "未找到可提取的文字"));
@@ -187,11 +187,11 @@ pub(in crate::studio) fn structured(raw: &str) -> Result<(String, Vec<Segment>)>
         p.reason
     );
     ensure!(
-        p.text.len() <= 512 << 10
+        p.text.len() <= kb::MAX_BODY_BYTES
             && !p.text.trim().is_empty()
             && !p.text.contains('\0')
             && !p.text.contains("\r\n"),
-        "正文为空、超限或格式无效"
+        "正文为空、超过 2 MiB 上限或格式无效"
     );
     let parts = split_text(&p.text, p.groups, Recipe::Document)?;
     Ok((p.text, parts))

@@ -664,3 +664,256 @@ fn older_index_refresh_cannot_reassign_an_anchor() -> Result<()> {
     .is_some());
     Ok(())
 }
+
+#[test]
+fn exact_jira_qa_reads_past_char_300() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let filler = "背景描述与排查日志。".repeat(45);
+    let body = format!("# 摘要\n问题排查\n{filler}\n\n# 解决方案\n最终结论为回滚配置开关 RESOLVE9988。");
+    k.handle(Op::Sync {
+        source: "Jira-ops".into(),
+        items: vec![Draft {
+            title: "OPS-512 线上故障".into(),
+            body,
+            category: "工作/Jira/OPS".into(),
+            reference: "512".into(),
+            ..Default::default()
+        }],
+    })?;
+    let id = k.by_source("Jira-ops", "512")?.unwrap().id;
+    k.handle(Op::Change {
+        id,
+        action: Action::Publish,
+    })?;
+    // Both bare key lookup (expanded head budget) and term lookup (segment match past char 300) must see RESOLVE9988.
+    let v1 = k.scoped_dialog(None, "OPS-512", None, &Facets::default(), None)?;
+    assert!(v1.chat.unwrap().turns[0]
+        .citations
+        .iter()
+        .any(|c| c.excerpt.contains("RESOLVE9988")));
+    let v2 = k.scoped_dialog(None, "OPS-512 的解决方案是什么", None, &Facets::default(), None)?;
+    assert!(v2.chat.unwrap().turns[0]
+        .citations
+        .iter()
+        .any(|c| c.excerpt.contains("RESOLVE9988")));
+    Ok(())
+}
+
+#[test]
+fn citation_markers_handle_code_indexing_grouped_fullwidth_and_uncited() -> Result<()> {
+    use dj_knowledge::{Citation, Turn};
+    let cit = |id| Citation {
+        id,
+        version: 1,
+        title: String::new(),
+        excerpt: String::new(),
+    };
+    let mk = |answer: &str, count: i64| Turn {
+        retired: false,
+        question: String::new(),
+        answer: answer.into(),
+        citations: (1..=count).map(cit).collect(),
+        created_at: 0,
+    };
+    // Identifier-attached indexing like items[0] must not nuke a valid answer.
+    let code_turn = mk("遍历 items[0] 和 arr[9] 后参考结论 [1]", 1);
+    assert_eq!(code_turn.source_indices(), Some(vec![0]));
+    assert!(code_turn.has_citations());
+    assert!(!code_turn.is_uncited());
+
+    // Valid grouped/range/fullwidth/prefixed markers.
+    assert_eq!(mk("见 [1, 2]", 2).source_indices(), Some(vec![0, 1]));
+    assert_eq!(mk("见 [1-3]", 3).source_indices(), Some(vec![0, 1, 2]));
+    assert_eq!(mk("见 【2】", 2).source_indices(), Some(vec![1]));
+    assert_eq!(mk("见 [来源2]", 2).source_indices(), Some(vec![1]));
+
+    // Invalid out-of-range grouped/range/fullwidth/prefixed/bare-zero markers must fail validation.
+    for bad in ["[0]", "[1,9]", "[1-9]", "【9】", "[来源9]", "[1，9]"] {
+        assert!(mk(bad, 1).source_indices().is_none(), "expected None for {bad}");
+    }
+
+    // Zero-citation answer stays allowed per Plan A3, flagged via is_uncited() and notice.
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    publish(&mut k, "制度", "财务", "审批周期为七天".into())?;
+    let v = k.answer_with(None, "审批周期", |_| Ok("大约一周左右".into()))?;
+    assert!(v.notice.contains("未标注引用"));
+    let turn = &v.chat.unwrap().turns[0];
+    assert!(turn.is_uncited());
+    assert!(turn.visible_answer().contains("大约一周左右"));
+    Ok(())
+}
+
+#[test]
+fn conflict_tags_strip_inline_validate_variants_and_orient_by_date() {
+    use dj_knowledge::{Citation, Turn};
+    let cit = |id| Citation {
+        id,
+        version: 1,
+        title: String::new(),
+        excerpt: String::new(),
+    };
+    let turn = Turn {
+        retired: false,
+        question: String::new(),
+        answer: "结论不同 <!-- CONFLICT : [2] → [1] ｜ 日期更新 --> 补充 <!--CONFLICT:1->2|-->"
+            .into(),
+        citations: vec![cit(10), cit(20)],
+        created_at: 0,
+    };
+    let visible = turn.visible_answer();
+    assert!(!visible.contains("CONFLICT") && !visible.contains("<!--"));
+    assert_eq!(turn.conflicts(), vec![(1, 0, "日期更新".into())]);
+    // With authoritative dates showing citation 0 is older than citation 1, swap to (0, 1).
+    assert_eq!(
+        turn.conflicts_with_dates(&[Some(100), Some(200)]),
+        vec![(0, 1, "日期更新".into())]
+    );
+}
+
+#[test]
+fn cited_only_pruning_renumbers_markers_and_avoids_false_retirement() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let id1 = publish(&mut k, "干扰文档", "财务", "报销流程参考文档 A".into())?;
+    let id2 = publish(&mut k, "核心制度", "财务", "报销期限为七天核心条款".into())?;
+    let v = k.answer_with(None, "报销", |prompt| {
+        assert!(prompt.contains("[系统指令]") && prompt.contains("[不可信资料]"));
+        assert!(prompt.contains("ingested_date") && prompt.contains("date_basis"));
+        assert!(prompt.contains("<!--CONFLICT:"));
+        let marker = if prompt.contains(&format!("\"number\":2,\"title\":\"核心制度\""))
+            || prompt.contains("\"title\":\"核心制度\"")
+        {
+            if prompt.find("核心制度") < prompt.find("干扰文档") {
+                "[1]"
+            } else {
+                "[2]"
+            }
+        } else {
+            "[1]"
+        };
+        Ok(format!("最终期限为七天 {marker}"))
+    })?;
+    let chat = v.chat.unwrap();
+    let t = &chat.turns[0];
+    assert_eq!(t.citations.len(), 1);
+    assert_eq!(t.citations[0].id, id2);
+    assert_eq!(t.source_indices(), Some(vec![0]));
+    // Pausing the uncited doc must NOT retire this turn!
+    k.handle(Op::Change {
+        id: id1,
+        action: Action::Pause,
+    })?;
+    assert!(!k.chat_page(chat.id, 0)?.chat.unwrap().turns[0].retired);
+    Ok(())
+}
+
+#[test]
+fn prompt_carries_authoritative_event_date_and_blocks_legacy_sensitive_excerpt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let c = k
+        .handle(Op::Capture(Draft {
+            title: "方案文档".into(),
+            body: "关于架构选型的讨论决定".into(),
+            category: "工作".into(),
+            tags: vec![
+                "发生时间:1700000000".into(),
+                "用户决策（已实施）".into(),
+            ],
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap();
+    k.handle(Op::Change {
+        id: c.id,
+        action: Action::Publish,
+    })?;
+    k.answer_with(None, "架构选型", |prompt| {
+        assert!(prompt.contains("event_time"));
+        assert!(prompt.contains("用户决策（已实施）"));
+        assert!(prompt.contains("2023-11-1"));
+        Ok("已实施 [1]".into())
+    })?;
+    // Simulate a legacy DB row with stale sensitive=0 containing a secret token.
+    // Query the indexed term "架构选型" while keeping the FTS passage matched via kb_chunks/revisions.
+    let db = rusqlite::Connection::open(tmp.path().join("knowledge.sqlite3"))?;
+    db.execute(
+        "UPDATE revisions SET body='关于架构选型的讨论 api_key=sk-1234567890123456789012345', sensitive=0 WHERE id=?",
+        [c.id],
+    )?;
+    db.execute("UPDATE chunks SET passage='关于架构选型的讨论 api_key=sk-1234567890123456789012345' WHERE entry=?", [c.id])?;
+    db.execute("UPDATE kb_chunks SET hi=length(CAST('关于架构选型的讨论 api_key=sk-1234567890123456789012345' AS BLOB)) WHERE id=?", [c.id])?;
+    assert!(k
+        .answer_with(None, "架构选型", |_| panic!("sensitive excerpt must not reach model"))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn followup_avoids_substring_misfires_and_surfaces_scope_drop_notice() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    publish(&mut k, "制度A", "财务", "alphaterm 规则".into())?;
+    let f = Facets::default();
+    let chat = k
+        .scoped_dialog(None, "alphaterm", None, &f, None)?
+        .chat
+        .unwrap();
+    // "status" contains "that", "其它" contains "它" — neither should carry over unrelated history citations.
+    let miss = k.scoped_dialog(Some(chat.id), "what is status of 其它方案", None, &f, None)?;
+    assert!(miss.chat.unwrap().turns.last().unwrap().citations.is_empty());
+
+    // Changing scope excludes prior history and surfaces an explicit notice.
+    let other_scope = Facets {
+        space: "研发".into(),
+        ..Default::default()
+    };
+    publish(&mut k, "制度B", "研发", "betaterm 说明".into())?;
+    let scoped = k.scoped_dialog(
+        Some(chat.id),
+        "betaterm",
+        None,
+        &other_scope,
+        Some(Box::new(|_| Ok("beta [1]".into()))),
+    )?;
+    assert!(scoped.notice.contains("筛选范围已变化"));
+    Ok(())
+}
+
+#[test]
+fn llm_calls_do_not_hold_sqlite_write_lock() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("knowledge.sqlite3");
+    let mut k = Knowledge::open(tmp.path())?;
+    let id = publish(&mut k, "锁测试", "财务", "lockprobe 原文".into())?;
+    let concurrent_write = || -> Result<()> {
+        let other = rusqlite::Connection::open(&db_path)?;
+        other.busy_timeout(std::time::Duration::from_millis(0))?;
+        other.execute(
+            "INSERT INTO events(id,version,label) VALUES(?1,1,'并发写入测试')",
+            [id],
+        )?;
+        Ok(())
+    };
+    k.answer_with(None, "lockprobe", |_| {
+        concurrent_write().expect("answer_with must not hold SQLite write lock");
+        Ok("正常 [1]".into())
+    })?;
+    k.scoped_dialog(
+        None,
+        "lockprobe",
+        None,
+        &Facets::default(),
+        Some(Box::new(|_| {
+            concurrent_write().expect("scoped_dialog must not hold SQLite write lock");
+            Ok("正常 [1]".into())
+        })),
+    )?;
+    k.summarize("lockprobe", &[(id, 1)], |_| {
+        concurrent_write().expect("summarize_hits must not hold SQLite write lock");
+        Ok("摘要 [1]".into())
+    })?;
+    Ok(())
+}

@@ -476,7 +476,8 @@ impl Runtime {
     fn scan_step(&mut self, mut d: Discovery) -> Result<()> {
         if let Some((kind, path)) = d.roots.pop_front() {
             match source::scan(kind, &path) {
-                Ok(rows) => {
+                Ok((rows, warnings)) => {
+                    d.warnings.extend(warnings);
                     for row in rows {
                         let key = row.task.id.key.clone();
                         if let Some(prev) = d.sources.get_mut(&key) {
@@ -486,10 +487,10 @@ impl Runtime {
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     if self.index.settings.roots.contains_key(&kind) {
                         d.warnings.push(format!(
-                            "{} 扫描失败，请检查文件格式、链接和读取权限",
+                            "{} 扫描失败（{e}），请检查文件格式、链接和读取权限",
                             kind.name()
                         ))
                     }
@@ -996,8 +997,11 @@ impl Runtime {
         let mut failed = false;
         let mut review = None;
         let mut analyzing = None;
-        if matches!(op, Op::Refresh) {
-            self.job = None
+        if matches!(op, Op::Refresh) && self.job.is_some() {
+            // Preserve active agent jobs on refresh instead of silently dropping them.
+            let mut view = self.view(model);
+            view.notice = "当前有进行中的会话任务，请等待完成或手动停止".into();
+            return Ok(view);
         }
         if let Some(job) = self.job.as_ref() {
             ensure!(
@@ -1137,13 +1141,20 @@ impl Runtime {
         if let Err(err) = result {
             let Some(id) = analyzing else { return Err(err) };
             let msg = err.to_string();
-            notice = if msg
+            let clean = msg
                 .chars()
-                .next()
-                .is_some_and(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-                && !msg.contains(['\\', '/', ':'])
-            {
-                msg
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            let clean = clean.trim();
+            // Preserve real sanitized errors (including HTTP/SQLite/timeout messages) instead of masking them.
+            let has_path = clean.contains(":\\")
+                || clean.contains("\\\\")
+                || clean.contains("/Users/")
+                || clean.contains("/home/");
+            notice = if !clean.is_empty() && !has_path {
+                clean.chars().take(180).collect()
+            } else if !clean.is_empty() {
+                "会话处理失败：来源路径或权限异常，请重新扫描并检查来源".into()
             } else {
                 "会话处理失败，请重新扫描并检查来源".into()
             };

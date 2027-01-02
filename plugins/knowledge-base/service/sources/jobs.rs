@@ -11,26 +11,34 @@ pub(super) struct Saved {
     pub title: String,
     pub(super) stamp: String,
     pub(super) missing: bool,
+    pub(super) skipped: bool,
 }
 pub(super) fn existing(db: &Connection, conn: &Connector) -> Result<Vec<Saved>> {
-    let mut stmt=db.prepare("SELECT i.external,i.entry,r.title,CASE WHEN i.revision=? THEN i.stamp ELSE '' END,i.missing
-        FROM connector_items i JOIN entries e ON i.entry=e.id JOIN revisions r ON r.id=e.id AND r.version=e.head
-        WHERE i.connector=? AND e.source=? AND e.reference=i.external AND NOT e.trashed")?;
-    let rows = stmt.query_map(params![conn.revision, conn.config.id, conn.source()], |r| {
-        Ok(Saved {
-            id: r.get(0)?,
-            entry: r.get(1)?,
-            title: r.get(2)?,
-            stamp: r.get(3)?,
-            missing: r.get(4)?,
-        })
-    })?;
+    let mut stmt=db.prepare("SELECT i.external,coalesce(i.entry,0),coalesce(r.title,''),CASE WHEN i.revision=? THEN i.stamp ELSE '' END,i.missing,i.skipped
+        FROM connector_items i LEFT JOIN entries e ON i.entry=e.id LEFT JOIN revisions r ON r.id=e.id AND r.version=e.head
+        WHERE i.connector=? AND ((i.skipped AND i.revision=?) OR (e.id IS NOT NULL AND e.source=? AND e.reference=i.external AND NOT e.trashed))")?;
+    let rows = stmt.query_map(
+        params![conn.revision, conn.config.id, conn.revision, conn.source()],
+        |r| {
+            Ok(Saved {
+                id: r.get(0)?,
+                entry: r.get(1)?,
+                title: r.get(2)?,
+                stamp: r.get(3)?,
+                missing: r.get(4)?,
+                skipped: r.get(5)?,
+            })
+        },
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 pub(super) fn diff(mut rows: Vec<Summary>, saved: &[Saved], exclude_missing: bool) -> Vec<Summary> {
     let mut last: HashMap<_, _> = saved.iter().map(|r| (r.id.as_str(), r)).collect();
     for row in &mut rows {
-        row.entry = last.get(row.id.as_str()).map(|s| s.entry);
+        row.entry = last
+            .get(row.id.as_str())
+            .filter(|s| s.entry != 0)
+            .map(|s| s.entry);
         row.action = match last.remove(row.id.as_str()) {
             None => Action::Create,
             Some(item) if !item.missing && !row.version.is_empty() && row.version == item.stamp => {
@@ -40,13 +48,17 @@ pub(super) fn diff(mut rows: Vec<Summary>, saved: &[Saved], exclude_missing: boo
         }
     }
     if !exclude_missing {
-        rows.extend(last.into_values().filter(|s| !s.missing).map(|s| Summary {
-            entry: Some(s.entry),
-            id: s.id.clone(),
-            title: s.title.clone(),
-            action: Action::Missing,
-            ..Default::default()
-        }))
+        rows.extend(
+            last.into_values()
+                .filter(|s| !s.missing && !s.skipped)
+                .map(|s| Summary {
+                    entry: Some(s.entry),
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    action: Action::Missing,
+                    ..Default::default()
+                }),
+        )
     }
     rows.sort_by(|a, b| a.action.cmp(&b.action).then(a.title.cmp(&b.title)));
     rows
@@ -440,15 +452,22 @@ fn save(
         .sync_with_info(&source, vec![(d, meta)])?
         .sync
         .context("未取得同步结果")?;
+    let tx = db.unchecked_transaction()?;
     if stats.skipped == 0 {
-        let tx = db.unchecked_transaction()?;
-        tx.execute("INSERT OR REPLACE INTO connector_items(connector,external,stamp,revision,missing,url,entry)
-           SELECT ?1,?2,?3,?4,0,?5,id FROM entries WHERE source=?6 AND reference=?2",
+        tx.execute("INSERT OR REPLACE INTO connector_items(connector,external,stamp,revision,missing,skipped,url,entry)
+           SELECT ?1,?2,?3,?4,0,0,?5,id FROM entries WHERE source=?6 AND reference=?2",
             params![conn.config.id,row.id,row.version,conn.revision,url,source])?;
         tx.execute("INSERT OR REPLACE INTO connector_fields(entry,category,tags) SELECT entry,?,? FROM connector_items WHERE connector=? AND external=?",
             params![initial_category,initial_tags,conn.config.id,row.id])?;
-        tx.commit()?;
+    } else if !row.version.is_empty() {
+        // Record the observed remote stamp when skipped (manual edit/duplicate/trashed)
+        // so subsequent incremental syncs do not re-fetch and fail in an infinite loop.
+        tx.execute("INSERT INTO connector_items(connector,external,stamp,revision,missing,skipped,url,entry)
+           VALUES(?1,?2,?3,?4,0,1,?5,(SELECT id FROM entries WHERE source=?6 AND reference=?2))
+           ON CONFLICT(connector,external) DO UPDATE SET stamp=?3,revision=?4,skipped=1,url=?5",
+            params![conn.config.id,row.id,row.version,conn.revision,url,source])?;
     }
+    tx.commit()?;
     Ok(stats)
 }
 pub(super) fn mark_missing(
@@ -458,7 +477,7 @@ pub(super) fn mark_missing(
     item: &Summary,
 ) -> Result<bool> {
     let id=db.query_row("SELECT e.id FROM connector_items i JOIN entries e ON i.entry=e.id
-        WHERE i.connector=? AND i.external=? AND e.source=? AND e.reference=i.external AND NOT(i.missing OR e.trashed OR e.archived)",
+        WHERE i.connector=? AND i.external=? AND e.source=? AND e.reference=i.external AND NOT(i.missing OR i.skipped OR e.trashed OR e.archived)",
         params![conn.config.id,item.id,conn.source()],|r|r.get::<_,i64>(0)).optional()?;
     let Some(id) = id else { return Ok(false) };
     // Revokes existing citations and vectors as well as hiding from retrieval.
@@ -649,6 +668,15 @@ pub(super) fn model_allowed(db: &Connection, conn: &Connector, external: &str) -
         )?
         .exists(params![conn.source(), external])?)
 }
+fn model_allowed_for_create(db: &Connection, conn: &Connector, external: &str) -> Result<bool> {
+    let exists: bool = db
+        .prepare("SELECT 1 FROM entries WHERE source=? AND reference=?")?
+        .exists(params![conn.source(), external])?;
+    if !exists {
+        return Ok(true);
+    }
+    model_allowed(db, conn, external)
+}
 pub(super) fn privacy_gate(root: &Path, private: bool) -> Result<()> {
     let options: dj_studio::Options = vault::load(&root.join("general.dat"))?;
     ensure!(
@@ -741,7 +769,7 @@ impl Job {
             );
             let mut step = "获取";
             let mut outcome = "待审核";
-            let mut reason = "";
+            let mut reason = String::new();
             let result = (|| -> Result<()> {
                 if item.action == Action::Missing {
                     step = "核对";
@@ -773,7 +801,7 @@ impl Job {
                         )
                     {
                         outcome = "已阻止";
-                        reason = "修订已变化，请重新增量预览";
+                        reason = "修订已变化，请重新增量预览".into();
                         failures += 1;
                         if first_error.is_empty() {
                             first_error = format!(" · {reason}");
@@ -800,24 +828,31 @@ impl Job {
                         }
                     }
                     check()?;
+                    let allowed_for_ai = match item.action {
+                        Action::Update => model_allowed(db, &self.conn, &item.id)?,
+                        Action::Create => model_allowed_for_create(db, &self.conn, &item.id)?,
+                        _ => false,
+                    };
                     if prefix == 0
                         && ai.is_some()
                         && plan.ask_ai
                         && !self.scheduled
                         && self.conn.config.ai
                         && !d.private
-                        && item.action == Action::Update
-                        && model_allowed(db, &self.conn, &item.id)?
-                        && classify(
+                        && allowed_for_ai
+                    {
+                        if let Err(e) = classify(
                             &self.root,
                             self.proxy.clone(),
                             &mut d,
                             ai.as_deref().unwrap_or_default(),
-                        )
-                        .is_err()
-                    {
-                        ai_failures += 1;
-                        reason = "整理未完成，已保留原文";
+                        ) {
+                            ai_failures += 1;
+                            reason = format!(
+                                "整理未完成：{}，已保留原文",
+                                sanitize_error(&e.to_string(), 80)
+                            );
+                        }
                     }
                     check()?;
                     step = "入库";
@@ -825,7 +860,7 @@ impl Job {
                     let stats = save(&mut kb, db, &self.conn, d, &row, &url, meta)?;
                     if stats.skipped > 0 {
                         outcome = "已阻止";
-                        reason = "人工修改或已移除，请核对";
+                        reason = "人工修改或已移除，请核对".into();
                     } else if !reason.is_empty() {
                         step = "整理";
                         outcome = "整理未完成";
@@ -851,6 +886,7 @@ impl Job {
                     "核对" => "请重新核对",
                     _ => "读取失败",
                 };
+                let detail = format!("{code}：{}", sanitize_error(&error, 120));
                 runs::mark(
                     db,
                     batch,
@@ -861,13 +897,13 @@ impl Job {
                     } else {
                         "失败"
                     },
-                    code,
+                    &detail,
                 )?;
                 if first_error.is_empty() {
-                    first_error = format!(" · {} {}", item.id, code);
+                    first_error = format!(" · {} {detail}", item.id);
                 }
             } else {
-                runs::mark(db, batch, i + 1, step, outcome, reason)?;
+                runs::mark(db, batch, i + 1, step, outcome, &reason)?;
             }
         }
         check()?;
@@ -904,8 +940,8 @@ impl Job {
             runs::begin(&db, &self.conn, self.policy.rev)?
         };
         if !preview {
-            db.execute("INSERT INTO connector_runs(connector,started,revision,status) VALUES(?1,?2,?3,'上次任务中断') ON CONFLICT(connector)
-              DO UPDATE SET started=?2,cursor=CASE WHEN revision=?3 THEN cursor ELSE 0 END,full=CASE WHEN revision=?3 THEN full ELSE 0 END,revision=?3,status='上次任务中断',result=''",
+            db.execute("INSERT INTO connector_runs(connector,started,revision,status) VALUES(?1,?2,?3,'同步中') ON CONFLICT(connector)
+              DO UPDATE SET started=?2,cursor=CASE WHEN revision=?3 THEN cursor ELSE 0 END,full=CASE WHEN revision=?3 THEN full ELSE 0 END,revision=?3,status='同步中',result=''",
                 params![id,now(),self.conn.revision])?;
         }
         let result = self.execute(&db, run, batch);
@@ -933,13 +969,13 @@ impl Job {
             let blocked = runs::begin(&db, &self.conn, self.policy.rev)?;
             runs::finish(&db, id, blocked, true)?;
         }
-        if let Err(_e) = &result {
+        if let Err(e) = &result {
             let msg = if auth {
-                "需重新授权，请编辑来源并更新凭据"
+                "需重新授权，请编辑来源并更新凭据".to_owned()
             } else if cancelled {
-                "已取消"
+                "已取消".to_owned()
             } else {
-                "同步异常，请重新预览"
+                format!("同步异常：{}", sanitize_error(&e.to_string(), 160))
             };
             db.execute("INSERT INTO connector_runs(connector,status,result) VALUES(?1,?2,?3) ON CONFLICT(connector) DO UPDATE SET status=?2,result=?3",
                 params![id,if auth{"需重新授权"}else if cancelled{"已取消"}else{"同步异常"},msg])?;
@@ -1048,7 +1084,8 @@ pub(super) fn tick(root: &Path, key: VerifyingKey) -> Result<()> {
             && c.config.enabled
             && now() - status(&db, &c)?.started >= i64::from(c.config.minutes) * 60
         {
-            let _ = start(
+            let cid = c.config.id;
+            if let Err(e) = start(
                 root,
                 &home,
                 key,
@@ -1056,7 +1093,14 @@ pub(super) fn tick(root: &Path, key: VerifyingKey) -> Result<()> {
                 Run::Timer,
                 options.private_first,
                 proxy.clone(),
-            );
+            ) {
+                let msg = format!("定时同步启动失败：{}", sanitize_error(&e.to_string(), 140));
+                let _ = db.execute(
+                    "INSERT INTO connector_runs(connector,status,result) VALUES(?1,'同步异常',?2)
+                     ON CONFLICT(connector) DO UPDATE SET status='同步异常',result=?2",
+                    params![cid, msg],
+                );
+            }
         }
     }
     Ok(())

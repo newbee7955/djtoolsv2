@@ -8,6 +8,7 @@ pub(super) struct Form {
     pub space: String,
     pub draft: Option<Policy>,
     pub once: Option<Recipe>,
+    pub ai_reset_notice: bool,
 }
 
 impl Form {
@@ -19,6 +20,7 @@ impl Form {
                 name == &self.space && saved.rev == draft.rev && *saved != draft
             }) {
                 self.draft = None;
+                self.ai_reset_notice = false;
             }
         }
     }
@@ -108,11 +110,32 @@ impl Desktop {
                     policies.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                     Some(i),
                     |s, i, _, cx| {
-                        if let Some((n, _)) = s.desk.capture.policies.get(i) {
-                            s.desk.capture_panel.policy.space = n.clone();
-                            s.desk.capture_panel.policy.draft = None;
+                        let Some(target) = s.desk.capture.policies.get(i).map(|(n, _)| n.clone())
+                        else {
+                            return;
+                        };
+                        if target == s.desk.capture_panel.policy.space {
+                            return;
                         }
-                        cx.notify()
+                        if s.policy_draft().is_some() {
+                            s.confirm(
+                                format!(
+                                    "当前空间的策略草稿尚未保存，切换到「{target}」将丢弃这些改动。继续？"
+                                ),
+                                cx,
+                                move |s, _, cx| {
+                                    s.desk.capture_panel.policy.space = target;
+                                    s.desk.capture_panel.policy.draft = None;
+                                    s.desk.capture_panel.policy.ai_reset_notice = false;
+                                    cx.notify();
+                                },
+                            );
+                        } else {
+                            s.desk.capture_panel.policy.space = target;
+                            s.desk.capture_panel.policy.draft = None;
+                            s.desk.capture_panel.policy.ai_reset_notice = false;
+                            cx.notify();
+                        }
                     },
                 ),
             ))
@@ -126,17 +149,31 @@ impl Desktop {
                     options.map(label),
                     options.iter().position(|r| *r == p.recipe),
                     move |s, i, _, cx| {
+                        let next_recipe = options[i];
+                        let ai_was_on = p.ask_ai;
                         let form = &mut s.desk.capture_panel.policy;
                         form.space = space.clone();
                         form.draft = Some(Policy {
-                            recipe: options[i],
+                            recipe: next_recipe,
                             ask_ai: false,
                             ..p
                         });
+                        if ai_was_on {
+                            form.ai_reset_notice = true;
+                            s.notice = "切换模板已将「AI 整理」重置为关闭，如需启用请重新确认开启。".into();
+                        } else {
+                            form.ai_reset_notice = false;
+                        }
                         cx.notify()
                     },
                 ),
-            ));
+            ))
+            .when(form.ai_reset_notice, |el| {
+                el.child(banner(
+                    BadgeTone::Warning,
+                    "切换模板已将「AI 整理」重置为关闭，如需启用请在下方重新选择。",
+                ))
+            });
         if p.recipe.is_some() {
             let space = name.clone();
             if !matches!(p.recipe, Some(Recipe::Project)) {
@@ -155,6 +192,9 @@ impl Desktop {
                                 ask_ai: i == 1,
                                 ..p
                             });
+                            if i == 1 {
+                                f.ai_reset_notice = false;
+                            }
                             cx.notify()
                         },
                     ),

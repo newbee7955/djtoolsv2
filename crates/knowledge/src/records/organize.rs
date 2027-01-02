@@ -178,6 +178,155 @@ pub(super) fn configure(db: &Connection, edit: Edit) -> Result<String> {
     }
 }
 
+fn ensure_global_undo(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS record_global_undo (
+            batch INTEGER NOT NULL,
+            id INTEGER NOT NULL,
+            prev_head INTEGER NOT NULL,
+            new_head INTEGER NOT NULL,
+            prev_review INTEGER NOT NULL,
+            prev_category TEXT NOT NULL,
+            prev_tags TEXT NOT NULL,
+            in_place INTEGER NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+pub(super) fn undo_global(db: &Connection) -> Result<String> {
+    ensure_global_undo(db)?;
+    let batch: Option<i64> = db
+        .query_row("SELECT max(batch) FROM record_global_undo", [], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(batch) = batch else {
+        bail!("没有可撤销的批量整理操作");
+    };
+    let rows = db
+        .prepare(
+            "SELECT id,prev_head,new_head,prev_review,prev_category,prev_tags,in_place
+             FROM record_global_undo WHERE batch=?1",
+        )?
+        .query_map([batch], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, bool>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(!rows.is_empty(), "没有可撤销的批量整理操作");
+    for &(id, prev_head, new_head, prev_review, ref prev_cat, ref prev_tags, in_place) in &rows {
+        let cur_head: i64 = db.query_row("SELECT head FROM entries WHERE id=?1", [id], |r| r.get(0))?;
+        ensure!(cur_head == new_head, "部分资料在批量整理后已变更，无法整体撤销");
+        if in_place {
+            db.execute(
+                "UPDATE revisions SET category=?2,tags=?3 WHERE id=?1 AND version=?4",
+                params![id, prev_cat, prev_tags, prev_head],
+            )?;
+            db.execute(
+                "UPDATE entries SET review=?2,updated_at=unixepoch() WHERE id=?1",
+                params![id, prev_review],
+            )?;
+        } else {
+            db.execute(
+                "UPDATE entries SET head=?2,review=?3,updated_at=unixepoch() WHERE id=?1",
+                params![id, prev_head, prev_review],
+            )?;
+        }
+        log(db, id, "撤销批量整理")?;
+    }
+    db.execute("DELETE FROM record_global_undo WHERE batch=?1", [batch])?;
+    Ok(format!("已撤销最近一次批量整理，恢复 {} 篇资料", rows.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn metadata_only(
+    db: &Connection,
+    selected: &[Revision],
+    category: Option<&str>,
+    add_tags: &[String],
+    remove_tags: &[String],
+    new_kind: Option<&str>,
+    allow_published: bool,
+) -> Result<String> {
+    checked(db, selected)?;
+    if let Some(cat) = category {
+        ensure!(safe_path(cat), "请填写空间或空间/多级分类");
+    }
+    if let Some(k) = new_kind {
+        ensure!(
+            library(db)?.templates.iter().any(|t| t.id == k),
+            "请选择有效模板"
+        );
+    }
+    for t in add_tags.iter().chain(remove_tags) {
+        ensure!(valid_tag(t), "请填写一个有效标签");
+    }
+    let spaces = library(db)?.spaces;
+    let mut updated = 0usize;
+    for &(id, _) in selected {
+        let c = store::owner(db, id, None)?;
+        ensure!(!c.archived && !c.trashed, "请先恢复资料");
+        let is_pub = c.published == Some(c.version);
+        if is_pub && !allow_published {
+            bail!("选中的已发布资料默认需送审；如需原位更新元数据请启用 allow_published");
+        }
+        let mut next_cat = c.category.clone();
+        if let Some(cat) = category {
+            next_cat = cat.to_owned();
+        }
+        let mut next_tags = c.tags.clone();
+        if !remove_tags.is_empty() {
+            next_tags.retain(|t| !remove_tags.contains(t));
+        }
+        for t in add_tags {
+            if !next_tags.contains(t) {
+                next_tags.push(t.clone());
+            }
+        }
+        if let Some(k) = new_kind {
+            set_type(&mut next_tags, k);
+        }
+        if next_cat == c.category && next_tags == c.tags {
+            continue;
+        }
+        ensure!(next_tags.len() <= 32, "每篇资料最多 32 个标签");
+        let becomes_private = spaces.get(space(&next_cat)) == Some(&true)
+            || sensitive(&next_cat)
+            || next_tags.iter().any(|t| sensitive(t));
+        db.execute(
+            "UPDATE revisions SET category=?2,tags=?3,sensitive=sensitive OR ?4 WHERE id=?1 AND version=?5",
+            params![id, next_cat, next_tags.join("\n"), sensitive(&next_cat) || next_tags.iter().any(|t| sensitive(t)), c.version],
+        )?;
+        if becomes_private && !c.private {
+            db.execute(
+                "UPDATE entries SET private=1,paused=paused OR (published IS NOT NULL),updated_at=unixepoch() WHERE id=?1",
+                [id],
+            )?;
+            db.execute("DELETE FROM chunks WHERE entry=?1", [id])?;
+            db.execute("DELETE FROM kb_chunks WHERE id=?1", [id])?;
+            chat::revoke(db, id)?;
+        } else {
+            db.execute("UPDATE entries SET updated_at=unixepoch() WHERE id=?1", [id])?;
+            if is_pub && !c.private && !c.paused {
+                let mut refreshed = c.clone();
+                refreshed.category = next_cat;
+                refreshed.tags = next_tags;
+                crate::search::index(db, &refreshed)?;
+            }
+        }
+        log(db, id, "原位整理元数据")?;
+        updated += 1;
+    }
+    Ok(format!("已原位整理 {updated} 篇资料的元数据（未复制正文）"))
+}
+
 fn global(db: &Connection, edit: Edit) -> Result<String> {
     let (from, to, category) = match edit {
         Edit::Rename(from, to) => {
@@ -202,13 +351,32 @@ fn global(db: &Connection, edit: Edit) -> Result<String> {
         }
         _ => bail!("不支持的整理操作"),
     };
-    let ids=db.prepare("SELECT e.id FROM entries e JOIN revisions r ON r.id=e.id AND r.version=e.head
+    let ids = db
+        .prepare(
+            "SELECT e.id FROM entries e JOIN revisions r ON r.id=e.id AND r.version=e.head
         WHERE NOT (e.trashed OR e.archived) AND CASE WHEN ?1 THEN r.category=?2 OR substr(r.category,1,length(?2)+1)=?2||'/'
-        ELSE instr(char(10)||r.tags||char(10),char(10)||?2||char(10))>0 END")?
-        .query_map(params![category,from],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ELSE instr(char(10)||r.tags||char(10),char(10)||?2||char(10))>0 END",
+        )?
+        .query_map(params![category, from], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(!ids.is_empty(), "没有可整理的资料");
+    ensure!(
+        ids.len() <= MAX_ITEMS,
+        "单次批量整理最多 {} 篇，请缩小范围",
+        MAX_ITEMS
+    );
+    ensure_global_undo(db)?;
+    let batch: i64 = db.query_row(
+        "SELECT coalesce(max(batch),0)+1 FROM record_global_undo",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut reviewed = 0usize;
+    let mut inplace = 0usize;
     for &id in &ids {
-        let mut d = draft(store::owner(db, id, None)?);
+        let old = store::owner(db, id, None)?;
+        let prev_tags = old.tags.join("\n");
+        let mut d = draft(old.clone());
         if category {
             d.category = format!("{}{}", to, &d.category[from.len()..]);
             ensure!(safe_path(&d.category), "新分类路径过长或含无效字符");
@@ -218,12 +386,56 @@ fn global(db: &Connection, edit: Edit) -> Result<String> {
                 d.tags.push(to.clone())
             }
         }
-        write::revise(db, id, d, write::EditKind::Metadata)?;
+        let has_disagreement: bool = db
+            .prepare("SELECT 1 FROM kb_disagreement WHERE (a=?1 AND av=?2) OR (b=?1 AND bv=?2)")?
+            .exists([id, old.version])?;
+        if old.published != Some(old.version) && !has_disagreement {
+            // Update unpublished drafts in-place without forcing review=1 or copying body.
+            db.execute(
+                "UPDATE revisions SET category=?2,tags=?3 WHERE id=?1 AND version=?4",
+                params![id, d.category, d.tags.join("\n"), old.version],
+            )?;
+            db.execute("UPDATE entries SET updated_at=unixepoch() WHERE id=?1", [id])?;
+            log(db, id, "原位批量整理")?;
+            db.execute(
+                "INSERT INTO record_global_undo VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+                params![
+                    batch,
+                    id,
+                    old.version,
+                    old.version,
+                    old.review,
+                    old.category,
+                    prev_tags
+                ],
+            )?;
+            inplace += 1;
+        } else {
+            write::revise(db, id, d, write::EditKind::Metadata)?;
+            let new_head: i64 =
+                db.query_row("SELECT head FROM entries WHERE id=?1", [id], |r| r.get(0))?;
+            db.execute(
+                "INSERT INTO record_global_undo VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
+                params![
+                    batch,
+                    id,
+                    old.version,
+                    new_head,
+                    old.review,
+                    old.category,
+                    prev_tags
+                ],
+            )?;
+            reviewed += 1;
+        }
     }
-    Ok(format!(
-        "已整理 {} 篇并送审，关联与来源引用已保留",
-        ids.len()
-    ))
+    Ok(if inplace > 0 && reviewed > 0 {
+        format!("已整理 {} 篇（原位 {inplace} 篇，已发布送审 {reviewed} 篇），关联与来源引用已保留", ids.len())
+    } else if inplace > 0 {
+        format!("已原位整理 {inplace} 篇草稿（未复制正文），关联与来源引用已保留")
+    } else {
+        format!("已整理 {reviewed} 篇并送审，关联与来源引用已保留")
+    })
 }
 
 pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Result<String> {

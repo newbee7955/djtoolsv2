@@ -53,6 +53,47 @@ pub fn check(dir: &Path, key: VerifyingKey) -> Result<()> {
     )?;
     let found = knowledge(&mut s, query())?;
     ensure!(found.page_nonce != 0 && found.cards.first().map(|c| c.id) == Some(id));
+    // Verify expired query_cache refreshes transparently on offset > 0 instead of failing.
+    {
+        let Update::Knowledge(p1) = s.apply(Op::Hybrid {
+            facets: Box::new(dj_studio::records::Facets::default()),
+            key: None,
+            query: "天蓝标记".into(),
+            offset: 0,
+        })?
+        else {
+            bail!("missing hybrid page 1")
+        };
+        ensure!(p1.page_nonce != 0);
+        if let Some(cache) = s.query_cache.as_mut() {
+            cache.created -= std::time::Duration::from_secs(901);
+        }
+        let Update::Knowledge(p2) = s.apply(Op::Hybrid {
+            facets: Box::new(dj_studio::records::Facets::default()),
+            key: None,
+            query: "天蓝标记".into(),
+            offset: kb::PAGE_SIZE,
+        })?
+        else {
+            bail!("missing hybrid page 2 after expiry")
+        };
+        ensure!(
+            p2.notice.contains("已自动刷新"),
+            "expected expired refresh notice, got {:?}",
+            p2.notice
+        );
+    }
+    // Verify paused-index indicator appears in search notice while native_settings.paused = 1.
+    {
+        s.kb.pause_index(true)?;
+        let paused_found = knowledge(&mut s, query())?;
+        ensure!(
+            paused_found.notice.contains("索引已暂停"),
+            "expected paused notice, got {:?}",
+            paused_found.notice
+        );
+        s.kb.pause_index(false)?;
+    }
     let hit = found.hits.first().context("missing published evidence")?;
     ensure!(hit.id == id && hit.lo < hit.hi);
     let original = knowledge(

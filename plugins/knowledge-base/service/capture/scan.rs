@@ -24,7 +24,34 @@ const SKIP: &[&str] = &[
     ".codex",
     ".claude",
 ];
-const FORMATS:&str="txt md markdown json jsonl csv tsv xml yaml yml toml ini log js jsx ts tsx mjs cjs py java go rs c cpp h hpp cs rb php sh ps1 sql html htm css scss vue svelte pdf docx xlsx xls pptx png jpg jpeg webp gif bmp ods rst";
+const FORMATS:&str="txt md markdown json jsonl csv tsv xml yaml yml toml ini log js jsx ts tsx mjs cjs py java go rs c cpp h hpp cs rb php sh ps1 sql html htm css scss vue svelte pdf docx xlsx xls xlsb pptx png jpg jpeg webp gif bmp rtf odt ods odp rst";
+#[derive(Default, Clone, Copy)]
+pub(super) struct SkipStats {
+    pub limit: usize,
+    pub unsafe_path: usize,
+    pub hidden_or_link: usize,
+    pub ignored_dir: usize,
+    pub blocked_ext: usize,
+    pub unreadable: usize,
+}
+impl SkipStats {
+    pub(super) fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, n) in [
+            ("达上限", self.limit),
+            ("受限路径", self.unsafe_path),
+            ("隐藏或链接", self.hidden_or_link),
+            ("忽略目录", self.ignored_dir),
+            ("禁收扩展名", self.blocked_ext),
+            ("不可读取", self.unreadable),
+        ] {
+            if n > 0 {
+                parts.push(format!("{label} {n}"));
+            }
+        }
+        parts.join("、")
+    }
+}
 pub(super) fn image(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
 }
@@ -32,6 +59,7 @@ pub(in crate::studio) struct Scan {
     pub(super) token: u64,
     pub(super) files: Vec<Entry>,
     pub(super) skipped: usize,
+    pub(super) skip_reasons: SkipStats,
     pub(super) preview: Option<preview::Trial>,
 }
 #[derive(Clone)]
@@ -46,9 +74,9 @@ pub(super) struct Entry {
 fn digest(f: &mut File) -> Result<String> {
     if f.metadata()?.len() > 104_857_600 {
         let m = f.metadata()?;
+        // Unified metadata digest format matching sources/local.rs:reference_fingerprint.
         return Ok(format!(
-            "metadata:{}:{}:{}",
-            m.len(),
+            "metadata:{}:{}",
             m.creation_time(),
             m.last_write_time()
         ));
@@ -75,6 +103,7 @@ impl Default for Scan {
             token: rand::random::<u64>() | 1,
             files: vec![],
             skipped: 0,
+            skip_reasons: SkipStats::default(),
             preview: None,
         }
     }
@@ -176,7 +205,9 @@ impl Scan {
                 ));
             }
             if self.files.len() >= 200 || walked > 10000 || bytes > 1_073_741_824 {
-                self.skipped += queue.len() + 1;
+                let rest = queue.len() + 1;
+                self.skipped += rest;
+                self.skip_reasons.limit += rest;
                 break;
             }
             if !seen.insert(p.to_string_lossy().to_lowercase()) {
@@ -189,10 +220,12 @@ impl Scan {
                 || safe_source(&p.join("check")).is_err()
             {
                 self.skipped += 1;
+                self.skip_reasons.unsafe_path += 1;
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 self.skipped += 1;
+                self.skip_reasons.unreadable += 1;
                 continue;
             };
             if meta.file_attributes() & (0x400 | 0x2 | 0x4) != 0
@@ -200,6 +233,7 @@ impl Scan {
                     .is_some_and(|n| n.to_string_lossy().starts_with('.'))
             {
                 self.skipped += 1;
+                self.skip_reasons.hidden_or_link += 1;
                 continue;
             }
             if meta.is_dir() {
@@ -215,10 +249,12 @@ impl Scan {
                     || p.join(".kb").exists()
                 {
                     self.skipped += 1;
+                    self.skip_reasons.ignored_dir += 1;
                     continue;
                 }
                 let Ok(_hold) = session::pinned_local(&p.join("probe"), false) else {
                     self.skipped += 1;
+                    self.skip_reasons.unsafe_path += 1;
                     continue;
                 };
                 if let Ok(children) = fs::read_dir(&p) {
@@ -230,7 +266,8 @@ impl Scan {
                     children.sort();
                     queue.extend(children);
                 } else {
-                    self.skipped += 1
+                    self.skipped += 1;
+                    self.skip_reasons.unreadable += 1;
                 }
                 continue;
             }
@@ -256,6 +293,7 @@ impl Scan {
                     | "env"
             ) {
                 self.skipped += 1;
+                self.skip_reasons.blocked_ext += 1;
                 continue;
             }
             let blocked = meta.len() == 0;
@@ -268,6 +306,7 @@ impl Scan {
                     session::pinned_local(&p, true).and_then(|mut v| v.pop().context("无法读取"))
                 else {
                     self.skipped += 1;
+                    self.skip_reasons.unreadable += 1;
                     continue;
                 };
                 if meta.len() <= 104_857_600 {
@@ -275,6 +314,7 @@ impl Scan {
                 }
                 let Ok(hash) = digest(&mut f) else {
                     self.skipped += 1;
+                    self.skip_reasons.unreadable += 1;
                     continue;
                 };
                 hash

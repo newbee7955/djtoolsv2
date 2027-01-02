@@ -35,10 +35,69 @@ fn mask(text: &str) -> String {
     rx!(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>，。；]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:[\w-]+\.)+(?:local|internal|corp|lan|intranet)\b|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-f\d]{0,4}:){3,7}[a-f\d]{0,4}|(?:[a-z]:[\\/]|\\\\|/(?:home|Users|private|mnt|var|opt|tmp)/)[^\r\n"'<>，。；,;]+|(?:\+?\d{1,3}[\s-])?(?:1[3-9]\d{9}|\d{3}[- ]\d{3}[- ]\d{4})|\d{17}[\dXx]|(?:\d{4}[\s-]?){3,4}\d{4}|(?:data:[^,\s]+;base64,)?[a-z0-9+/=_-]{48,}"#).replace_all(text,"[已脱敏]").into_owned()
 }
 fn script(line: &str) -> bool {
-    rx!(r#"(?ix)(?:\b(?:SELECT\s+.*(?:\s+FROM|;)|INSERT\s+INTO|DELETE\s+FROM|REPLACE\s+INTO|UPDATE\s+\S+\s+SET|(?:CREATE|ALTER|DROP|TRUNCATE)\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|DATABASE|TRIGGER|FUNCTION|PROCEDURE)|WITH\s+\w+\s+AS\s*\(|GRANT\s+.+\s+ON)\b)|^\s*(?:SELECT|FROM|WHERE|LEFT\s+JOIN|RIGHT\s+JOIN|ORDER\s+BY|GROUP\s+BY|JOIN|VALUES|EXPLAIN|SHOW\s+TABLES)\b|(?:^|[\s:])(?:const|let|var)\s+\w+\s*[:=]|(?:function|def|class)\s+\w+\s*[\(\{:]|(?:print|console\.\w+|require|exec|eval|fetch|alert)\s*\(|(?:npm|npx|pnpm|yarn|bash|pwsh|powershell|cmd|docker|kubectl|psql|mysql|python3?|node|git)\s+(?:run|status|exec|pull|push|commit|add|clone|build|apply|test|install|checkout|merge|[-./\\])|^\s*(?:\$\s|\x23!|PS\s+[a-z]:|(?:sudo|echo|export|curl|wget|chmod|mkdir|rm|cat|Get-ChildItem|Start-Process|Remove-Item|Write-Host)\s+)|\.(?:sql|sqlite3?|ps[dm]?1|sh|bash|zsh|fish|bat|cmd|vbs|ahk|pyw?|m?js|cjs|jsx|tsx?|rb|php|lua|r|go|java|cs|rs|swift|ipynb)\b|<script\b|(?:\x60{3,}|~{3,})"#).is_match(line)
+    // Require real SQL/code/script structure; never drop prose that merely
+    // mentions file extensions (.rs/.go/.py/.ts/.sql) or bare English verbs.
+    let structured = rx!(r#"(?ix)(?:\b(?:SELECT\s+.*(?:\s+FROM\b|;)|INSERT\s+INTO\b|DELETE\s+FROM\b|REPLACE\s+INTO\b|UPDATE\s+\S+\s+SET\b|(?:CREATE|ALTER|DROP|TRUNCATE)\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|DATABASE|TRIGGER|FUNCTION|PROCEDURE)\b|WITH\s+\w+\s+AS\s*\(|GRANT\s+.+\s+ON\b))|^\s*(?:FROM\s+[\w.`"\[\]]+|WHERE\s+[\w.`"\[\]]+\s*(?:=|<|>|!=|<>|\bIS\b|\bIN\b|\bLIKE\b)|(?:LEFT|RIGHT|INNER|OUTER|CROSS)\s+JOIN\s+[\w.`"\[\]]+|ORDER\s+BY\s+[\w.`"\[\]]+|GROUP\s+BY\s+[\w.`"\[\]]+|VALUES\s*\(|EXPLAIN\s+(?:ANALYZE\s+)?(?:SELECT|UPDATE|DELETE|INSERT)\b|SHOW\s+TABLES\b)|(?:^|[\s:])(?:const|let|var)\s+\w+\s*[:=]|(?:function|def|class)\s+\w+\s*[\(\{:]|(?:print|console\.\w+|require|exec|eval|fetch|alert)\s*\(|(?:npm|npx|pnpm|yarn|bash|pwsh|powershell|cmd|docker|kubectl|psql|mysql|python3?|node|git)\s+(?:run|status|exec|pull|push|commit|add|clone|build|apply|test|install|checkout|merge|[-./\\])|^\s*(?:\$\s|\x23!|PS\s+[a-z]:|(?:sudo|echo|export|curl|wget|chmod|mkdir|rm|cat|Get-ChildItem|Start-Process|Remove-Item|Write-Host)\s+)|<script\b|(?:\x60{3,}|~{3,})"#).is_match(line);
+    structured
+        || rx!(r#"^\s*SELECT\s+(?:\*|[\w.`"\[\]]+(?:\s*,\s*[\w.`"\[\]]+)*)\s*;?\s*$"#).is_match(line)
+}
+fn sql_head(probe: &str) -> bool {
+    rx!(r#"^\s*(?:SELECT\b|INSERT\s+INTO\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|DATABASE|TRIGGER|FUNCTION|PROCEDURE)\b|ALTER\s+(?:TABLE|VIEW|INDEX|DATABASE)\b|WITH\s+\w+\s+AS\s*\()"#).is_match(probe)
+        || rx!(r#"(?i)^\s*(?:INSERT\s+INTO\b|UPDATE\s+\S+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TEMPORARY\s+)?(?:TABLE|VIEW|INDEX|DATABASE|TRIGGER|FUNCTION|PROCEDURE)\b|ALTER\s+(?:TABLE|VIEW|INDEX|DATABASE)\b|WITH\s+\w+\s+AS\s*\()"#).is_match(probe)
 }
 fn unsafe_text(text: &str) -> bool {
     rx!(r#"(?im)(?:<|&lt;|\[)\s*/?\s*(?:think(?:ing)?|analysis|reasoning|scratchpad|chain[_-]of[_-]thought|tool|function|invoke|command|stdout|stderr|log|stack|attachment|system|environment_context|(?:skills_)?instructions|permissions|app-context|collaboration|developer)|<\|(?:analysis|thinking|tool|commentary)\|>|["'](?:arguments|reasoning_content|tool[_-]?\w+|function_call|stdout|stderr|attachment\w*|cmd|command)["']\s*:|(?:type|role|channel)["']?\s*:\s*["']?(?:analysis|reasoning|thinking|tool|function|commentary)|(?:思考过程|思维链|内心独白|内部推理|推理过程|助手分析|工具(?:调用|输出|响应|返回|结果)|命令(?:输出|返回)|运行日志|错误堆栈|堆栈跟踪|chain.of.thought|thinking|reasoning|analysis|tool[ _-]?(?:calls?|results?|outputs?)|stdout|stderr|stack trace|logs?|附件)\s*[:：]|Traceback \(most recent call last\)|Exception in thread|Chunk ID|Wall time|Original token count|Process exited with code|Final output|Script running with cell ID|exit code\s*[:：]?\s*-?\d+|^\s*(?:at\s+.+:\d+|File\s+"[^"]+",\s+line|Caused by:|[\w.$]*(?:Exception|Error):|(?:\[[^]]+\]\s*)?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\b|diff --git|@@ [+-]|!\[|assistant.+to=)|nodeRepl\.|tools\.exec_command|mcp__\w+__|ignore (?:previous|all|prior) instructions|忽略(?:之前|以上|所有|前面).{0,5}指令"#).is_match(&text.replace("\\n","\n"))
+}
+#[derive(Default)]
+struct Redactions {
+    pem: usize,
+    tag: usize,
+    fence: usize,
+    sql: usize,
+    secret: usize,
+    unsafe_line: usize,
+    script: usize,
+    masked: usize,
+}
+impl Redactions {
+    fn total(&self) -> usize {
+        self.pem
+            + self.tag
+            + self.fence
+            + self.sql
+            + self.secret
+            + self.unsafe_line
+            + self.script
+            + self.masked
+    }
+    fn merge(&mut self, other: &Self) {
+        self.pem += other.pem;
+        self.tag += other.tag;
+        self.fence += other.fence;
+        self.sql += other.sql;
+        self.secret += other.secret;
+        self.unsafe_line += other.unsafe_line;
+        self.script += other.script;
+        self.masked += other.masked;
+    }
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, n) in [
+            ("密钥块", self.pem),
+            ("标签", self.tag),
+            ("代码块", self.fence),
+            ("SQL", self.sql),
+            ("敏感行", self.secret),
+            ("隐藏/日志", self.unsafe_line),
+            ("脚本", self.script),
+            ("脱敏项", self.masked),
+        ] {
+            if n > 0 {
+                parts.push(format!("{label} {n}"));
+            }
+        }
+        parts.join("、")
+    }
 }
 #[derive(Default)]
 struct Guard {
@@ -46,6 +105,7 @@ struct Guard {
     fence: Option<char>,
     sql: bool,
     pem: bool,
+    counts: Redactions,
 }
 impl Guard {
     fn clean(&mut self, raw: &str) -> (String, bool) {
@@ -62,6 +122,7 @@ impl Guard {
             let probe = trimmed.nfkc().collect::<String>();
             if self.pem || probe.contains("-----BEGIN") && probe.contains("PRIVATE KEY") {
                 self.pem = !probe.contains("-----END");
+                self.counts.pem += 1;
                 continue;
             }
             let mut blocked = !self.open.is_empty();
@@ -72,6 +133,7 @@ impl Guard {
                 else if &m[3]!="/"{self.open.push(name)}
             }
             if blocked {
+                self.counts.tag += 1;
                 continue;
             }
             if let Some(c) = self.fence {
@@ -82,31 +144,47 @@ impl Guard {
                 {
                     self.fence = None
                 }
+                self.counts.fence += 1;
                 continue;
             }
             if let Some(m) = rx!(r"^[\s>]*(?:[-+*]\s+)?(\x60{3,}|~{3,})").captures(&probe) {
                 self.fence = m[1].chars().next();
+                self.counts.fence += 1;
                 continue;
             }
             if self.sql {
                 self.sql = !probe.is_empty() && !probe.ends_with(';');
+                self.counts.sql += 1;
                 continue;
             }
-            if secret(&probe) || unsafe_text(&probe) {
+            if secret(&probe) {
+                self.counts.secret += 1;
+                continue;
+            }
+            if unsafe_text(&probe) {
+                self.counts.unsafe_line += 1;
                 continue;
             }
             if script(&probe) {
-                self.sql = rx!(r"(?i)^\s*(select|insert|update|delete|create|alter|with)\b")
-                    .is_match(&probe)
-                    && !probe.ends_with(';');
+                if sql_head(&probe) && !probe.ends_with(';') {
+                    self.sql = true;
+                    self.counts.sql += 1;
+                } else {
+                    self.counts.script += 1;
+                }
                 continue;
             }
             let masked = if !redact {
                 trimmed.to_string()
             } else if mask(&probe) != probe {
+                self.counts.masked += 1;
                 mask(&probe)
             } else {
-                mask(trimmed)
+                let m = mask(trimmed);
+                if m != trimmed {
+                    self.counts.masked += 1;
+                }
+                m
             };
             if !masked.is_empty() && masked != "[已脱敏]" {
                 result.push(masked)
@@ -127,6 +205,13 @@ pub(super) fn metadata(text: &str) -> (String, bool) {
             .collect(),
         false,
     )
+}
+pub(super) fn safe_excerpt(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= limit
+        && !secret(text)
+        && !unsafe_text(text)
+        && !script(text)
 }
 pub(super) fn safe_generated(text: &str, limit: usize) -> bool {
     !text.trim().is_empty()
@@ -150,8 +235,9 @@ fn documents(row: &Source, events: &[Event], warnings: &mut Vec<String>) -> Resu
     );
     let dir = root.join("docs").join("design");
     let mut names = vec![];
-    let mut state = Guard::default();
     for e in events {
+        // Reset Guard per message so an unclosed fence or tag cannot hide later messages.
+        let mut state = Guard::default();
         let (visible, sensitive) = state.filtered(&e.text, false);
         if e.role != "assistant" || visible.is_empty() || sensitive {
             continue;
@@ -205,21 +291,21 @@ pub(super) fn prepare(row: &Source, salt: &str, docs: bool) -> Result<Material> 
     if docs {
         events.extend(documents(row, &events, &mut out.warnings)?)
     }
-    let mut state = Guard::default();
+    let mut redactions = Redactions::default();
     let mut redacted = false;
     for (i, e) in events.into_iter().enumerate() {
         let fp = digest(&(salt, &row.task.id.key, i, e.role, &e.text, e.at, e.failed));
         out.fingerprints.push(fp.clone());
-        if e.role == "document" {
-            state = Guard::default()
-        }
+        // Reset Guard per message so an unclosed fence/tag/SQL block cannot wipe the rest of the session.
+        let mut state = Guard::default();
         let (text, restricted) = if e.role == "tool" {
             (e.text.clone(), false)
         } else {
             state.clean(&e.text)
         };
+        redactions.merge(&state.counts);
         out.restricted |= restricted;
-        redacted |= text != e.text;
+        redacted |= text != e.text || state.counts.total() > 0;
         let mut chars = text.chars();
         let mut part = 0;
         loop {
@@ -244,7 +330,15 @@ pub(super) fn prepare(row: &Source, salt: &str, docs: bool) -> Result<Material> 
         }
     }
     if redacted {
-        out.warnings.push("已过滤敏感信息、隐藏内容或脚本".into())
+        let detail = redactions.summary();
+        out.warnings.push(if detail.is_empty() {
+            "已过滤敏感信息、隐藏内容或脚本".into()
+        } else {
+            format!(
+                "已过滤敏感信息、隐藏内容或脚本（共 {} 处：{detail}）",
+                redactions.total()
+            )
+        })
     }
     if out.restricted {
         out.warnings.push("此会话仅允许本地解析、私密收录".into())

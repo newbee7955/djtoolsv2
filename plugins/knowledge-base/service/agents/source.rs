@@ -455,19 +455,19 @@ impl Source {
         Ok(events)
     }
 }
-pub(super) fn scan(kind: Kind, root: &Path) -> Result<Vec<Source>> {
+pub(super) fn scan(kind: Kind, root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
     validate_root(kind, root)?;
-    let mut rows = match kind {
+    let (mut rows, warnings) = match kind {
         Kind::Codex => scan_codex(root)?,
         Kind::ZCode => scan_zcode(root)?,
-        Kind::Claude => scan_claude(root)?,
+        Kind::Claude => (scan_claude(root)?, vec![]),
         Kind::Antigravity => scan_antigravity(root)?,
         Kind::ChatGpt => scan_export(root)?,
     };
     for row in &mut rows {
         row.finish()
     }
-    Ok(rows)
+    Ok((rows, warnings))
 }
 // Every possible SQLite sidecar is held in place before a connection is opened.
 // immutable=1 prevents read-only SQLite from creating a shared-memory file.

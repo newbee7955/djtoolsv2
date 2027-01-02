@@ -41,6 +41,7 @@ pub struct Service {
     config: Config,
     recent: Vec<Usage>,
     proxy: Option<String>,
+    last_embed_truncated: usize,
 }
 
 fn endpoint(raw: &str, ollama: bool) -> Result<(String, bool)> {
@@ -299,6 +300,7 @@ impl Service {
             config: Config::default(),
             recent: Vec::new(),
             proxy: None,
+            last_embed_truncated: 0,
         }
     }
     pub fn open(root: &Path) -> Result<Self> {
@@ -310,7 +312,13 @@ impl Service {
             config: config.validate()?,
             recent,
             proxy: None,
+            last_embed_truncated: 0,
         })
+    }
+    /// Number of inputs truncated at the local model's max token length on the most recent embed call.
+    #[allow(dead_code)]
+    pub fn last_embed_truncated(&self) -> usize {
+        self.last_embed_truncated
     }
     pub fn set_proxy(&mut self, proxy: Option<String>) {
         self.proxy = proxy
@@ -514,7 +522,12 @@ impl Service {
                                 } else {
                                     String::new()
                                 };
-                                format!("向量测试通过 · {} 维 {gpu}", v[0].len())
+                                let trunc = if self.last_embed_truncated > 0 {
+                                    format!(" · {} 条输入超出最大分词长度已截断", self.last_embed_truncated)
+                                } else {
+                                    String::new()
+                                };
+                                format!("向量测试通过 · {} 维 {gpu}{trunc}", v[0].len())
                             })
                     }
                     _ => unreachable!(),
@@ -634,8 +647,21 @@ impl Service {
         } else {
             texts
         };
+        self.last_embed_truncated = 0;
         let result = match r.mode {
-            EmbeddingMode::Local => dj_embeddings::embed(&self.root, model, input),
+            EmbeddingMode::Local => {
+                dj_embeddings::embed_with_meta(&self.root, model, input).map(|meta| {
+                    self.last_embed_truncated = meta.truncated_count;
+                    if meta.truncated_count > 0 {
+                        eprintln!(
+                            "本地向量模型截断了 {}/{} 条输入（超出最大分词长度）",
+                            meta.truncated_count,
+                            input.len()
+                        );
+                    }
+                    meta.vectors
+                })
+            }
             _ => self.request_embeddings(r, input, &mut log),
         }
         .and_then(|v| {

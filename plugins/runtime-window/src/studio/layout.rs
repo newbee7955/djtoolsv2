@@ -75,7 +75,7 @@ pub(super) fn small(
     f: impl Fn(&mut Desktop, &mut Window, &mut Ctx) + 'static,
 ) -> impl IntoElement {
     kit::control(id, t, kit::Kind::Tab(active)).on_click(cx.listener(move |s, _, w, cx| {
-        if !s.busy {
+        if !s.busy_ui() {
             f(s, w, cx)
         }
     }))
@@ -99,7 +99,7 @@ pub(super) fn side(
     f: impl Fn(&mut Desktop, &mut Window, &mut Ctx) + 'static,
 ) -> impl IntoElement {
     kit::control(id, t, kit::Kind::Navigation(active)).on_click(cx.listener(move |s, _, w, cx| {
-        if !s.busy {
+        if !s.busy_ui() {
             f(s, w, cx)
         }
     }))
@@ -123,7 +123,12 @@ impl Desktop {
             }
             return;
         }
-        if self.desk.page == Page::Compose && page != Page::Compose {
+        #[cfg(feature = "knowledge")]
+        let dirty_compose =
+            self.desk.page == Page::Compose && self.desk.filters_panel.compose_dirty;
+        #[cfg(not(feature = "knowledge"))]
+        let dirty_compose = false;
+        if dirty_compose && page != Page::Compose {
             self.confirm(
                 "离开后未提交的表单将被清空，继续？",
                 cx,
@@ -298,11 +303,29 @@ impl Desktop {
                     w.prevent_default();
                     return;
                 }
-                if !e.keystroke.modifiers.control || s.busy {
+                #[cfg(feature = "knowledge")]
+                if !s.busy_ui() {
+                    if e.keystroke.modifiers.alt && e.keystroke.key == "left" {
+                        if s.kb_shortcut_back(w, cx) {
+                            w.prevent_default();
+                            return;
+                        }
+                    }
+                    if e.keystroke.key == "escape" && s.kb_shortcut_escape(cx) {
+                        w.prevent_default();
+                        return;
+                    }
+                }
+                if !e.keystroke.modifiers.control || s.busy_ui() {
                     return;
                 }
                 if e.keystroke.key == "," {
                     s.go(Page::Settings, w, cx);
+                    w.prevent_default();
+                    return;
+                }
+                #[cfg(feature = "knowledge")]
+                if s.kb_shortcut_ctrl(e.keystroke.key.as_str(), w, cx) {
                     w.prevent_default();
                     return;
                 }
@@ -339,6 +362,41 @@ impl Desktop {
                 }
             }))
             .child(header)
+            .when(!self.error.is_empty(), |root| {
+                let err_text = self.error.clone();
+                let err_copy = err_text.clone();
+                root.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .px_4()
+                        .py(kit::space(0.75))
+                        .bg(rgb(kit::tokens().panel))
+                        .border_b_1()
+                        .border_color(rgb(kit::tokens().border_subtle()))
+                        .child(
+                            banner(BadgeTone::Danger, err_text)
+                                .child(
+                                    kit::control("error-copy", "复制", kit::Kind::Tab(false))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                err_copy.clone(),
+                                            ));
+                                            s.notice = "已复制错误信息".into();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    kit::control("error-dismiss", "关闭", kit::Kind::Tab(false))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.error.clear();
+                                            s.warning = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -347,19 +405,19 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .child(content)
-                    .when(self.busy && self.desk.busy_visible, |v| {
+                    .when(self.busy_ui() && self.desk.busy_visible, |v| {
                         v.child(kit::progress_bar(self.desk.busy_percent))
                     }),
             )
             .child(
-                kit::status(notice, self.busy, self.warning)
+                kit::status(notice, self.busy_ui(), self.warning)
                     .when_some(
-                        self.busy
+                        self.busy_ui()
                             .then_some(self.desk.busy_percent)
                             .flatten(),
                         |v, pct| v.child(badge(format!("{pct}%"))),
                     )
-                    .when(self.desk.cancellable && self.busy, |v| {
+                    .when(self.desk.cancellable && self.busy_ui(), |v| {
                         v.child(
                             kit::control("cancel-op", "停止", kit::Kind::Button).on_click(
                                 cx.listener(|s, _, _, cx| {
@@ -370,7 +428,7 @@ impl Desktop {
                             ),
                         )
                     })
-                    .when(!self.busy, |bar| {
+                    .when(!self.busy_ui(), |bar| {
                         bar.child(hint(format!("配置   {}", self.desk.shelf.profile)).line_clamp(1))
                     }),
             )

@@ -78,17 +78,36 @@ impl Runner {
         })
     }
 
+    fn run_with_meta(&mut self, texts: &[String]) -> Result<EmbedResult> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut truncated_indices = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            let (vec, truncated) = self.encode_with_meta(text)?;
+            if truncated {
+                truncated_indices.push(i);
+            }
+            vectors.push(vec);
+        }
+        Ok(EmbedResult {
+            vectors,
+            truncated_count: truncated_indices.len(),
+            truncated_indices,
+        })
+    }
+
+    #[cfg(test)]
     fn run(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        texts.iter().map(|text| self.encode(text)).collect()
+        Ok(self.run_with_meta(texts)?.vectors)
     }
 
     // A single variable-length row avoids padding overhead and keeps the
     // peak memory bounded even for the larger multilingual models.
-    fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
+    fn encode_with_meta(&mut self, text: &str) -> Result<(Vec<f32>, bool)> {
         let encoding = self
             .tokenizer
             .encode(text, true)
             .map_err(|_| anyhow::anyhow!("本地模型分词失败"))?;
+        let truncated = !encoding.get_overflowing().is_empty();
         let mut ids: Vec<i64> = encoding.get_ids().iter().copied().map(i64::from).collect();
         if let Some(eos) = self.eos {
             if ids.last() != Some(&eos) {
@@ -146,7 +165,7 @@ impl Runner {
             .sum::<f64>()
             .sqrt();
         ensure!(norm.is_finite() && norm > 0., "模型输出无效");
-        Ok(row.iter().map(|&x| (f64::from(x) / norm) as f32).collect())
+        Ok((row.iter().map(|&x| (f64::from(x) / norm) as f32).collect(), truncated))
     }
 }
 
@@ -176,11 +195,30 @@ fn release_idle() {
     }
 }
 
+/// Embedding vectors together with truncation metadata for callers that want
+/// to surface a notice when an input exceeds the model token limit.
+#[derive(Debug, Clone)]
+pub struct EmbedResult {
+    pub vectors: Vec<Vec<f32>>,
+    pub truncated_count: usize,
+    pub truncated_indices: Vec<usize>,
+}
+
 /// Reuses one verified session during a rebuild. No remote fallback is used.
 pub fn embed(root: &Path, model: &str, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    Ok(embed_with_meta(root, model, texts)?.vectors)
+}
+
+/// Like [`embed`], also reporting which inputs were truncated at the model's
+/// maximum token length.
+pub fn embed_with_meta(root: &Path, model: &str, texts: &[String]) -> Result<EmbedResult> {
     let spec = assets::spec(model)?;
     if texts.is_empty() {
-        return Ok(Vec::new());
+        return Ok(EmbedResult {
+            vectors: Vec::new(),
+            truncated_count: 0,
+            truncated_indices: Vec::new(),
+        });
     }
     ensure!(
         texts.len() <= 128
@@ -216,9 +254,9 @@ pub fn embed(root: &Path, model: &str, texts: &[String]) -> Result<Vec<Vec<f32>>
         });
     }
     let current = cache.as_mut().context("本地模型未加载")?;
-    let rows = current.runner.run(texts);
+    let res = current.runner.run_with_meta(texts);
     current.last_use = Instant::now();
-    rows
+    res
 }
 
 #[cfg(test)]
@@ -243,10 +281,10 @@ mod tests {
         let rows = runner.run(&["alpha beta".into(), "beta".into()])?;
         assert_eq!(rows, vec![vec![0.6, 0.8], vec![0., 1.]]);
         let mut last = Runner::load(&graph, tokenizer, 2, Some(2))?;
-        assert_eq!(
-            last.run(&["alpha ".repeat(800), "alpha beta".into()])?,
-            vec![vec![0., 1.]; 2]
-        );
+        let meta = last.run_with_meta(&["alpha ".repeat(800), "alpha beta".into()])?;
+        assert_eq!(meta.vectors, vec![vec![0., 1.]; 2]);
+        assert_eq!(meta.truncated_count, 1);
+        assert_eq!(meta.truncated_indices, vec![0]);
         assert!(Runner::load(&graph, tokenizer, 3, None)?
             .run(&["alpha".into()])
             .is_err());

@@ -269,7 +269,11 @@ pub(super) fn inventory_page(
     v.search = query.to_owned();
     v.filter = filter;
     v.local_offset = offset;
+    let mut unlinked = 0usize;
     for item in items {
+        if item.connector == 0 {
+            unlinked += 1;
+        }
         let k = inventory_kind(item);
         v.counts[0] += 1;
         v.counts[k] += 1;
@@ -289,9 +293,10 @@ pub(super) fn inventory_page(
         }
         v.local_total += 1;
     }
+    v.local_unlinked_total = Some(unlinked);
 }
 pub(super) fn recovered(db: &Connection) -> Result<Vec<(i64, Fingerprint)>> {
-    let mut stmt=db.prepare("SELECT h.entry,h.bytes,h.digest FROM source_hashes h JOIN entries e ON h.entry=e.id WHERE e.source='本地文件' AND NOT e.trashed")?;
+    let mut stmt=db.prepare("SELECT h.entry,h.bytes,h.digest FROM source_hashes h JOIN entries e ON h.entry=e.id WHERE e.source IN ('本地文件','本地引用') AND NOT e.trashed")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -339,6 +344,7 @@ impl Remap {
     }
     fn page(&self, offset: usize, v: &mut View) {
         v.local_total = self.items.len();
+        v.local_unlinked_total = Some(self.items.len());
         v.local_offset = offset;
         v.remap = Some(self.nonce);
         v.local = self.items.iter().skip(offset).take(PAGE).cloned().collect();
@@ -372,10 +378,22 @@ impl Studio {
         offset: usize,
         v: &mut View,
     ) -> Result<()> {
-        let mut items: Vec<_> = links
-            .iter()
-            .filter_map(|(&id, l)| origin(db, id, l).ok())
-            .collect();
+        let mut items = Vec::with_capacity(links.len());
+        for (&id, l) in links {
+            match origin(db, id, l) {
+                Ok(o) => items.push(o),
+                Err(e) => items.push(Origin {
+                    id,
+                    title: format!("关联失效（条目 {id}）"),
+                    category: sanitize_error(&e.to_string(), 60),
+                    path: l.path.to_string_lossy().into_owned(),
+                    reference: l.reference.clone(),
+                    bytes: l.digest.0,
+                    status: "无法读取".into(),
+                    ..Default::default()
+                }),
+            }
+        }
         let mut stmt=db.prepare("SELECT e.id,r.title,i.url,i.connector,i.external,r.category,e.private,i.missing
             FROM connector_items i JOIN entries e ON i.entry=e.id JOIN revisions r ON e.id=r.id AND e.head=r.version
             WHERE e.reference=i.external AND NOT e.trashed")?;
@@ -445,6 +463,7 @@ impl Studio {
         link: &mut Link,
         approved: Option<&str>,
         ai_failed: &mut usize,
+        vision_dropped: &mut usize,
     ) -> Result<bool> {
         use std::io::{Seek, SeekFrom};
         crate::progress::check()?;
@@ -496,7 +515,11 @@ impl Studio {
         let document = rule.recipe == Some(Recipe::Document);
         let mut segments = Vec::new();
         let body = if image {
-            crate::studio::capture::ocr_image(&bytes)?
+            let text = crate::studio::capture::ocr_image(&bytes)?;
+            if card.body.contains("## 图片说明（AI 生成，请复核）") {
+                *vision_dropped += 1;
+            }
+            text
         } else {
             let kind = match ext.as_str() {
                 "docx" | "xlsx" | "xls" | "ods" | "pptx" | "pdf" | "html" | "htm" | "json"
@@ -647,6 +670,7 @@ impl Studio {
                 };
                 v.inspected = true;
                 v.local_total = 1;
+                v.local_unlinked_total = Some(usize::from(item.connector == 0));
                 v.local.push(item);
             }
             Op::Resync(ids, approved) => {
@@ -658,25 +682,54 @@ impl Studio {
                 );
                 let mut success = 0usize;
                 let mut ai_failed = 0;
+                let mut vision_dropped = 0usize;
                 let mut errors = vec![];
-                for id in &ids {
+                for (idx, id) in ids.iter().enumerate() {
+                    crate::progress::report(&format!(
+                        "正在重新同步本地来源 {}/{}…",
+                        idx + 1,
+                        ids.len()
+                    ));
                     let Some(link) = links.get_mut(id) else {
-                        errors.push("来源已移除".to_string());
+                        errors.push(format!("条目 {id}：来源已移除"));
                         continue;
                     };
-                    match self.resync_file(db, *id, link, approved.as_deref(), &mut ai_failed) {
+                    match self.resync_file(
+                        db,
+                        *id,
+                        link,
+                        approved.as_deref(),
+                        &mut ai_failed,
+                        &mut vision_dropped,
+                    ) {
                         Ok(changed) => success += usize::from(changed),
-                        Err(e) => errors.push(e.to_string()),
+                        Err(e) => {
+                            errors.push(format!("条目 {id}：{}", sanitize_error(&e.to_string(), 80)))
+                        }
                     }
                 }
                 vault::save(&file, &links)?;
                 self.local_page(db, &links, 0, v)?;
                 v.changed = success > 0;
+                let err_detail = if errors.is_empty() {
+                    String::new()
+                } else {
+                    let shown = errors.iter().take(10).cloned().collect::<Vec<_>>().join("；");
+                    if errors.len() > 10 {
+                        format!("{shown}（另有 {} 项错误）", errors.len() - 10)
+                    } else {
+                        shown
+                    }
+                };
+                let vision_note = if vision_dropped > 0 {
+                    format!(" · {vision_dropped} 张图片的旧 AI 说明已失效，请重新生成")
+                } else {
+                    String::new()
+                };
                 v.notice = format!(
-                    "更新待审 {success} 项，未变 {} 项，失败或跳过 {} 项，AI 失败 {ai_failed} 项。{}",
+                    "更新待审 {success} 项，未变 {} 项，失败或跳过 {} 项，AI 失败 {ai_failed} 项{vision_note}。{err_detail}",
                     ids.len() - success - errors.len(),
                     errors.len(),
-                    errors.first().cloned().unwrap_or_default()
                 );
             }
             Op::Forget(ids) => {
@@ -703,6 +756,7 @@ impl Studio {
                         .collect::<Vec<_>>(),
                 )?;
                 let mut rows = vec![];
+                let mut ambiguous = 0usize;
                 for (&id, link) in missing {
                     let Ok(mut row) = origin(db, id, link) else {
                         continue;
@@ -719,6 +773,10 @@ impl Studio {
                             })
                             .unwrap();
                         row.replacement = best.to_string_lossy().into_owned();
+                        if list.len() > 1 {
+                            ambiguous += 1;
+                            row.status = format!("缺失（{} 个同内容候选，已选最接近路径）", list.len());
+                        }
                     }
                     rows.push(row);
                 }
@@ -729,9 +787,14 @@ impl Studio {
                     items: rows,
                     warning: cloud(Path::new(&dir)),
                     summary: format!(
-                        "{} · 已扫描 {} 项{}",
+                        "{} · 已扫描 {} 项{}{}",
                         dir,
                         candidates.count,
+                        if ambiguous > 0 {
+                            format!(" · {ambiguous} 项存在多个同内容候选")
+                        } else {
+                            String::new()
+                        },
                         if candidates.cut {
                             "，已达上限，结果可能不完整"
                         } else {
@@ -780,5 +843,38 @@ impl Studio {
             _ => bail!("未知来源请求"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_page_reports_total_unlinked_across_pages_and_filters() {
+        let mut items: Vec<Origin> = (0..45)
+            .map(|i| Origin {
+                id: i,
+                title: format!("remote-{i}"),
+                connector: 42,
+                status: "远程同步".into(),
+                ..Default::default()
+            })
+            .collect();
+        for i in 45..48 {
+            items.push(Origin {
+                id: i,
+                title: format!("local-{i}"),
+                connector: 0,
+                status: "未变化".into(),
+                ..Default::default()
+            });
+        }
+        let mut v = View::default();
+        inventory_page(&items, 0, "remote", 0, &mut v);
+        // Page 1 filtered to "remote" contains zero local items, yet the real unlinked total is 3.
+        assert!(v.local.iter().all(|i| i.connector != 0));
+        assert_eq!(v.local_unlinked_total, Some(3));
+        assert!(v.has_local_unlinked());
     }
 }

@@ -218,3 +218,110 @@ fn sixty_questions_with_and_without_vectors() -> Result<()> {
     println!("correct evidence {answered:?}, no answer {refused:?}, exact anchors {located:?}");
     Ok(())
 }
+
+#[test]
+fn cjk_stopword_negation_and_partial_compound_queries() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let deny = publish(&mut k, "退改规则", "规则".into(), "定制商品不可以退款。".into())?;
+    let allow = publish(&mut k, "普通商品", "规则".into(), "普通商品可以退款。".into())?;
+    let port = publish(&mut k, "物流说明", "物流".into(), "目的港费用由买方承担。".into())?;
+    let partial = publish(&mut k, "费用制度", "财务".into(), "差旅报销规定说明。".into())?;
+
+    // Negation must NOT be stripped ("不可以退款" -> keeps "不可").
+    let neg_hits = k.scoped_search("不可以退款", 0, None, &Facets::default())?;
+    assert!(!neg_hits.cards.is_empty());
+    assert_eq!(neg_hits.cards[0].id, deny);
+    assert_ne!(neg_hits.cards[0].id, allow);
+
+    // "的" inside unsegmented CJK must NOT corrupt "目的港费用".
+    let port_hits = k.scoped_search("目的港费用", 0, None, &Facets::default())?;
+    assert!(!port_hits.cards.is_empty());
+    assert_eq!(port_hits.cards[0].id, port);
+
+    // 4-char CJK partial/synonym query falls back cleanly when strict hits are empty.
+    let partial_hits = k.scoped_search("报销标准", 0, None, &Facets::default())?;
+    assert_eq!(partial_hits.total, 1);
+    assert_eq!(partial_hits.cards[0].id, partial);
+    Ok(())
+}
+
+#[test]
+fn single_char_cjk_tech_tokens_composites_and_quoted_phrases() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let lock_doc = publish(&mut k, "数据库", "研发".into(), "SQLite 锁等待超时排查指南".into())?;
+    let backup_doc = publish(&mut k, "数据库", "研发".into(), "SQLite 备份恢复教程".into())?;
+    let cpp_doc = publish(&mut k, "后端", "研发".into(), "C++ 内存泄漏排查手册".into())?;
+    let py_doc = publish(&mut k, "后端", "研发".into(), "Python 内存优化说明".into())?;
+    let comp_doc = publish(
+        &mut k,
+        "接口规范",
+        "研发".into(),
+        "调用 api/v2/users 使用 foo_bar 参数，网关 192.168.1.1，系数 3.14".into(),
+    )?;
+    let quote_doc = publish(&mut k, "政策", "法务".into(), "明确条款：审批周期七天工作日。".into())?;
+
+    let lock_hits = k.scoped_search("SQLite 锁", 0, None, &Facets::default())?;
+    assert_eq!(lock_hits.cards[0].id, lock_doc);
+    assert!(lock_hits.cards[0].id != backup_doc);
+
+    let cpp_hits = k.scoped_search("C++ 内存", 0, None, &Facets::default())?;
+    assert_eq!(cpp_hits.cards[0].id, cpp_doc);
+    assert!(cpp_hits.cards[0].id != py_doc);
+
+    for q in ["api/v2/users", "foo_bar", "192.168.1.1", "3.14"] {
+        let hits = k.scoped_search(q, 0, None, &Facets::default())?;
+        assert!(
+            hits.cards.iter().any(|c| c.id == comp_doc),
+            "composite query failed: {q}"
+        );
+    }
+
+    let q_hits = k.scoped_search("\"审批周期七天\"", 0, None, &Facets::default())?;
+    assert_eq!(q_hits.cards[0].id, quote_doc);
+    Ok(())
+}
+
+#[test]
+fn verbose_query_keeps_tail_error_code_and_long_token_suffix() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let tail_doc = publish(&mut k, "故障手册", "运维".into(), "遇 ERR_TAIL_9876 重启连接池".into())?;
+    let long_id = format!("{}SUFFIX42", "a".repeat(120));
+    let long_doc = publish(&mut k, "构建日志", "运维".into(), format!("产物校验值 {long_id}"))?;
+
+    let mut verbose = String::new();
+    for i in 0..60 {
+        verbose.push_str(&format!("info_line_{i} "));
+    }
+    verbose.push_str("ERR_TAIL_9876");
+    let hits = k.scoped_search(&verbose, 0, None, &Facets::default())?;
+    assert!(hits.cards.iter().any(|c| c.id == tail_doc));
+
+    let long_hits = k.scoped_search(&long_id, 0, None, &Facets::default())?;
+    assert!(long_hits.cards.iter().any(|c| c.id == long_doc));
+    Ok(())
+}
+
+#[test]
+fn cross_chunk_coverage_boosts_multi_chunk_doc() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut k = Knowledge::open(tmp.path())?;
+    let split_doc = publish(
+        &mut k,
+        "综合手册",
+        "研发".into(),
+        format!("ALPHA_TERM 说明。{}BETA_TERM 说明。", "填充文字。".repeat(140)),
+    )?;
+    let single_doc = publish(
+        &mut k,
+        "单项手册",
+        "研发".into(),
+        "ALPHA_TERM 单项说明。".into(),
+    )?;
+    let res = k.scoped_search("ALPHA_TERM BETA_TERM", 0, None, &Facets::default())?;
+    assert_eq!(res.cards[0].id, split_doc);
+    assert!(res.cards.iter().any(|c| c.id == single_doc));
+    Ok(())
+}

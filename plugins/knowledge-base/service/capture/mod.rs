@@ -344,6 +344,16 @@ impl Studio {
                 card
             })
             .collect();
+        let mut notice = notice;
+        if self.scan.skipped > 0 {
+            let detail = self.scan.skip_reasons.summary();
+            if !detail.is_empty() {
+                if !notice.is_empty() {
+                    notice.push_str(" · ");
+                }
+                notice.push_str(&format!("已跳过 {} 项（{detail}）", self.scan.skipped));
+            }
+        }
         Ok(Update::Capture(Box::new(View{
             installed:shell::installed(&self.profile),registered:tray::keys_match(&p),prefs:p,
             home:self.home.to_string_lossy().into(),custom:self.home!=self.root,
@@ -480,6 +490,7 @@ impl Studio {
             "本地文件"
         }
         .to_owned();
+        let mut vision_prefix_len = 0usize;
         if let Some(binding) = vision {
             ensure!(img, "仅支持图像");
             allow_image(
@@ -507,7 +518,15 @@ impl Studio {
             )?;
             let description = self.ai.describe_document(binding, png.get_ref())?;
             e.check()?;
-            body = format!("{body}\n\n## 图片说明（AI 生成，请复核）\n{description}");
+            if body_is_empty {
+                body = format!("{body}\n\n## 图片说明（AI 生成，请复核）\n{description}");
+            } else {
+                // Place AI description before OCR original text so raw_start marks the trusted suffix.
+                let prefix = format!("## 图片说明（AI 生成，请复核）\n{description}\n\n")
+                    .replace("\r\n", "\n");
+                vision_prefix_len = prefix.len();
+                body = format!("{prefix}{body}");
+            }
         }
 
         ensure!(
@@ -547,6 +566,20 @@ impl Studio {
         let mut info = dj_knowledge::RevisionInfo::default();
         if reference_only {
             info.source_kind = "link".into()
+        } else if vision_prefix_len > 0 {
+            info.source_kind = "mixed".into();
+            info.raw_start = vision_prefix_len;
+            if recipe == Recipe::Document {
+                info.segments = parsed
+                    .segments
+                    .into_iter()
+                    .map(|mut s| {
+                        s.range.start += vision_prefix_len;
+                        s.range.end += vision_prefix_len;
+                        s
+                    })
+                    .collect();
+            }
         } else if vision.is_some() {
             info.source_kind = "generated".into()
         } else if recipe == Recipe::Document {
@@ -727,11 +760,19 @@ impl Studio {
             )?;
             Ok(())
         })();
-        receipt.status.push_str(if result.is_ok() {
-            " · AI 已归类并生成摘要，待复核"
-        } else {
-            " · 未能归类，原文保留待审"
-        });
+        let classify_note = match &result {
+            Ok(()) => " · AI 已归类并生成摘要，待复核".to_owned(),
+            Err(e) => {
+                let reason: String = e
+                    .to_string()
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(100)
+                    .collect();
+                format!(" · 未能归类（{}），原文保留待审", reason.trim())
+            }
+        };
+        receipt.status.push_str(&classify_note);
         // Accept creates exactly one revision. Never bind undo to a later user edit.
         let updated = database(&self.home).and_then(|db| {
             Ok(db.execute(
@@ -1039,9 +1080,15 @@ impl Studio {
                 let hash = hex::encode(Sha256::digest(&bytes));
                 let mut body = match ocr_image(&bytes) {
                     Ok(text) => text,
-                    Err(_) => {
+                    Err(e) => {
                         decode_image(&bytes)?;
-                        "截图（未识别文字，请手动补充）".into()
+                        let reason: String = e
+                            .to_string()
+                            .chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .take(100)
+                            .collect();
+                        format!("截图（未识别文字：{}，请手动补充）", reason.trim())
                     }
                 };
                 body.push_str(&format!("\n\n本地附件 assets/{hash}.png"));

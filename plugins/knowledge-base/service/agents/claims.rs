@@ -12,7 +12,7 @@ pub(super) fn normalized(t: &str) -> String {
 fn hypothetical(t: &str) -> bool {
     rx!(r"(?i)[?？吗么呢]$|\b(if|maybe|could|might|suggest|consider|should we|can you|whether|suppose|propose|for example)\b|可能|如果|假设|比如|例如|是否|建议|可以考虑|待确认").is_match(t)
 }
-fn decision(text: &str) -> Option<(String, String)> {
+pub(super) fn decision(text: &str) -> Option<(String, String)> {
     let t=rx!(r"(?i)^(?:(?:更正|修正|纠正|更新|最终决定|明确决定|correction|update|decision)\s*[:：，,]\s*)?(?:(?:我们|我)?确认\s*[:：，,]?\s*)?").replace(text.trim(),"");
     let t = t.trim_end_matches(['。', '.', '！', '!']);
     if hypothetical(t)
@@ -31,13 +31,28 @@ fn decision(text: &str) -> Option<(String, String)> {
     {
         return Some((normalized(&m[2]), normalized(&m[1])));
     }
-    if let Some(m)=rx!(r"(?i)^(?:请|需要|必须|务必|please|must|need to)\s*(支持|增加|新增|实现|提供|启用|添加|禁用|移除|保留|support|add|enable|disable|remove|keep)\s*([^，,；;]{2,120})$").captures(t){
-        let action=if matches!(&m[1].to_ascii_lowercase()[..],"禁用"|"移除"|"disable"|"remove"){"停用"}else{"启用"};
+    if let Some(m) = rx!(r"(?i)^(?:禁止|不允许|不得|严禁)\s*([^，,；;]{2,100})$").captures(t) {
+        return Some((normalized(&m[1]), "禁止".into()));
+    }
+    if let Some(m) = rx!(r"(?i)^(?:允许|仅允许|可以|必须|务必)\s*([^，,；;]{2,100})$").captures(t)
+    {
+        return Some((normalized(&m[1]), "允许".into()));
+    }
+    // Distinguish permanent decisions from one-off task requests ("请增加..." / "please add...").
+    if let Some(m)=rx!(r"(?i)^(?:需要|必须|务必|决定|must|need to)\s*(支持|增加|新增|实现|提供|启用|添加|禁用|停用|移除|保留|support|add|enable|disable|remove|keep)\s*([^，,；;]{2,120})$").captures(t){
+        let action=if matches!(&m[1].to_ascii_lowercase()[..],"禁用"|"停用"|"移除"|"disable"|"remove"){"禁止"}else{"允许"};
         return Some((normalized(&m[2]),action.into()))
     }
-    if rx!(r"^(决定(使用|采用|启用|停用|保留)|必须|禁止|仅允许)[^，,；;]{1,100}$").is_match(t)
+    if let Some(m) = rx!(r"^(?:决定(?:使用|采用|启用|停用|保留)|禁用|停用|启用)\s*([^，,；;]{2,100})$")
+        .captures(t)
     {
-        return Some((normalized(t), normalized(t)));
+        let action = if t.starts_with("决定停用") || t.starts_with("禁用") || t.starts_with("停用")
+        {
+            "禁止"
+        } else {
+            "允许"
+        };
+        return Some((normalized(&m[1]), action.into()));
     }
     None
 }
@@ -75,7 +90,7 @@ fn counter<'a>(c: &Claim, m: &'a Material) -> Option<&'a Evidence> {
     let proof = c.evidence.first()?;
     let start = m.evidence.iter().position(|e| e.id == proof.id)?;
     if c.kind == "fact"
-        && rx!(r"(?i)\b([1-9]\d*\s+(tests?\s+)?passed|pass(ed)?\s*:?\s*[1-9]\d*)\b")
+        && rx!(r"(?i)\b([1-9]\d*\s+(tests?\s+)?passed|pass(ed)?\s*:?\s*[1-9]\d*)\b|(?:通过\s*[1-9]\d*\s*(?:项|个|条)|[1-9]\d*\s*(?:项|个|条)(?:测试|用例)?通过|测试(?:全部)?通过)")
             .is_match(&c.text)
     {
         return m.evidence[start..]
@@ -138,7 +153,8 @@ pub(super) fn local(m: &Material, start: usize) -> Vec<Claim> {
                 }
             }
             "tool"
-                if rx!(r"(?i)\b(passed|failed|skipped|pass|fail)\b").is_match(&event.text)
+                if rx!(r"(?i)\b(passed|failed|skipped|pass|fail)\b|通过\s*\d+\s*(?:项|个|条)|\d+\s*(?:项|个|条)(?:测试|用例)?(?:通过|失败|跳过)|测试(?:全部)?(?:通过|失败)")
+                    .is_match(&event.text)
                     && !m.failed.contains(&event.id) =>
             {
                 claims.push(candidate("fact", &event.text, vec![event.clone()]))
@@ -213,9 +229,11 @@ pub(super) fn numbers_supported(c: &Claim) -> bool {
     re.find_iter(&c.text.nfkc().collect::<String>())
         .all(|s| numbers.contains(s.as_str()))
 }
+const MAX_SELECTED_SENTENCES: usize = 80;
+const MAX_SELECTED_CHARS: usize = 30_000;
 fn best(sentence: &str, user: bool) -> usize {
-    if sentence.chars().count()>260 || !privacy::safe_generated(sentence,260) ||
-        rx!(r"(?i)^(?:好|收到|继续|谢谢|可以|开始|完成|ok|thanks|yes|no)[\s\p{P}]*$|^(我先|我会先|接下来我|正在检查|let me|running|checking)|(?:保存|写入|放在).{0,40}(?:目录|文件夹|[\\/])").is_match(sentence){return 0}
+    if sentence.chars().count()>260 || !privacy::safe_excerpt(sentence,260) ||
+        rx!(r"(?i)^(?:好|收到|继续|谢谢|可以|开始|完成|ok|thanks|yes|no)[\s\p{P}]*$|^(我先|我会先|接下来我|正在检查|let me|running|checking)").is_match(sentence){return 0}
     let mut score = usize::from(sentence.chars().count() >= 9);
     if rx!(r"(?i)决定|确认|改为|更正|采用|优先|保留|上限|下限|设为|调整为|执行|流程|禁止|必须|无需|需要|应当|\b(must|shall|requirement|limit|agree|accept)\b").is_match(sentence){score+=if user{5}else{3}}
     if rx!(r"(?i)方案|实现|原因|风险|约束|结果|修复|完成|拆分|批量|分页|保存|验证|接口|调用链|异常|部署|恢复|迁移|\b(design|proposal|implement|fix|batch|validation|deploy)\b").is_match(sentence){score+=if user{2}else{4}}
@@ -224,7 +242,7 @@ fn best(sentence: &str, user: bool) -> usize {
     }
     score
 }
-fn selected(m: &Material, first: usize) -> Vec<(usize, Evidence)> {
+pub(super) fn selected(m: &Material, first: usize) -> Vec<(usize, Evidence)> {
     let mut ranked = vec![];
     let mut result = vec![];
     for (i, e) in m.evidence.iter().enumerate() {
@@ -236,41 +254,46 @@ fn selected(m: &Material, first: usize) -> Vec<(usize, Evidence)> {
             continue;
         }
         let user = e.role == "user";
-        let Some((rank, s)) = sentences(&e.text)
-            .map(|s| (best(s, user), s))
-            .filter(|(rank, _)| *rank > 0)
-            .max_by_key(|(rank, _)| *rank)
-        else {
-            continue;
-        };
-        let correction = user && rx!(r"更正|纠正|撤回|撤销|作废|改为|改成").is_match(s);
-        ranked.push((
-            i >= first,
-            correction,
-            rank,
-            i,
-            Evidence {
-                text: s.into(),
-                ..e.clone()
-            },
-        ));
+        // Allow multiple high-signal sentences per message up to the chunked budget.
+        let mut candidates: Vec<_> = sentences(&e.text)
+            .enumerate()
+            .map(|(s_idx, s)| (best(s, user), s_idx, s))
+            .filter(|(rank, _, _)| *rank > 0)
+            .collect();
+        candidates.sort_by_key(|(rank, s_idx, _)| std::cmp::Reverse((*rank, *s_idx)));
+        for (rank, s_idx, s) in candidates.into_iter().take(6) {
+            let correction = user && rx!(r"更正|纠正|撤回|撤销|作废|改为|改成").is_match(s);
+            ranked.push((
+                i >= first,
+                correction,
+                rank,
+                i,
+                s_idx,
+                Evidence {
+                    text: s.into(),
+                    ..e.clone()
+                },
+            ));
+        }
     }
-    ranked.sort_by_key(|(fresh, correction, rank, i, _)| {
-        std::cmp::Reverse((*fresh, *correction, *rank, *i))
+    ranked.sort_by_key(|(fresh, correction, rank, i, s_idx, _)| {
+        std::cmp::Reverse((*fresh, *correction, *rank, *i, *s_idx))
     });
     if ranked.len() > 1
         && ranked.len() == m.evidence.len()
         && ranked
             .iter()
-            .all(|(_, _, _, i, e)| e.text == m.evidence[*i].text)
+            .all(|(_, _, _, i, _, e)| e.text == m.evidence[*i].text)
     {
         ranked.pop();
     }
     let mut length = 0;
     let mut seen = HashSet::new();
-    for (_, _, _, i, e) in ranked {
+    for (_, _, _, i, _, e) in ranked {
         let len = e.text.chars().count();
-        if seen.len() >= 12 || length + len > 2400 || !seen.insert((e.role.clone(), e.text.clone()))
+        if seen.len() >= MAX_SELECTED_SENTENCES
+            || length + len > MAX_SELECTED_CHARS
+            || !seen.insert((e.role.clone(), e.text.clone()))
         {
             continue;
         }
@@ -298,13 +321,30 @@ fn response(s: &str, key: &str) -> Result<Vec<Value>> {
         .cloned()
         .context("模型未返回有效的逐条证据 JSON")
 }
-fn approved_draft(item: &Value, mut evidence: Vec<Evidence>) -> Option<Claim> {
+pub(super) fn approved_draft(item: &Value, mut evidence: Vec<Evidence>) -> Option<Claim> {
     let text = item["text"].as_str()?.trim();
     let kind = item["kind"].as_str()?;
-    if evidence.is_empty()||evidence.len()>8 || !privacy::safe_generated(text,360)||hypothetical(text)
-        ||rx!(r"(?i)已(?:经)?(?:修复|部署|发布|上线|解决|实施|实现|落地|验证通过)|测试(?:全部)?通过|tests? passed|successfully (deployed|fixed)|^(?:请)?(?:撤回|撤销|作废|取消决定)").is_match(text){return None}
+    if evidence.is_empty()
+        || evidence.len() > 8
+        || !privacy::safe_generated(text, 360)
+        || hypothetical(text)
+        || rx!(r"^(?:请)?(?:撤回|撤销|作废|取消决定)").is_match(text)
+    {
+        return None;
+    }
     if !matches!(kind, "decision" | "proposal" | "experience") {
         return None;
+    }
+    // Gate past-tense implementation/verification claims on actual user/tool evidence
+    // rather than unconditionally banning phrasing like "已修复"/"测试通过".
+    let claims_done = rx!(r"(?i)已(?:经)?(?:修复|部署|发布|上线|解决|实施|实现|落地|验证通过)|测试(?:全部)?通过|tests? passed|successfully (deployed|fixed)").is_match(text);
+    if claims_done {
+        let confirmed = evidence
+            .iter()
+            .any(|e| (e.role == "user" || e.role == "tool") && !hypothetical(&e.text));
+        if !confirmed && kind != "proposal" {
+            return None;
+        }
     }
     if kind != "proposal" {
         let primary = evidence

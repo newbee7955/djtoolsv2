@@ -85,17 +85,130 @@ pub(super) fn preview(db: &Connection, c: &Card) -> Result<Option<EvidenceHit>> 
     }))
 }
 
-fn clip(text: &str, terms: &BTreeSet<String>) -> (usize, usize) {
+pub const DEFAULT_EXCERPT_CHARS: usize = 300;
+pub const EXACT_TICKET_EXCERPT_CHARS: usize = 1600;
+pub const DEFAULT_EXCERPT_BUDGET: usize = 12600;
+
+fn is_sentence_boundary(ch: char) -> bool {
+    matches!(ch, '。' | '！' | '？' | '\n' | '；')
+}
+
+fn is_clause_boundary(ch: char) -> bool {
+    is_sentence_boundary(ch) || matches!(ch, '，' | '、' | ';' | ',' | '.' | '!' | '?')
+}
+
+/// Find the densest match cluster inside `text` and snap the window to sentence/clause boundaries.
+pub(super) fn clip_passage(text: &str, terms: &BTreeSet<String>, max_chars: usize) -> (usize, usize) {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        let lo = text.len() - text.trim_start().len();
+        return (lo, lo + text.trim().len());
+    }
     let lower = text.to_lowercase();
-    let center = terms
-        .iter()
-        .filter_map(|s| lower.find(s))
-        .min()
-        .map_or(0, |i| lower[..i].chars().count());
-    let start = byte_at(text, center.saturating_sub(90));
-    let raw = &text[start..start + byte_at(&text[start..], 300)];
-    let lo = start + raw.len() - raw.trim_start().len();
-    (lo, lo + raw.trim().len())
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (tid, term) in terms.iter().enumerate() {
+        if term.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(term.as_str()) {
+            let byte_pos = from + rel;
+            let char_pos = lower[..byte_pos].chars().count();
+            hits.push((char_pos, tid));
+            let step = term.len().max(1);
+            from = byte_pos + step;
+            if hits.len() >= 256 {
+                break;
+            }
+        }
+    }
+    hits.sort_unstable_by_key(|&(pos, _)| pos);
+    let cluster_width = (max_chars * 2 / 3).max(60);
+    let (cluster_start, cluster_end) = if hits.is_empty() {
+        (0, 0)
+    } else {
+        let mut best_score = (0usize, 0usize, usize::MAX);
+        let mut best_span = (hits[0].0, hits[0].0);
+        let mut right = 0usize;
+        for left in 0..hits.len() {
+            if right < left {
+                right = left;
+            }
+            while right < hits.len() && hits[right].0 - hits[left].0 <= cluster_width {
+                right += 1;
+            }
+            let distinct = hits[left..right]
+                .iter()
+                .map(|&(_, tid)| tid)
+                .collect::<BTreeSet<_>>()
+                .len();
+            let count = right - left;
+            let start_pos = hits[left].0;
+            let score = (distinct, count, usize::MAX - start_pos);
+            if score > best_score {
+                best_score = score;
+                best_span = (start_pos, hits[right - 1].0);
+            }
+        }
+        best_span
+    };
+    let mid = (cluster_start + cluster_end) / 2;
+    let mut start_char = mid.saturating_sub(max_chars / 2);
+    if start_char + max_chars > total_chars {
+        start_char = total_chars.saturating_sub(max_chars);
+    }
+    let mut end_char = (start_char + max_chars).min(total_chars);
+    let char_starts: Vec<(usize, char)> = text.char_indices().collect();
+    // Snap start_char forward/backward to a sentence boundary when close and not cutting off the cluster.
+    if start_char > 0 {
+        let look_lo = start_char.saturating_sub(40);
+        let look_hi = (start_char + 40).min(cluster_start);
+        let snapped = (look_lo..look_hi)
+            .rev()
+            .find(|&idx| is_sentence_boundary(char_starts[idx].1))
+            .map(|idx| idx + 1)
+            .or_else(|| {
+                (look_lo..look_hi)
+                    .rev()
+                    .find(|&idx| is_clause_boundary(char_starts[idx].1))
+                    .map(|idx| idx + 1)
+            });
+        if let Some(s) = snapped {
+            if s < end_char && s <= cluster_start {
+                start_char = s;
+                end_char = (start_char + max_chars).min(total_chars);
+            }
+        }
+    }
+    // Snap end_char to a sentence/clause boundary inside the budget (never truncating before cluster_end).
+    if end_char < total_chars {
+        let min_end = (cluster_end + 12).min(end_char).max(start_char + 1);
+        let snapped = (min_end..end_char)
+            .rev()
+            .find(|&idx| is_sentence_boundary(char_starts[idx].1))
+            .map(|idx| idx + 1)
+            .or_else(|| {
+                (min_end..end_char)
+                    .rev()
+                    .find(|&idx| is_clause_boundary(char_starts[idx].1))
+                    .map(|idx| idx + 1)
+            });
+        if let Some(e) = snapped {
+            if e > start_char {
+                end_char = e;
+            }
+        }
+    }
+    let start_byte = byte_at(text, start_char);
+    let end_byte = byte_at(text, end_char);
+    let raw = &text[start_byte..end_byte];
+    let lo = start_byte + raw.len() - raw.trim_start().len();
+    let trimmed_len = raw.trim().len();
+    (lo, lo + trimmed_len)
+}
+
+fn clip(text: &str, terms: &BTreeSet<String>) -> (usize, usize) {
+    clip_passage(text, terms, DEFAULT_EXCERPT_CHARS)
 }
 
 fn legacy_range(body: &str, passage: &str) -> Option<(usize, usize)> {
@@ -169,14 +282,8 @@ pub fn select(
         });
     };
     if let Some(start) = raw {
-        if exact {
-            add(
-                start,
-                start + byte_at(&c.body[start..], 300),
-                "工单原文",
-                false,
-            )
-        }
+        // For exact Jira matches, prefer term/heading/passage matches extracted
+        // from inside the ticket before falling back to the (expanded) ticket head.
         for (i, p) in h.passages.iter().enumerate() {
             if i == 0 {
                 fallback = search::excerpt(&p.text, terms)
@@ -195,12 +302,22 @@ pub fn select(
                 unavailable = "多处匹配或位置失效"
             }
         }
+        if exact {
+            let head_budget = if h.passages.is_empty() {
+                EXACT_TICKET_EXCERPT_CHARS
+            } else {
+                400
+            };
+            let tail = &c.body[start..];
+            let hi = start + byte_at(tail, head_budget);
+            add(start, hi, "工单原文", false);
+        }
         for n in h.starts {
             let lo = byte_at(&c.body, n);
             if lo < start {
                 continue;
             }
-            add(lo, lo + byte_at(&c.body[lo..], 300), "语义", true)
+            add(lo, lo + byte_at(&c.body[lo..], DEFAULT_EXCERPT_CHARS), "语义", true)
         }
     }
     let Some(mut first) = choices.first().cloned() else {
@@ -250,7 +367,22 @@ pub fn verify(
         .ok_or_else(|| anyhow::anyhow!("这条依据已失效，请重新检索"))
 }
 
+pub(super) fn unavailable_reason(hits: &[EvidenceHit]) -> Option<String> {
+    let mut reasons = BTreeSet::new();
+    for h in hits {
+        if h.hi <= h.lo && !h.label.trim().is_empty() {
+            reasons.insert(h.label.trim().to_owned());
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.into_iter().collect::<Vec<_>>().join("；"))
+    }
+}
+
 pub type Sources = (Vec<Citation>, Vec<(usize, usize)>);
+#[allow(dead_code)]
 pub fn excerpts(
     db: &Connection,
     items: &[(i64, i64)],
@@ -260,19 +392,49 @@ pub fn excerpts(
     limit: usize,
     strict: bool,
 ) -> Result<Sources> {
+    Ok(excerpts_with_options(
+        db,
+        items,
+        hits,
+        scope,
+        browse,
+        limit,
+        strict,
+        DEFAULT_EXCERPT_CHARS,
+        DEFAULT_EXCERPT_BUDGET,
+    )?
+    .0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn excerpts_with_options(
+    db: &Connection,
+    items: &[(i64, i64)],
+    hits: &[EvidenceHit],
+    scope: &Facets,
+    browse: bool,
+    limit: usize,
+    strict: bool,
+    max_chars: usize,
+    total_budget: usize,
+) -> Result<(Sources, usize)> {
     let mut refs = vec![];
     let mut positions = vec![];
-    let mut remaining = 12600;
+    let mut remaining = total_budget;
+    let mut omitted = 0usize;
     for i in 0..2 {
         for &(id, version) in items {
-            if refs.len() == limit || remaining == 0 {
-                return Ok((refs, positions));
-            }
             let hit = hits
                 .iter()
                 .filter(|h| h.id == id && h.version == version && h.hi > h.lo)
                 .nth(i);
             if i == 1 && hit.is_none() {
+                continue;
+            }
+            if refs.len() == limit || remaining == 0 {
+                if hit.is_some() || (browse && i == 0) {
+                    omitted += 1;
+                }
                 continue;
             }
             let c = store::eligible_card(db, id, version, true)?;
@@ -281,10 +443,14 @@ pub fn excerpts(
                 ensure!(!strict, "没有可核对的原文");
                 continue;
             };
-            let (lo, hi) = if let Some(h) = hit {
-                (h.lo, h.hi)
+            let (lo, hi, is_exact_ticket) = if let Some(h) = hit {
+                (h.lo, h.hi, h.label == "工单原文")
             } else if browse && i == 0 {
-                (start, start + byte_at(&c.body[start..], 300))
+                (
+                    start,
+                    start + byte_at(&c.body[start..], max_chars.max(DEFAULT_EXCERPT_CHARS)),
+                    false,
+                )
             } else {
                 ensure!(!strict, "没有可核对的原文");
                 continue;
@@ -293,14 +459,21 @@ pub fn excerpts(
                 .body
                 .get(lo..hi)
                 .ok_or_else(|| anyhow::anyhow!("原文位置无效"))?;
+            let allowed_chars = if is_exact_ticket {
+                max_chars.max(EXACT_TICKET_EXCERPT_CHARS)
+            } else {
+                max_chars.max(DEFAULT_EXCERPT_CHARS)
+            };
+            let char_len = text.chars().count();
             ensure!(
-                lo >= start && !text.trim().is_empty() && text.chars().count() <= 300,
+                lo >= start && !text.trim().is_empty() && char_len <= allowed_chars,
                 "没有可核对的原文"
             );
-            if text.chars().count() > remaining {
+            if char_len > remaining {
+                omitted += 1;
                 continue;
             }
-            remaining -= text.chars().count();
+            remaining -= char_len;
             refs.push(Citation {
                 id,
                 version,
@@ -310,5 +483,5 @@ pub fn excerpts(
             positions.push((lo, hi));
         }
     }
-    Ok((refs, positions))
+    Ok(((refs, positions), omitted))
 }

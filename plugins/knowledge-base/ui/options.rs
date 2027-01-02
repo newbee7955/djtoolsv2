@@ -103,7 +103,14 @@ impl Desktop {
                                     usize::from(opts.semantic),
                                     move |s, i, _, cx| {
                                         if i == 1 && (s.desk.count == 0 || !ready) {
-                                            s.alert("请先配置向量模型并重建索引", cx);
+                                            s.alert(
+                                                if s.desk.count == 0 && ready {
+                                                    "请先建立向量索引后再启用混合检索"
+                                                } else {
+                                                    "请先在应用设置中配置向量模型并建立向量索引"
+                                                },
+                                                cx,
+                                            );
                                         } else {
                                             s.set_options(
                                                 Options {
@@ -127,8 +134,12 @@ impl Desktop {
                                 btn(
                                     cx,
                                     "reindex",
-                                    "恢复并重建索引",
-                                    false,
+                                    if d.count == 0 {
+                                        "建立向量索引"
+                                    } else {
+                                        "恢复并重建索引"
+                                    },
+                                    d.count == 0,
                                     move |s, _, cx| {
                                         if !ready {
                                             s.alert(
@@ -139,8 +150,15 @@ impl Desktop {
                                         }
                                         let target = s.vector_label();
                                         let key = s.desk.ai.embedding_id();
+                                        let first = s.desk.count == 0;
                                         let msg = if s.vector_remote() {
-                                            format!("恢复全文并重建向量时将分批发送所有可检索资料的标题及正文片段，可能涵盖全文。确认信任此服务并继续？\n\n{target}")
+                                            if first {
+                                                format!("建立向量索引将分批发送所有可检索资料的标题及正文片段，可能涵盖全文。确认信任此服务并继续？\n\n{target}")
+                                            } else {
+                                                format!("恢复全文并重建向量时将分批发送所有可检索资料的标题及正文片段，可能涵盖全文。确认信任此服务并继续？\n\n{target}")
+                                            }
+                                        } else if first {
+                                            format!("使用 {target} 在本机建立向量索引？较大的知识库可能需要几分钟。")
                                         } else {
                                             format!("使用 {target} 在本机恢复并重建全文和向量索引？较大的知识库可能需要几分钟。")
                                         };

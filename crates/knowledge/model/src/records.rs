@@ -42,21 +42,28 @@ fn source_type(c: &Card) -> &str {
     if source == "本地文件" {
         return "file";
     }
-    if source == "MCP" || c.category == "AI 工具" || c.tags.iter().any(|s| s == "来源:MCP") {
+    if source == "MCP" {
         return "mcp";
     }
-    if source == "截图"
-        || c.tags.iter().any(|s| s == "来源:截图")
-        || (c.category == "快速收录" && c.title.starts_with("截图 "))
-    {
+    if source == "截图" {
         return "screenshot";
     }
-    if source == "剪贴板" || c.category == "快速收录" || c.tags.iter().any(|s| s == "来源:剪贴板")
-    {
+    if source == "剪贴板" {
         return "clipboard";
     }
     if source == "手动收录" {
         return "manual";
+    }
+    if c.tags.iter().any(|s| s == "来源:MCP") || c.category == "AI 工具" {
+        return "mcp";
+    }
+    if c.tags.iter().any(|s| s == "来源:截图")
+        || (c.category == "快速收录" && c.title.starts_with("截图 "))
+    {
+        return "screenshot";
+    }
+    if c.tags.iter().any(|s| s == "来源:剪贴板") || c.category == "快速收录" {
+        return "clipboard";
     }
     source
 }
@@ -86,8 +93,12 @@ impl Facets {
             name => name,
         };
         let (space, category) = full.split_once('/').unwrap_or((full, ""));
+        let want_space = match self.space.trim() {
+            "未分类" => "收件箱",
+            s => s,
+        };
         let prefix = self.category.trim().trim_matches('/');
-        if !self.space.is_empty() && self.space != space {
+        if !want_space.is_empty() && want_space != space {
             return false;
         }
         if !prefix.is_empty()
@@ -103,9 +114,12 @@ impl Facets {
             return false;
         }
         if self.tags.iter().any(|tag| {
-            !c.tags
-                .iter()
-                .any(|s| s.to_lowercase() == tag.to_lowercase())
+            let want = tag.trim().to_lowercase();
+            !want.is_empty()
+                && !c
+                    .tags
+                    .iter()
+                    .any(|s| s.trim().to_lowercase() == want)
         }) {
             return false;
         }
@@ -186,13 +200,10 @@ impl Facets {
             return true;
         }
         let at = if agent {
-            let Some(at) = tagged("发生时间:")
+            tagged("发生时间:")
                 .and_then(|t| t.parse::<i64>().ok())
                 .filter(|t| *t > 0)
-            else {
-                return false;
-            };
-            at
+                .unwrap_or(c.updated_at)
         } else {
             c.updated_at
         };

@@ -293,3 +293,171 @@ fn assisted_followup_checks_prefix_and_retires_with_original_evidence() -> Resul
         .is_err());
     Ok(())
 }
+
+#[test]
+fn assisted_followup_strips_fences_respects_scope_and_keeps_lock_free() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("knowledge.sqlite3");
+    let mut kb = Knowledge::open(dir.path())?;
+    let id = kb
+        .handle(Op::Capture(Draft {
+            title: "projectmint".into(),
+            category: "研发".into(),
+            body: "projectmint 发布日期是周五".into(),
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap()
+        .id;
+    kb.handle(Op::Change {
+        id,
+        action: Action::Publish,
+    })?;
+    let other_id = kb
+        .handle(Op::Capture(Draft {
+            title: "projectmint 财务版".into(),
+            category: "财务".into(),
+            body: "projectmint 财务日期是周六".into(),
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap()
+        .id;
+    kb.handle(Op::Change {
+        id: other_id,
+        action: Action::Publish,
+    })?;
+    let scope = dj_knowledge_model::records::Facets {
+        space: "研发".into(),
+        ..Default::default()
+    };
+    let chat = kb
+        .scoped_dialog(None, "projectmint", None, &scope, None)?
+        .chat
+        .unwrap()
+        .id;
+    let mut calls = 0;
+    let view = kb.assisted_followup_scoped(chat, "它哪天发布", "fence-test", None, &scope, |prompt| {
+        let other = rusqlite::Connection::open(&db_path)?;
+        other.busy_timeout(std::time::Duration::from_millis(0))?;
+        other.execute("INSERT INTO events(id,version,label) VALUES(?1,1,'并发')", [id])?;
+        calls += 1;
+        if calls == 1 {
+            Ok("```json\n{\"query\":\"projectmint\",\"summary\":\"\"}\n```".into())
+        } else {
+            assert!(prompt.contains("周五") && !prompt.contains("周六"));
+            Ok("周五 [1]".into())
+        }
+    })?;
+    assert_eq!(calls, 2);
+    assert!(view.notice.contains("projectmint"));
+    Ok(())
+}
+
+#[test]
+fn private_answer_validates_citations_checks_raw_start_and_ranks_titles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("knowledge.sqlite3");
+    let mut kb = Knowledge::open(dir.path())?;
+    let mixed = "AI生成摘要 PRIVATEAI99\n\n";
+    let raw = "真实私密正文 PRIVATERAW77";
+    let _mixed_id = kb
+        .capture_with_info(
+            Draft {
+                title: "混合私密".into(),
+                body: format!("{mixed}{raw}"),
+                private: true,
+                ..Default::default()
+            },
+            RevisionInfo {
+                source_kind: "mixed".into(),
+                raw_start: mixed.len(),
+                ..Default::default()
+            },
+        )?
+        .selected
+        .unwrap()
+        .id;
+    let low_id = kb
+        .handle(Op::Capture(Draft {
+            title: "杂项记录".into(),
+            body: "这里偶尔提到 rankkey".into(),
+            private: true,
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap()
+        .id;
+    let high_id = kb
+        .handle(Op::Capture(Draft {
+            title: "rankkey 核心".into(),
+            body: "核心正文包含 rankkey".into(),
+            private: true,
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap()
+        .id;
+    // AI prefix must never be returned as private evidence.
+    let no_ai = kb.private_answer("PRIVATEAI99", &Default::default(), None)?;
+    assert!(no_ai.chat.unwrap().turns[0].citations.is_empty());
+
+    // Invalid [9] must be replaced by validate_numbers; model runs without write lock.
+    let bad = kb.private_answer(
+        "rankkey",
+        &Default::default(),
+        Some(Box::new(|prompt| {
+            let other = rusqlite::Connection::open(&db_path)?;
+            other.busy_timeout(std::time::Duration::from_millis(0))?;
+            other.execute("INSERT INTO events(id,version,label) VALUES(?1,1,'并发')", [high_id])?;
+            assert!(prompt.contains("[系统指令]") && prompt.contains("<!--CONFLICT:"));
+            Ok("瞎编 [9]".into())
+        })),
+    )?;
+    let t = &bad.chat.unwrap().turns[0];
+    assert!(t.visible_answer().contains("引用编号无效"));
+    assert_eq!(t.citations[0].id, high_id);
+    assert_eq!(t.citations[1].id, low_id);
+    Ok(())
+}
+
+#[test]
+fn pause_index_excludes_paused_archived_trashed_and_sensitive_entries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    let make = |k: &mut Knowledge, title: &str, body: &str| -> Result<i64> {
+        let id = k
+            .handle(Op::Capture(Draft {
+                title: title.into(),
+                body: body.into(),
+                ..Default::default()
+            }))?
+            .selected
+            .unwrap()
+            .id;
+        k.handle(Op::Change {
+            id,
+            action: Action::Publish,
+        })?;
+        Ok(id)
+    };
+    let paused_id = make(&mut kb, "暂停", "idxcheck paused")?;
+    let archived_id = make(&mut kb, "归档", "idxcheck archived")?;
+    let trashed_id = make(&mut kb, "删除", "idxcheck trashed")?;
+    let active_id = make(&mut kb, "正常", "idxcheck active")?;
+    kb.handle(Op::Change { id: paused_id, action: Action::Pause })?;
+    kb.handle(Op::Change { id: archived_id, action: Action::Archive })?;
+    kb.handle(Op::Change { id: trashed_id, action: Action::Trash })?;
+    // Simulate a legacy DB row with stale sensitive=0 and secret in title.
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    let secret_id = make(&mut kb, "正常标题", "idxcheck secret")?;
+    db.execute(
+        "UPDATE revisions SET title='password=supersecretvalue123', sensitive=0 WHERE id=?",
+        [secret_id],
+    )?;
+    assert_eq!(kb.pause_index(false)?, 1);
+    let hits = kb.scoped_search("idxcheck", 0, None, &Default::default())?;
+    assert_eq!(hits.total, 1);
+    assert_eq!(hits.cards[0].id, active_id);
+    Ok(())
+}

@@ -119,19 +119,93 @@ impl Knowledge {
         model: impl FnOnce(&str) -> Result<String>,
     ) -> Result<View> {
         prepare(&self.db)?;
+        // Phase 1: short read snapshot; release DB lock before invoking remote model.
+        let prepared = {
+            let tx = self.db.transaction()?;
+            ensure!(
+                matches!(selected.len(), 1 | 2),
+                "归类选一篇，关系判断选两篇"
+            );
+            checked(&tx, &selected)?;
+            let p = assist::prepare_suggest(&tx, &selected)?;
+            tx.commit()?;
+            p
+        };
+        // Phase 2: invoke model outside any SQLite transaction.
+        let raw = model(&prepared.prompt)?;
+        let result = assist::finish_suggest(&prepared, &raw)?;
+        // Phase 3: short IMMEDIATE tx re-verifying revision heads/digests/privacy before returning view.
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(
-            matches!(selected.len(), 1 | 2),
-            "归类选一篇，关系判断选两篇"
-        );
         checked(&tx, &selected)?;
+        assist::verify_prepared(&tx, &prepared)?;
         let mut v = browse::list(&tx, query)?;
-        assist::suggest(&tx, &mut v, &selected, model)?;
+        assist::apply_result(&mut v, result);
         v.selection = selected;
         tx.commit()?;
         finish(v)
+    }
+    /// Update metadata (`category`, `tags`, `kind`) in place without forcing `review=1`
+    /// or duplicating the full revision body. Published revisions require `allow_published`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_metadata_only(
+        &mut self,
+        query: Query,
+        selected: Vec<Revision>,
+        category: Option<String>,
+        add_tags: Vec<String>,
+        remove_tags: Vec<String>,
+        kind: Option<String>,
+        allow_published: bool,
+    ) -> Result<View> {
+        prepare(&self.db)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let notice = organize::metadata_only(
+            &tx,
+            &selected,
+            category.as_deref(),
+            &add_tags,
+            &remove_tags,
+            kind.as_deref(),
+            allow_published,
+        )?;
+        let mut v = browse::list(&tx, query)?;
+        v.notice = notice;
+        v.selection = selected;
+        let checked = finish(v)?;
+        tx.commit()?;
+        Ok(checked)
+    }
+    /// Undo the most recent `Rename` or `Retag` global operation when entries remain at their saved head.
+    pub fn undo_global_edit(&mut self, query: Query) -> Result<View> {
+        prepare(&self.db)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let notice = organize::undo_global(&tx)?;
+        let mut v = browse::list(&tx, query)?;
+        v.notice = notice;
+        let checked = finish(v)?;
+        tx.commit()?;
+        Ok(checked)
+    }
+    /// Unlink two records and resume the target when no other blocking `replaces`/`conflict` link remains.
+    pub fn unlink_and_resume(&mut self, query: Query, selected: Vec<Revision>) -> Result<View> {
+        prepare(&self.db)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        checked(&tx, &selected)?;
+        let notice = relations::unlink_with_resume(&tx, &selected)?;
+        let mut v = browse::list(&tx, query)?;
+        v.notice = notice;
+        v.selection = selected;
+        let checked = finish(v)?;
+        tx.commit()?;
+        Ok(checked)
     }
     pub fn export_records(&mut self, selected: &[Revision]) -> Result<String> {
         let tx = self.db.transaction()?;
