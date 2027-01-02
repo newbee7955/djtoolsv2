@@ -1001,3 +1001,189 @@ fn disagreement_is_revision_bound_and_disappears_on_privacy_change() {
     change(&mut k, &changed, Action::Private(true));
     assert!(view(&mut k, Mode::All).disagreements.is_empty());
 }
+
+#[test]
+fn duplicate_excludes_trashed_splits_skip_stats_and_preserves_notes_across_sources() {
+    let (_, mut k) = setup();
+    let old = k
+        .handle(Op::Capture(Draft {
+            title: String::new(),
+            body: "---\nsource: demo\n---\n> 空间：工作\n> 更新时间：2026-01-01\n\n# 规范正文标题\n核心内容 DEDUP88".into(),
+            ..Default::default()
+        }))
+        .unwrap()
+        .selected
+        .unwrap();
+    // Auto-title skips YAML frontmatter and metadata blockquote prefixes.
+    assert_eq!(old.title, "规范正文标题");
+    // Trashing old record must allow re-capture instead of reopening trashed entry.
+    change(&mut k, &old, Action::Trash);
+    let fresh = k
+        .handle(Op::Capture(Draft {
+            title: "新标题".into(),
+            body: "---\nsource: other\n---\n> 空间：研发\n\n# 规范正文标题\n核心内容 DEDUP88".into(),
+            ..Default::default()
+        }))
+        .unwrap()
+        .selected
+        .unwrap();
+    assert_ne!(fresh.id, old.id);
+
+    // Cross-source dedup ignores volatile sync headers.
+    let stats = k
+        .handle(Op::Sync {
+            source: "Confluence-site".into(),
+            items: vec![Draft {
+                title: "另一标题".into(),
+                reference: "p1".into(),
+                body: "> 空间：测试\n> 同步时间：2026-12-31\n\n# 规范正文标题\n核心内容 DEDUP88".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap()
+        .sync
+        .unwrap();
+    assert_eq!(stats.skipped, 1);
+    assert_eq!(stats.skipped_duplicate, 1);
+
+    // Generalized `## 人工补充` preservation works for Confluence too!
+    k.handle(Op::Sync {
+        source: "Confluence-site".into(),
+        items: vec![Draft {
+            title: "页面A".into(),
+            reference: "p2".into(),
+            category: "工作".into(),
+            body: "远端正文版本一".into(),
+            ..Default::default()
+        }],
+    })
+    .unwrap();
+    let p2 = k.by_source("Confluence-site", "p2").unwrap().unwrap();
+    k.handle(Op::Edit {
+        id: p2.id,
+        draft: Draft {
+            title: p2.title.clone(),
+            category: p2.category.clone(),
+            body: "远端正文版本一\n\n## 人工补充\n团队备注".into(),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let stats2 = k
+        .handle(Op::Sync {
+            source: "Confluence-site".into(),
+            items: vec![Draft {
+                title: "页面A".into(),
+                reference: "p2".into(),
+                category: "工作".into(),
+                body: "远端正文版本二".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap()
+        .sync
+        .unwrap();
+    assert_eq!(stats2.updated, 1);
+    assert!(get(&mut k, &p2).body.contains("## 人工补充\n团队备注"));
+}
+
+#[test]
+fn records_search_beyond_180_chars_post_filter_counts_and_empty_sections_omitted() {
+    let (_, mut k) = setup();
+    let tail = format!("{} NEEDLE998", "填充内容。".repeat(80));
+    let a = k
+        .handle(Op::Capture(Draft {
+            title: "长笔记".into(),
+            category: "工作/文档".into(),
+            body: tail,
+            tags: vec!["保留标签".into()],
+            ..Default::default()
+        }))
+        .unwrap()
+        .selected
+        .unwrap();
+    doc(&mut k, "无关笔记", "开发");
+    let found = k
+        .records(Query {
+            text: "NEEDLE998".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found.total, 1);
+    assert_eq!(found.rows[0].card.id, a.id);
+    // Post-filter facet count only counts matching rows!
+    assert_eq!(found.categories.iter().find(|(n, _)| n == "开发").map(|x| x.1), Some(0));
+    assert!(found.tags.contains(&("保留标签".into(), 1)));
+    assert!(!found.tags.iter().any(|(t, _)| t == "绿茶"));
+
+    // assist::accept omits empty boilerplate sections ("无\n").
+    let s = Suggestion {
+        title: "精简笔记".into(),
+        category: "工作".into(),
+        kind: "problem".into(),
+        summary: "有内容".into(),
+        fields: [("phenomenon".into(), vec!["报错超时".into()])].into_iter().collect(),
+        ..Default::default()
+    };
+    apply(&mut k, &[&a], Edit::Accept(s, false)).unwrap();
+    let revised = get(&mut k, &a);
+    assert!(revised.body.contains("## 现象\n报错超时"));
+    assert!(!revised.body.contains("## 环境\n无"));
+}
+
+#[test]
+fn metadata_only_edit_global_undo_and_replacement_chains() {
+    let (_, mut k) = setup();
+    let a = doc(&mut k, "草稿A", "工作/旧目录");
+    let b = doc(&mut k, "草稿B", "工作/旧目录");
+    k.record_metadata_only(
+        Query::default(),
+        vec![(a.id, 1)],
+        Some("工作/新目录".into()),
+        vec!["新增".into()],
+        vec![],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(get(&mut k, &a).version, 1);
+    assert_eq!(get(&mut k, &a).category, "工作/新目录");
+
+    // Global rename on unpublished draft updates in-place and supports undo.
+    apply(&mut k, &[], Edit::Rename("工作/旧目录".into(), "改后目录".into())).unwrap();
+    assert_eq!(get(&mut k, &b).version, 1);
+    assert_eq!(get(&mut k, &b).category, "工作/改后目录");
+    k.undo_global_edit(Query::default()).unwrap();
+    assert_eq!(get(&mut k, &b).category, "工作/旧目录");
+
+    // Replacement chains C -> A -> B succeed, cycles fail, unlink_and_resume resumes target.
+    let c = doc(&mut k, "草稿C", "工作");
+    for x in [&a, &b, &c] {
+        change(&mut k, x, Action::Publish);
+    }
+    let p1 = apply(&mut k, &[&a, &b], Edit::Link(Relation::Replaces)).unwrap().pause.unwrap();
+    apply(&mut k, &[&a, &b], p1.edit).unwrap();
+    let p2 = apply(&mut k, &[&c, &a], Edit::Link(Relation::Replaces)).unwrap().pause.unwrap();
+    apply(&mut k, &[&c, &a], p2.edit).unwrap();
+    // Cycle B -> C must fail!
+    assert!(apply(&mut k, &[&b, &c], Edit::Link(Relation::Replaces)).is_err());
+    // Unlink and resume atomically resumes A.
+    k.unlink_and_resume(Query::default(), vec![(c.id, 1), (a.id, 1)]).unwrap();
+    assert!(!get(&mut k, &a).paused);
+}
+
+#[test]
+fn record_assist_does_not_hold_sqlite_write_lock() {
+    let (dir, mut k) = setup();
+    let db_path = dir.path().join("knowledge.sqlite3");
+    let a = doc(&mut k, "锁测试资料", "收件箱");
+    k.record_assist(Query::default(), vec![(a.id, 1)], |_| {
+        let other = rusqlite::Connection::open(&db_path).unwrap();
+        other.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        other
+            .execute("INSERT INTO events(id,version,label) VALUES(?1,1,'并发')", [a.id])
+            .expect("record_assist must not hold SQLite write lock");
+        Ok(r#"{"space":"工作","type":"knowledge","title":"建议"}"#.into())
+    })
+    .unwrap();
+}

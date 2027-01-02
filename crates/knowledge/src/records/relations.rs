@@ -93,6 +93,73 @@ pub(super) fn pause_confirmation(
         edit:Edit::ConfirmPause{relation,expected_published:old.published,expected_paused:old.paused}
     })
 }
+pub(super) fn unlink_with_resume(db: &Connection, selected: &[Revision]) -> Result<String> {
+    ensure!(selected.len() == 2, "请依次选择两篇资料");
+    let new = store::owner(db, selected[0].0, None)?;
+    let old = store::owner(db, selected[1].0, None)?;
+    let ids = [new.id, old.id];
+    let existing: Option<(i64, String)> = db
+        .query_row(
+            "SELECT dst,relation FROM record_links WHERE (src=?1 AND dst=?2) OR (src=?2 AND dst=?1)",
+            ids,
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((dst_id, rel)) = existing else {
+        bail!("该关系已解除");
+    };
+    db.execute(
+        "DELETE FROM record_links WHERE (src=?1 AND dst=?2) OR (src=?2 AND dst=?1)",
+        ids,
+    )?;
+    for id in ids {
+        log(db, id, "解除关联")?;
+    }
+    if matches!(rel.as_str(), "replaces" | "conflict") {
+        let still_blocked: bool = db
+            .prepare("SELECT 1 FROM record_links WHERE dst=?1 AND relation IN ('replaces','conflict')")?
+            .exists([dst_id])?;
+        if !still_blocked {
+            let target = store::owner(db, dst_id, None)?;
+            if target.paused
+                && target.published.is_some()
+                && !target.private
+                && !target.archived
+                && !target.trashed
+            {
+                write::change(db, dst_id, Action::Resume)?;
+                return Ok("关系已解除，并已恢复旧版使用".into());
+            }
+        }
+        return Ok("关系已解除，目标仍存在其他阻断关系或不可恢复，保持暂停".into());
+    }
+    Ok("关联已解除".into())
+}
+
+fn would_create_replace_cycle(db: &Connection, new_id: i64, old_id: i64) -> Result<bool> {
+    if new_id == old_id {
+        return Ok(true);
+    }
+    // Adding edge `new_id -> old_id` creates a cycle iff `new_id` is reachable from `old_id`.
+    let mut visited = HashSet::from([old_id]);
+    let mut queue = VecDeque::from([old_id]);
+    let mut stmt = db.prepare("SELECT dst FROM record_links WHERE src=?1 AND relation='replaces'")?;
+    while let Some(cur) = queue.pop_front() {
+        let nexts = stmt
+            .query_map([cur], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for nxt in nexts {
+            if nxt == new_id {
+                return Ok(true);
+            }
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Result<String> {
     ensure!(selected.len() == 2, "请依次选择两篇资料");
     let new = store::owner(db, selected[0].0, None)?;
@@ -247,13 +314,12 @@ pub(super) fn apply(db: &Connection, selected: &[Revision], edit: Edit) -> Resul
         ids,
     )?;
     if relation == Relation::Replaces {
-        // Only a currently eligible revision may retire a previous one. A
-        // replaced node cannot introduce a cycle or become a replacement.
+        // Only a currently eligible revision may retire a previous one. Allow
+        // replacement chains (C -> A -> B) while preventing cycles.
         store::public(db, new.id, new.version, false)?;
         ensure!(
-            !db.prepare("SELECT 1 FROM record_links WHERE dst IN (?1,?2) AND relation='replaces'")?
-                .exists(ids)?,
-            "其中一篇已被取代，请先解除原关系"
+            !would_create_replace_cycle(db, new.id, old.id)?,
+            "不能形成循环取代关系"
         );
     }
     if matches!(relation, Relation::Conflict | Relation::Replaces) {

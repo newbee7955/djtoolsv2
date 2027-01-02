@@ -61,11 +61,31 @@ fn in_range(q: &Query, t: i64) -> bool {
     q.from.is_none_or(|start| t >= start) && q.until.is_none_or(|end| t < end)
 }
 
-fn terms(c: &Card) -> HashSet<(char, char)> {
+fn strip_template_headers(body: &str) -> &str {
+    let mut rest = body.trim_start();
+    if let Some(after_open) = rest.strip_prefix("---\n") {
+        if let Some(end) = after_open.find("\n---") {
+            let tail = &after_open[end + 4..];
+            rest = tail.strip_prefix('\n').unwrap_or(tail).trim_start();
+        }
+    }
+    if let Some((_, raw)) = rest.split_once("\n## 原文\n") {
+        return raw.trim();
+    }
+    if let Some(raw) = rest.strip_prefix("> **摘要**：") {
+        if let Some((_, tail)) = raw.split_once("\n\n") {
+            return tail.trim();
+        }
+    }
+    rest
+}
+
+fn terms_from_text(title: &str, body: &str) -> HashSet<(char, char)> {
     let mut prev = ' ';
-    c.title
+    title
         .chars()
-        .chain(c.summary.chars())
+        .chain(std::iter::once(' '))
+        .chain(strip_template_headers(body).chars().take(4000))
         .filter(|c| c.is_alphanumeric())
         .map(|s| {
             let t = s.to_ascii_lowercase();
@@ -74,6 +94,10 @@ fn terms(c: &Card) -> HashSet<(char, char)> {
             pair
         })
         .collect()
+}
+
+fn terms(c: &Card) -> HashSet<(char, char)> {
+    terms_from_text(&c.title, &c.summary)
 }
 // The first comparable window may start after a generated prefix.
 fn vector_start(db: &Connection, id: i64, v: i64) -> Result<Option<usize>> {
@@ -151,17 +175,36 @@ fn rank(db: &Connection, rows: &mut Vec<Row>, anchor: i64) -> Result<()> {
     };
     let scores = semantic(db, &origin.card)?;
     let root = space(&origin.card.category).to_string();
-    let terms_a = terms(&origin.card);
+    let mut body_stmt = db.prepare(
+        "SELECT substr(body,1,4500) FROM revisions WHERE id=?1 AND version=?2",
+    )?;
+    let load_body = |stmt: &mut rusqlite::Statement<'_>, c: &Card| -> String {
+        stmt.query_row(params![c.id, c.version], |r| r.get::<_, String>(0))
+            .unwrap_or_else(|_| c.summary.clone())
+    };
+    let origin_body = load_body(&mut body_stmt, &origin.card);
+    let terms_a = if origin_body.is_empty() {
+        terms(&origin.card)
+    } else {
+        terms_from_text(&origin.card.title, &origin_body)
+    };
     rows.retain_mut(|r| {
-        if r.card.id == anchor || r.card.private || space(&r.card.category) != root || r.replaced {
+        if r.card.id == anchor || r.card.private || r.replaced {
             return false;
         }
-        let other = terms(&r.card);
-        r.score = (200 * terms_a.intersection(&other).count()
+        let body = load_body(&mut body_stmt, &r.card);
+        let other = if body.is_empty() {
+            terms(&r.card)
+        } else {
+            terms_from_text(&r.card.title, &body)
+        };
+        let lexical = (200 * terms_a.intersection(&other).count()
             / (terms_a.len() + other.len()).max(1)) as u8;
-        r.score = r
-            .score
-            .max(scores.get(&r.card.id).copied().unwrap_or_default());
+        r.score = lexical.max(scores.get(&r.card.id).copied().unwrap_or_default());
+        // Slightly prefer same-space candidates on ties without hiding cross-space duplicates.
+        if space(&r.card.category) == root && r.score > 0 && r.score < 100 {
+            r.score = r.score.saturating_add(1);
+        }
         r.score >= 25
     });
     rows.sort_by_key(|r| std::cmp::Reverse((r.score, r.card.updated_at, r.card.id)));
@@ -371,42 +414,37 @@ pub(super) fn list(db: &Connection, query: Query) -> Result<View> {
     let mut sources: BTreeMap<String, usize> = BTreeMap::new();
     let q = &v.query;
     let timeline_mode = matches!(q.mode, Mode::Timeline | Mode::Topic(_) | Mode::History);
-    let mut stmt=db.prepare("SELECT e.id,e.head,e.published,r.title,r.category,r.tags,e.source,e.reference,
+    let text = q.text.trim().to_lowercase();
+    let mut stmt = db.prepare(
+        "SELECT e.id,e.head,e.published,r.title,r.category,r.tags,e.source,e.reference,
       e.review,e.private,e.favorite,e.paused,e.archived,e.trashed,e.updated_at,substr(r.body,1,180),first.created_at,
-      (first.created_at BETWEEN unixepoch()-86400 AND unixepoch() AND e.source NOT LIKE 'AI 会话%' AND e.source NOT LIKE 'Jira-%' AND e.source NOT LIKE 'Confluence-%' AND NOT (e.trashed OR e.archived))
+      (first.created_at BETWEEN unixepoch()-86400 AND unixepoch() AND e.source NOT LIKE 'AI 会话%' AND e.source NOT LIKE 'Jira-%' AND e.source NOT LIKE 'Confluence-%' AND NOT (e.trashed OR e.archived)),
+      CASE WHEN ?5='' THEN 0 ELSE instr(lower(r.body),?5)>0 END
       FROM entries e JOIN revisions r ON r.id=e.id AND r.version=e.head
       JOIN revisions first ON e.id=first.id AND first.version=1
-      WHERE e.trashed=?1 AND (?2 OR e.archived=?3) AND (NOT ?4 OR NOT e.private)")?;
-    let items = stmt.query_map(
-        params![
-            q.filter == Filter::Trash,
-            timeline_mode || q.filter == Filter::Trash,
-            q.filter == Filter::Archived,
-            q.public_only || matches!(q.mode, Mode::Similar(_))
-        ],
-        row,
+      WHERE e.trashed=?1 AND (?2 OR e.archived=?3) AND (NOT ?4 OR NOT e.private)",
     )?;
+    let mut query_rows = stmt.query(params![
+        q.filter == Filter::Trash,
+        timeline_mode || q.filter == Filter::Trash,
+        q.filter == Filter::Archived,
+        q.public_only || matches!(q.mode, Mode::Similar(_)),
+        text
+    ])?;
     let mut rows = vec![];
-    let text = q.text.trim().to_lowercase();
-    for item in items {
-        let item = item?;
+    while let Some(raw_row) = query_rows.next()? {
+        let body_match: bool = raw_row.get(18)?;
+        let item = row(raw_row)?;
         let c = &item.card;
         let name = source_name(&c.source);
         let cat = path(&c.category);
-        count_path(&mut categories, cat);
-        *types.entry(item.kind.clone()).or_default() += 1;
-        *sources.entry(name.clone()).or_default() += 1;
-        for tag in &c.tags {
-            if !tag.starts_with("类型:") && !tag.starts_with("发生时间:") {
-                *tags.entry(tag.clone()).or_default() += 1;
-            }
-        }
         if !matches(c, q.filter)
             || (!q.category.is_empty() && !below(cat, &q.category))
             || (!q.tag.is_empty() && !c.tags.contains(&q.tag))
             || (!q.kind.is_empty() && q.kind != item.kind)
             || (!q.source.is_empty() && q.source != name)
             || (!text.is_empty()
+                && !body_match
                 && ![&c.title, &c.summary, &c.category, &c.source, &c.reference]
                     .into_iter()
                     .chain(c.tags.iter())
@@ -427,6 +465,15 @@ pub(super) fn list(db: &Connection, query: Query) -> Result<View> {
                 && !c.tags.iter().any(|t| t == "AI待处理" || t == "ai:pending"))
         {
             continue;
+        }
+        // Post-filter facet counts so sidebar numbers reflect the active filter set.
+        count_path(&mut categories, cat);
+        *types.entry(item.kind.clone()).or_default() += 1;
+        *sources.entry(name).or_default() += 1;
+        for tag in &c.tags {
+            if !tag.starts_with("类型:") && !tag.starts_with("发生时间:") {
+                *tags.entry(tag.clone()).or_default() += 1;
+            }
         }
         rows.push(item);
     }
