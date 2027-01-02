@@ -126,11 +126,22 @@ impl Knowledge {
         vector: Option<(&str, &[f32])>,
         model: Option<chat::Model<'_>>,
     ) -> Result<View> {
-        // Keep publication eligibility stable across selection and dispatch.
+        let scope = Facets::default();
+        let want_model = model.is_some();
+        // Phase 1: short read snapshot; release DB lock before calling remote model.
+        let prepared = {
+            let tx = self.db.unchecked_transaction()?;
+            let p = chat::prepare_ask(&tx, conversation, question, vector, &scope, None, want_model)?;
+            tx.commit()?;
+            p
+        };
+        // Phase 2: invoke model outside any SQLite transaction.
+        let (answer, generated) = chat::invoke_model(&prepared, None, model)?;
+        // Phase 3: short IMMEDIATE write tx re-verifying eligibility & digests before commit.
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let view = chat::ask(&tx, conversation, question, vector, model)?;
+        let view = chat::finalize_ask(&tx, conversation, prepared, answer, generated, &scope)?;
         checked(&view)?;
         tx.commit()?;
         Ok(view)

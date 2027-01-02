@@ -14,6 +14,37 @@ fn label(s: &str, max: usize) -> Result<String> {
     Ok(s.into())
 }
 
+fn auto_title(body: &str) -> String {
+    let mut lines = body.lines().peekable();
+    // Skip leading YAML frontmatter (`--- ... ---`).
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        let saved = lines.clone();
+        lines.next();
+        let mut closed = false;
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            lines = saved;
+        }
+    }
+    let candidate = lines
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('>')
+                && *line != "---"
+                && !line.starts_with("<!--")
+        })
+        .map(|line| line.trim_start_matches('#').trim())
+        .filter(|line| !line.is_empty())
+        .unwrap_or_else(|| body.trim().lines().next().unwrap_or_default());
+    short(candidate, 48).replace('\t', " ")
+}
+
 fn normalize(mut d: Draft) -> Result<Draft> {
     ensure!(
         d.body.len() <= MAX_BODY_BYTES && !d.body.contains('\0'),
@@ -23,7 +54,7 @@ fn normalize(mut d: Draft) -> Result<Draft> {
     d.body = d.body.replace("\r\n", "\n");
     d.title = label(&d.title, 512)?;
     if d.title.is_empty() {
-        d.title = short(d.body.trim().lines().next().unwrap_or_default(), 48).replace('\t', " ");
+        d.title = auto_title(&d.body);
     }
     d.category = label(&d.category, 128)?;
     if d.category.is_empty() {
@@ -60,7 +91,54 @@ fn record(db: &Connection, id: i64, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Strip volatile leading YAML frontmatter and sync-metadata blockquote headers
+/// for cross-source deduplication without altering stored revision bodies.
+fn normalized_dedup_body(body: &str) -> &str {
+    let mut rest = body.trim_start();
+    if let Some(after_open) = rest.strip_prefix("---\n") {
+        if let Some(end) = after_open.find("\n---") {
+            let tail = &after_open[end + 4..];
+            let tail = tail.strip_prefix('\n').unwrap_or(tail);
+            if !tail.trim().is_empty() {
+                rest = tail.trim_start();
+            }
+        }
+    }
+    // Strip leading sync-metadata blockquotes (e.g. `> 空间：...`, `> 更新时间：...`)
+    // only when followed by non-empty body text.
+    let mut cursor = rest;
+    let mut stripped_meta = false;
+    while let Some(line_end) = cursor.find('\n') {
+        let line = cursor[..line_end].trim();
+        let is_meta_quote = line.starts_with('>') && {
+            let inner = line.trim_start_matches('>').trim();
+            ["空间", "来源", "更新时间", "创建时间", "同步时间", "状态", "类型", "工单", "负责人", "报告人", "作者", "链接", "URL"]
+                .iter()
+                .any(|k| {
+                    inner
+                        .strip_prefix(k)
+                        .is_some_and(|t| t.trim_start().starts_with([':', '：']))
+                })
+        };
+        if is_meta_quote || (stripped_meta && line.is_empty()) {
+            stripped_meta = true;
+            cursor = &cursor[line_end + 1..];
+        } else {
+            break;
+        }
+    }
+    if stripped_meta && !cursor.trim().is_empty() {
+        cursor.trim()
+    } else {
+        rest.trim()
+    }
+}
+
 fn fingerprint(d: &Draft) -> Vec<u8> {
+    Sha256::digest(normalized_dedup_body(&d.body).as_bytes()).to_vec()
+}
+
+fn legacy_fingerprint(d: &Draft) -> Vec<u8> {
     Sha256::digest(d.body.trim().as_bytes()).to_vec()
 }
 
@@ -103,8 +181,16 @@ fn revision(db: &Connection, id: i64, d: &Draft, event: &str, info: &RevisionInf
 }
 
 fn duplicate(db: &Connection, d: &Draft) -> Result<Option<i64>> {
-    Ok(db.query_row("SELECT e.id FROM entries e JOIN revisions r ON e.id=r.id AND e.head=r.version WHERE r.digest=? LIMIT 1",
-        [fingerprint(d)],|r|r.get(0)).optional()?)
+    // Exclude trashed, archived, and private entries so re-capturing or syncing
+    // never traps behind a deleted item or silently opens a private record.
+    Ok(db
+        .query_row(
+            "SELECT e.id FROM entries e JOIN revisions r ON e.id=r.id AND e.head=r.version
+             WHERE r.digest IN (?1,?2) AND NOT (e.trashed OR e.archived OR e.private) LIMIT 1",
+            params![fingerprint(d), legacy_fingerprint(d)],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn insert(
@@ -169,18 +255,29 @@ fn sync_info(db: &Connection, source: &str, items: Vec<(Draft, RevisionInfo)>) -
         ensure!(!d.reference.is_empty(), "每个来源项目都需要相对引用");
         let key = format!("{source}\n{}", d.reference).to_lowercase();
         ensure!(seen.insert(key.clone()), "同一批次包含重复引用");
-        let existing=db.query_row(
-            "SELECT id,source_hash,modified OR trashed OR archived FROM entries WHERE source_key=?",
-            [&key],
-            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,bool>(2)?)),
-        ).optional()?;
-        if let Some((id, hash, blocked)) = existing {
+        let existing = db
+            .query_row(
+                "SELECT id,source_hash,modified,trashed,archived FROM entries WHERE source_key=?",
+                [&key],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((id, hash, modified, trashed, archived)) = existing {
+            let blocked = modified || trashed || archived;
             let incoming = source_hash(&d)?;
             let mut preserve = false;
-            if blocked && source == "本地文件" {
+            if blocked && modified && !trashed && !archived {
                 let old = store::owner(db, id, None)?;
                 // Only an append-only notes section may survive an automatic
-                // refresh. Reconstruct and verify the complete original input.
+                // refresh across any source. Reconstruct and verify the complete original input.
                 if !old.trashed
                     && !old.archived
                     && !old.paused
@@ -211,6 +308,13 @@ fn sync_info(db: &Connection, source: &str, items: Vec<(Draft, RevisionInfo)>) -
                     )?;
                     chat::revoke(db, id)?;
                 }
+                if trashed {
+                    stats.skipped_trashed += 1;
+                } else if archived {
+                    stats.skipped_archived += 1;
+                } else {
+                    stats.skipped_modified += 1;
+                }
                 stats.skipped += 1;
                 continue;
             }
@@ -225,6 +329,7 @@ fn sync_info(db: &Connection, source: &str, items: Vec<(Draft, RevisionInfo)>) -
             )?;
             stats.updated += 1;
         } else if duplicate(db, &d)?.is_some() {
+            stats.skipped_duplicate += 1;
             stats.skipped += 1;
         } else {
             insert(db, &d, &source, Some(&key), &info)?;
@@ -232,10 +337,34 @@ fn sync_info(db: &Connection, source: &str, items: Vec<(Draft, RevisionInfo)>) -
         }
     }
     let mut view = store::list(db, Filter::All, "", 0)?;
-    view.notice = format!(
-        "新增 {}，更新待审 {}，未变 {}，跳过重复、人工修改或已移除项 {}",
-        stats.added, stats.updated, stats.unchanged, stats.skipped
-    );
+    let mut reasons = Vec::new();
+    if stats.skipped_duplicate > 0 {
+        reasons.push(format!("重复 {}", stats.skipped_duplicate));
+    }
+    if stats.skipped_modified > 0 {
+        reasons.push(format!("人工修改 {}", stats.skipped_modified));
+    }
+    if stats.skipped_archived > 0 {
+        reasons.push(format!("已归档 {}", stats.skipped_archived));
+    }
+    if stats.skipped_trashed > 0 {
+        reasons.push(format!("回收站 {}", stats.skipped_trashed));
+    }
+    view.notice = if reasons.is_empty() {
+        format!(
+            "新增 {}，更新待审 {}，未变 {}，跳过 {}",
+            stats.added, stats.updated, stats.unchanged, stats.skipped
+        )
+    } else {
+        format!(
+            "新增 {}，更新待审 {}，未变 {}，跳过 {}（{}）",
+            stats.added,
+            stats.updated,
+            stats.unchanged,
+            stats.skipped,
+            reasons.join(" / ")
+        )
+    };
     view.sync = Some(stats);
     Ok(view)
 }
@@ -463,6 +592,12 @@ pub fn change(db: &Connection, id: i64, action: Action) -> Result<View> {
     };
     db.execute("UPDATE entries SET head=?,published=?,review=?,private=?,favorite=?,paused=?,archived=?,trashed=? WHERE id=?",
         params![c.version,c.published,c.review,c.private,c.favorite,c.paused,c.archived,c.trashed,id])?;
+    if c.private || c.paused || c.archived || c.trashed {
+        db.execute("DELETE FROM chunks WHERE entry=?", [id])?;
+        db.execute("DELETE FROM kb_chunks WHERE id=?", [id])?;
+    } else if matches!(action, Resume) && c.published == Some(c.version) {
+        search::index(db, &c)?;
+    }
     record(db, id, label)?;
     chat::revoke(db, id)?;
     let mut v = store::detail(db, id, None)?;

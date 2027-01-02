@@ -164,6 +164,14 @@ pub struct SyncStats {
     pub updated: usize,
     pub unchanged: usize,
     pub skipped: usize,
+    #[serde(default)]
+    pub skipped_duplicate: usize,
+    #[serde(default)]
+    pub skipped_modified: usize,
+    #[serde(default)]
+    pub skipped_archived: usize,
+    #[serde(default)]
+    pub skipped_trashed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,45 +207,123 @@ pub struct Citation {
     pub excerpt: String,
 }
 
+fn strip_conflict_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let trimmed = after.trim_start();
+        let is_conflict = trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("conflict"))
+            && trimmed
+                .get(8..)
+                .is_some_and(|tail| tail.trim_start().starts_with(':'));
+        if is_conflict {
+            if let Some(end) = after.find("-->") {
+                out.push_str(&rest[..start]);
+                rest = &after[end + 3..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..start + 4]);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_conflict_tag(tag: &str) -> Option<(usize, usize, String)> {
+    let inner = tag.trim_start();
+    let tail = inner
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("conflict"))
+        .and_then(|_| inner.get(8..))?
+        .trim_start()
+        .strip_prefix(':')?;
+    let (link, why) = tail
+        .split_once('|')
+        .or_else(|| tail.split_once('｜'))?;
+    let why = why.trim();
+    if why.is_empty() {
+        return None;
+    }
+    let arrow = ["->", "→", "=>", "－＞"]
+        .into_iter()
+        .find_map(|sep| link.split_once(sep))?;
+    let parse_num = |s: &str| -> Option<usize> {
+        let s = s
+            .trim()
+            .trim_start_matches(['[', '【'])
+            .trim_end_matches([']', '】'])
+            .trim();
+        let s = ["来源", "引用", "参考", "资料"]
+            .into_iter()
+            .find_map(|p| s.strip_prefix(p))
+            .unwrap_or(s)
+            .trim();
+        if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<usize>().ok()?.checked_sub(1)
+    };
+    Some((
+        parse_num(arrow.0)?,
+        parse_num(arrow.1)?,
+        why.chars().take(200).collect(),
+    ))
+}
+
 impl Turn {
     pub fn visible_answer(&self) -> String {
-        self.answer
+        let stripped = strip_conflict_tags(&self.answer);
+        stripped
             .lines()
-            .filter(|line| !line.trim().starts_with("<!--CONFLICT:"))
+            .filter(|line| {
+                // Drop lines that were purely whitespace left over from a removed tag.
+                !line.trim().is_empty()
+                    || self
+                        .answer
+                        .lines()
+                        .any(|orig| orig.trim().is_empty())
+            })
             .collect::<Vec<_>>()
             .join("\n")
+            .trim_end()
+            .to_owned()
     }
     /// Model output may suggest a pair, never supply persistent IDs or mutate records.
     pub fn conflicts(&self) -> Vec<(usize, usize, String)> {
+        self.conflicts_with_dates(&[])
+    }
+    /// Same as `conflicts`, orienting `(old, new)` using authoritative dates when both are known.
+    pub fn conflicts_with_dates(&self, dates: &[Option<i64>]) -> Vec<(usize, usize, String)> {
         let mut pairs = Vec::new();
-        for line in self.answer.lines() {
-            let Some((link, why)) = line
-                .trim()
-                .strip_prefix("<!--CONFLICT:")
-                .and_then(|s| s.strip_suffix("-->"))
-                .and_then(|s| s.split_once('|'))
-            else {
+        let mut rest = self.answer.as_str();
+        while let Some(start) = rest.find("<!--") {
+            let after = &rest[start + 4..];
+            let Some(end) = after.find("-->") else {
+                break;
+            };
+            let tag = &after[..end];
+            rest = &after[end + 3..];
+            let Some((mut a, mut b, why)) = parse_conflict_tag(tag) else {
                 continue;
             };
-            let Some((a, b)) = link.split_once("->") else {
+            if a >= self.citations.len() || b >= self.citations.len() {
                 continue;
-            };
-            let pos = |s: &str| {
-                s.trim()
-                    .parse::<usize>()
-                    .ok()?
-                    .checked_sub(1)
-                    .filter(|&i| i < self.citations.len())
-            };
-            let (Some(a), Some(b)) = (pos(a), pos(b)) else {
-                continue;
-            };
+            }
+            if let (Some(Some(da)), Some(Some(db))) = (dates.get(a), dates.get(b)) {
+                if da > db {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
             if self.citations[a].id != self.citations[b].id
                 && !pairs
                     .iter()
                     .any(|&(x, y, _)| (a, b) == (x, y) || (b, a) == (x, y))
             {
-                pairs.push((a, b, why.chars().take(200).collect()));
+                pairs.push((a, b, why));
             }
         }
         pairs
@@ -305,7 +391,7 @@ pub fn sensitive(text: &str) -> bool {
 }
 
 mod markers;
-pub use markers::locate;
+pub use markers::{locate, remap_answer_indices};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EvidenceHit {
