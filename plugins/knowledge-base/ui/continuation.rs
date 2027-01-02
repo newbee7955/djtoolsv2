@@ -346,6 +346,10 @@ impl Desktop {
         let Some(t) = lists.pending.take() else {
             match v {
                 Update::Knowledge(k) => {
+                    let reset_notes = lists.first.is_some()
+                        || k.sync.is_some()
+                        || !k.cards.is_empty()
+                        || k.page_nonce != 0;
                     if let Some(first) = lists.first.take() {
                         self.desk.query = first.query;
                         self.desk.filter = first.filter;
@@ -355,8 +359,12 @@ impl Desktop {
                         lists.search = None;
                         self.desk.query.clear();
                     }
-                    lists.streams[Notes as usize].reset();
-                    lists.streams[History as usize].reset();
+                    if reset_notes {
+                        lists.streams[Notes as usize].reset();
+                    }
+                    if k.sync.is_some() || k.chat.is_some() {
+                        lists.streams[History as usize].reset();
+                    }
                     if let Some(chat) = &k.chat {
                         lists.streams[History as usize].rows = Rows(ListState::new(
                             chat.turns.len() + 1,

@@ -200,6 +200,7 @@ pub(crate) struct Book {
     busy_percent: Option<u8>,
     busy_seq: u64,
     busy_visible: bool,
+    background_poll: bool,
     #[cfg(feature = "knowledge")]
     filters_panel: knowledge::filters::Panel,
     digest: Option<kb::Turn>,
@@ -386,6 +387,7 @@ impl Book {
             busy_percent: None,
             busy_seq: 0,
             busy_visible: false,
+            background_poll: false,
             #[cfg(feature = "knowledge")]
             filters_panel: knowledge::filters::Panel::new(w, cx),
             digest: None,
@@ -446,6 +448,13 @@ fn capture_work(action: &dj_studio::capture::Op) -> &dj_studio::capture::Op {
         other => other,
     }
 }
+fn is_background_poll(op: &Op) -> bool {
+    match op {
+        Op::Agents(action) => matches!(**action, dj_studio::agents::Op::Tick),
+        Op::Sources(action) => matches!(**action, dj_studio::sources::Op::Poll(_)),
+        _ => false,
+    }
+}
 fn is_cancellable(op: &Op) -> bool {
     match op {
         Op::Digest { .. }
@@ -457,6 +466,28 @@ fn is_cancellable(op: &Op) -> bool {
         | Op::DownloadModel(_)
         | Op::Rebuild(_)
         | Op::Hybrid { .. } => true,
+        Op::Sources(action) => matches!(
+            &**action,
+            dj_studio::sources::Op::Test(_)
+                | dj_studio::sources::Op::Discover(_)
+                | dj_studio::sources::Op::Start(_, _)
+                | dj_studio::sources::Op::Scan(_)
+                | dj_studio::sources::Op::Resync(_, _)
+                | dj_studio::sources::Op::Retry(_)
+                | dj_studio::sources::Op::Trial { .. }
+        ),
+        Op::Agents(action) => matches!(
+            &**action,
+            dj_studio::agents::Op::Scan
+                | dj_studio::agents::Op::Next(_)
+                | dj_studio::agents::Op::Parse { .. }
+                | dj_studio::agents::Op::TryDistill { .. }
+                | dj_studio::agents::Op::Distill { .. }
+        ),
+        Op::Records(action) => matches!(
+            &**action,
+            dj_studio::records::Op::Assist { .. } | dj_studio::records::Op::Export { .. }
+        ),
         Op::Ai(action) => matches!(&**action, dj_studio::ai::Op::ImportLocal { .. }),
         Op::Prefs(action) => matches!(
             &**action,
@@ -513,6 +544,34 @@ mod capture_tests {
             Box::new(Capture::DropScan),
             Default::default()
         )));
+    }
+    #[test]
+    fn background_poll_and_cancellable_ops() {
+        use super::is_background_poll;
+        use dj_studio::{agents::Op as A, records::Op as R, sources::Op as S};
+        assert!(is_background_poll(&Op::Agents(Box::new(A::Tick))));
+        assert!(is_background_poll(&Op::Sources(Box::new(S::Poll(7)))));
+        assert!(!is_background_poll(&Op::Agents(Box::new(A::Scan))));
+        assert!(!is_background_poll(&Op::Sources(Box::new(S::Refresh))));
+        assert!(is_cancellable(&Op::Sources(Box::new(S::Start(
+            1,
+            dj_studio::sources::Mode::Plan
+        )))));
+        assert!(!is_cancellable(&Op::Sources(Box::new(S::Delete(1)))));
+        assert!(is_cancellable(&Op::Agents(Box::new(A::Scan))));
+        assert!(is_cancellable(&Op::Agents(Box::new(A::Next(9)))));
+        assert!(!is_cancellable(&Op::Agents(Box::new(A::Ignore(
+            Default::default(),
+            dj_studio::agents::Ignore::Revision
+        )))));
+        assert!(is_cancellable(&Op::Records(Box::new(R::Export {
+            selected: vec![],
+            target: String::new(),
+        }))));
+        assert!(!is_cancellable(&Op::Records(Box::new(R::Restore {
+            id: 1,
+            version: 1,
+        }))));
     }
 }
 
@@ -654,6 +713,9 @@ fn short(t: &str, n: usize) -> String {
     }
 }
 impl Desktop {
+    pub(super) fn busy_ui(&self) -> bool {
+        self.busy && !self.desk.background_poll
+    }
     fn val(&self, id: Field, cx: &App) -> String {
         self.desk.fields[id].read(cx).value().to_string()
     }
@@ -747,6 +809,25 @@ impl Desktop {
             )
             .detach();
         }
+        #[cfg(feature = "knowledge")]
+        {
+            for id in ["title", "category", "tags"] {
+                cx.subscribe(&self.desk.fields[id], |s, _, e: &InputEvent, cx| {
+                    if matches!(e, InputEvent::Change) && s.desk.page == Page::Compose {
+                        s.desk.filters_panel.compose_dirty = true;
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+            cx.subscribe(&self.desk.body, |s, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) && s.desk.page == Page::Compose {
+                    s.desk.filters_panel.compose_dirty = true;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |s, cx| s.should_close(false, cx))
@@ -773,7 +854,11 @@ impl Desktop {
         if self.desk.picture_panel.dirty {
             return true;
         }
-        self.desk.dirty || self.desk.page == Page::Compose
+        #[cfg(feature = "knowledge")]
+        if self.desk.page == Page::Compose && self.desk.filters_panel.compose_dirty {
+            return true;
+        }
+        self.desk.dirty
     }
     pub(crate) fn should_close(&mut self, quit: bool, cx: &mut Ctx) -> bool {
         if self.busy {
@@ -819,7 +904,8 @@ impl Desktop {
             );
             return false;
         }
-        if self.desk.page == Page::Compose {
+        #[cfg(feature = "knowledge")]
+        if self.desk.page == Page::Compose && self.desk.filters_panel.compose_dirty {
             self.confirm(
                 "知识库表单尚未提交，确定放弃并关闭？",
                 cx,
@@ -884,6 +970,8 @@ impl Desktop {
         if self.busy {
             return;
         }
+        let bg_poll = is_background_poll(&op);
+        self.desk.background_poll = bg_poll;
         self.desk.saving_document = matches!(&op, Op::Files(F::Save { .. }));
         self.desk.forget_on_success = match &op {
             Op::Files(F::Move { path, .. } | F::Trash { path }) => {
@@ -895,17 +983,26 @@ impl Desktop {
             }
             _ => false,
         };
-        self.desk.partial.clear();
-        if !op.keeps_digest() {
+        if !bg_poll {
+            self.desk.partial.clear();
+        }
+        if !bg_poll && !op.keeps_digest() {
             self.desk.digest = None;
         }
         #[cfg(feature = "knowledge")]
-        self.evidence_dispatch(&op);
-        self.desk.cancellable = is_cancellable(&op);
-        self.desk.busy_percent = None;
+        if !bg_poll {
+            self.evidence_dispatch(&op);
+            if matches!(&op, Op::Knowledge(K::Ask { .. }) | Op::AskModel { .. }) {
+                self.desk.filters_panel.mark_ask_sent();
+            }
+        }
+        self.desk.cancellable = !bg_poll && is_cancellable(&op);
+        if !bg_poll {
+            self.desk.busy_percent = None;
+        }
         self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
         let busy_seq = self.desk.busy_seq;
-        let immediate = is_immediate_busy(&op) || self.desk.drafting.is_some();
+        let immediate = !bg_poll && (is_immediate_busy(&op) || self.desk.drafting.is_some());
         self.desk.busy_visible = immediate;
         let busy_msg = if self.desk.drafting.is_some() {
             "正在保留本地草稿…"
@@ -970,10 +1067,15 @@ impl Desktop {
             return;
         }
         self.busy = true;
-        self.warning = false;
-        self.notice = busy_msg.into();
+        if !bg_poll {
+            self.warning = false;
+            self.notice = busy_msg.into();
+        }
         if self.tx.send(request).is_err() {
             self.failed("核心连接已断开".into(), cx);
+            return;
+        }
+        if bg_poll {
             return;
         }
         // Frame polling uses the same single in-flight request but does not
@@ -1075,6 +1177,7 @@ impl Desktop {
         self.desk.cancellable = false;
         self.desk.busy_percent = None;
         self.desk.busy_visible = false;
+        self.desk.background_poll = false;
         self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
         self.busy = false;
         self.desk.after = None;
@@ -1091,14 +1194,23 @@ impl Desktop {
             self.desk.prefs_panel.active_album_model = None;
             self.desk.prefs_panel.active_host_op = None;
         }
+        let was_poll = std::mem::take(&mut self.desk.background_poll);
+        let prev_notice = if was_poll {
+            self.notice.clone()
+        } else {
+            String::new()
+        };
+        let prev_warning = was_poll && self.warning;
         self.desk.partial.clear();
         self.desk.cancellable = false;
         self.desk.busy_percent = None;
         self.desk.busy_visible = false;
         self.desk.busy_seq = self.desk.busy_seq.wrapping_add(1);
         self.busy = false;
-        self.warning = false;
-        self.notice.clear();
+        if !was_poll {
+            self.warning = false;
+            self.notice.clear();
+        }
         #[cfg(feature = "knowledge")]
         let v = {
             let mut v = v;
@@ -1214,11 +1326,23 @@ impl Desktop {
             Update::Sources(view) => {
                 self.desk.sources = *view;
                 self.received_sources(w, cx);
+                if was_poll && !self.warning && !prev_notice.is_empty() {
+                    self.notice = prev_notice;
+                    self.warning = prev_warning;
+                }
             }
             #[cfg(feature = "knowledge")]
             Update::Agents(view) => {
                 self.desk.agents = *view;
                 self.received_agents(w, cx);
+                if was_poll {
+                    if self.warning && !self.notice.is_empty() && self.notice != prev_notice {
+                        self.error = self.notice.clone();
+                    } else if !self.warning && !prev_notice.is_empty() {
+                        self.notice = prev_notice;
+                        self.warning = prev_warning;
+                    }
+                }
             }
             #[cfg(feature = "knowledge")]
             Update::Capture(view) => {
@@ -1297,6 +1421,8 @@ impl Desktop {
                 if view.embedding_id() != self.desk.ai.embedding_id() {
                     self.desk.count = 0
                 }
+                #[cfg(feature = "knowledge")]
+                self.desk.filters_panel.check_trust_ai(&self.desk.ai, &view);
                 self.notice = view.notice.clone();
                 self.warning = view.failed;
                 self.desk.ai = *view;
@@ -1412,6 +1538,13 @@ impl Desktop {
                     );
                 }
                 if let Some(c) = &k.chat {
+                    let prev_id = self.desk.chat_id;
+                    let clear_ask = self.desk.filters_panel.take_clear_ask();
+                    let current_ask = self.val("ask", cx);
+                    if !clear_ask && prev_id != Some(c.id) {
+                        let save_key = prev_id.unwrap_or(0);
+                        self.desk.filters_panel.save_ask_draft(save_key, current_ask);
+                    }
                     self.desk.chat_id = Some(c.id);
                     let name = k
                         .conversations
@@ -1419,7 +1552,14 @@ impl Desktop {
                         .find(|v| v.id == c.id)
                         .map_or("", |v| v.title.as_str());
                     self.set("chat-name", name, w, cx);
-                    self.set("ask", "", w, cx)
+                    if clear_ask {
+                        self.desk.filters_panel.clear_ask_draft(c.id);
+                        self.desk.filters_panel.clear_ask_draft(0);
+                        self.set("ask", "", w, cx);
+                    } else if prev_id != Some(c.id) {
+                        let restored = self.desk.filters_panel.ask_draft(c.id);
+                        self.set("ask", &restored, w, cx);
+                    }
                 }
                 if k.sync.is_some() {
                     self.desk.filter = Filter::All;
@@ -1427,6 +1567,9 @@ impl Desktop {
                 }
                 if self.desk.next == Some(Page::Article) && k.selected.is_none() {
                     self.desk.next = Some(Page::Library)
+                }
+                if self.desk.page == Page::Compose && self.desk.next == Some(Page::Article) {
+                    self.desk.filters_panel.compose_dirty = false;
                 }
                 self.desk.lib = *k;
             }
@@ -1504,6 +1647,8 @@ impl Desktop {
                 Mode::Split
             };
         }
+        #[cfg(feature = "knowledge")]
+        d.filters_panel.check_trust_ai(&d.ai, &config.ai);
         d.count = config.count;
         d.options = config.options;
         d.ai = config.ai;

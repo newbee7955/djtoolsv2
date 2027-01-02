@@ -3,18 +3,52 @@ impl Desktop {
     pub(in crate::view::studio) fn ask(&mut self, cx: &mut Ctx) {
         self.ask_mode(false, false, cx)
     }
+    fn current_qa_trust(&self, private: bool, rewrite: bool) -> Option<filters::QaTrust> {
+        let d = &self.desk;
+        let chat_model = d.external.then(|| d.ai.chat("ask")).flatten();
+        let selection = chat_model.map(dj_studio::selection);
+        let chat_endpoint = chat_model.map(|p| p.base_url.clone());
+        let vectors = (!rewrite && !private && d.options.semantic && self.vector_remote())
+            .then(|| d.ai.embedding_id())
+            .filter(|k| !k.is_empty());
+        let vector_endpoint = vectors.as_ref().map(|_| match d.ai.roles.mode {
+            dj_studio::ai::EmbeddingMode::Local => String::new(),
+            dj_studio::ai::EmbeddingMode::Ollama => d.ai.roles.ollama_url.clone(),
+            dj_studio::ai::EmbeddingMode::Remote => d
+                .ai
+                .provider(&d.ai.roles.remote)
+                .map(|p| p.base_url.clone())
+                .unwrap_or_default(),
+        });
+        if selection.is_none() && vectors.is_none() {
+            return None;
+        }
+        Some(filters::QaTrust {
+            selection,
+            chat_endpoint,
+            vectors,
+            vector_endpoint,
+            private,
+        })
+    }
     fn ask_mode(&mut self, private: bool, rewrite: bool, cx: &mut Ctx) {
         let question = self.val("ask", cx).trim().to_string();
         if question.is_empty() {
             self.alert("请输入问题", cx);
             return;
         }
-        let facets = self.facets(cx);
+        let facets = self.facets_for(true, cx);
         if facets.invalid_dates {
             return self.alert("请修正筛选日期", cx);
         }
         if rewrite && !facets.empty() {
             return self.alert("请清空筛选条件后改写追问，或直接提问", cx);
+        }
+        let d = &self.desk;
+        let uses_ai = d.external || (!rewrite && !private && d.options.semantic);
+        if uses_ai && !d.capture.prefs.ai {
+            self.alert("知识库 AI 已停用。请在收录与审核中启用，或切换为本地摘录与全文检索", cx);
+            return;
         }
         let conversation = self
             .desk
@@ -23,7 +57,6 @@ impl Desktop {
             .as_ref()
             .map(|c| c.id)
             .filter(|id| !private && *id > 0);
-        let d = &self.desk;
         let mut targets = Vec::new();
         let selection = if d.external {
             let Some(p) = d.ai.chat("ask") else {
@@ -52,6 +85,13 @@ impl Desktop {
         if vectors.is_some() && self.vector_remote() {
             targets.push(format!("向量模型  {}\n仅发送问题。", self.vector_label()));
         }
+        let trust_key = self.current_qa_trust(private, rewrite);
+        let trusted = trust_key.is_some()
+            && self.desk.filters_panel.trusted_qa.as_ref() == trust_key.as_ref();
+        if !trusted {
+            self.desk.filters_panel.trusted_qa = None;
+        }
+        let committed_facets = facets.clone();
         let req = if !private && selection.is_none() && vectors.is_none() && facets.empty() {
             Op::Knowledge(K::Ask {
                 conversation,
@@ -68,15 +108,20 @@ impl Desktop {
                 question,
             }
         };
-        if targets.is_empty() {
-            self.desk.filters_panel.expanded = false;
+        if targets.is_empty() || trusted {
+            self.desk.filters_panel.set_expanded(true, false);
+            self.desk.filters_panel.committed_qa = Some(committed_facets);
             self.request(req, Some(Page::Ask), cx)
         } else {
             self.confirm(
-                format!("是否允许本次提问访问以下服务？\n\n{}", targets.join("\n\n")),
+                format!(
+                    "是否允许本次提问访问以下服务？\n\n{}\n\n提示：若需连续多轮提问免重复确认，可在提问框下方勾选「本会话内信任此模型/地址」。",
+                    targets.join("\n\n")
+                ),
                 cx,
                 move |s, _, cx| {
-                    s.desk.filters_panel.expanded = false;
+                    s.desk.filters_panel.set_expanded(true, false);
+                    s.desk.filters_panel.committed_qa = Some(committed_facets);
                     s.request(req, Some(Page::Ask), cx)
                 },
             )
@@ -157,9 +202,21 @@ impl Desktop {
         let cited = turn.source_indices();
         if !turn.citations.is_empty() && !transient {
             if cited.is_none() {
-                answer_card = answer_card.child(hint("旧回答含无效引用编号，请核对原文"));
-            } else if cited.as_ref().is_some_and(Vec::is_empty) {
-                answer_card = answer_card.child(hint("回答未标注引用 · 下列资料仅供核对"));
+                answer_card = answer_card.child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(badge_tone("引用编号无效", BadgeTone::Warning))
+                        .child(hint("旧回答含无效引用编号，请核对原文")),
+                );
+            } else if turn.is_uncited() {
+                answer_card = answer_card.child(
+                    row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(badge_tone("未标注引用", BadgeTone::Warning))
+                        .child(hint("回答未标注引用编号，下列资料仅供核对")),
+                );
             }
         }
         let mut cites = col().gap_1().w_full();
@@ -183,12 +240,17 @@ impl Desktop {
                 }));
             }
             let excerpt = c.excerpt.clone();
+            let has_jump = position.is_some() || !excerpt.trim().is_empty();
             source = source.child(small(
                 cx,
                 format!("ref{i}-{j}"),
                 format!(
                     "{}[{}] {}",
-                    if transient { "" } else { "定位 " },
+                    if transient && !has_jump {
+                        ""
+                    } else {
+                        "定位 "
+                    },
                     j + 1,
                     short(&c.title, 20)
                 ),
@@ -196,6 +258,9 @@ impl Desktop {
                 move |s, _, cx| {
                     if !transient {
                         return s.show_evidence(id, version, excerpt.clone(), position, cx);
+                    }
+                    if has_jump {
+                        return s.show_private_evidence(id, version, excerpt.clone(), position, cx);
                     }
                     s.desk.return_to = Page::Ask;
                     s.request(
@@ -238,7 +303,20 @@ impl Desktop {
                             "refresh",
                             "再次提问",
                             "将此问题填入输入框",
-                            move |s, w, cx| s.set("ask", &question, w, cx),
+                            move |s, w, cx| {
+                                let existing = s.val("ask", cx);
+                                if !existing.trim().is_empty() && existing.trim() != question.trim()
+                                {
+                                    let q = question.clone();
+                                    s.confirm(
+                                        "提问框已有未发送内容，替换为该问题？",
+                                        cx,
+                                        move |s, w, cx| s.set("ask", &q, w, cx),
+                                    );
+                                } else {
+                                    s.set("ask", &question, w, cx);
+                                }
+                            },
                         ))
                     }),
             );
@@ -325,13 +403,29 @@ impl Desktop {
         }
         div().w_full().child(inner).into_any_element()
     }
+    pub(super) fn start_new_chat(&mut self, w: &mut Window, cx: &mut Ctx) {
+        let prev = self.desk.chat_id.unwrap_or(0);
+        let draft = self.val("ask", cx);
+        self.desk.filters_panel.save_ask_draft(prev, draft);
+        self.desk.lib.chat = None;
+        self.desk.chat_id = None;
+        self.desk.filters_panel.renaming_chat = None;
+        let restored = self.desk.filters_panel.ask_draft(0);
+        self.set("ask", &restored, w, cx);
+        cx.notify();
+    }
     pub(super) fn chat(&self, cx: &mut Ctx) -> impl IntoElement {
         let d = &self.desk;
         let t = kit::tokens();
         let compact = d.records_panel.compact;
         let show_menu =
             !compact || d.records_panel.show_chats || d.filters_panel.renaming_chat.is_some();
-        let expanded = d.filters_panel.expanded;
+        let expanded = d.filters_panel.is_expanded(true);
+        let ask_model = d.ai.chat("ask");
+        let ai_ready = d.capture.prefs.ai && ask_model.is_some();
+        let trust_key = self.current_qa_trust(false, false);
+        let trusted = trust_key.is_some()
+            && d.filters_panel.trusted_qa.as_ref() == trust_key.as_ref();
         let mut list = col()
             .id("threads")
             .flex_1()
@@ -350,6 +444,9 @@ impl Desktop {
                 active,
                 0.,
                 move |s, _, cx| {
+                    let prev = s.desk.chat_id.unwrap_or(0);
+                    let draft = s.val("ask", cx);
+                    s.desk.filters_panel.save_ask_draft(prev, draft);
                     s.desk.filters_panel.renaming_chat = None;
                     s.request(Op::ChatPage(id, 0), Some(Page::Ask), cx)
                 },
@@ -398,9 +495,10 @@ impl Desktop {
                 },
             ));
         }
+        let menu_w = if compact { px(200.) } else { px(232.) };
         let mut menu = col()
-            .w(px(232.))
-            .min_w(px(232.))
+            .w(menu_w)
+            .min_w(menu_w)
             .flex_none()
             .px_2()
             .py_3()
@@ -413,12 +511,7 @@ impl Desktop {
                 "new-chat",
                 "＋  新对话",
                 true,
-                |s, _, cx| {
-                    s.desk.lib.chat = None;
-                    s.desk.chat_id = None;
-                    s.desk.filters_panel.renaming_chat = None;
-                    cx.notify()
-                },
+                |s, w, cx| s.start_new_chat(w, cx),
             )))
             .child(rail_section("最近对话"))
             .child(list);
@@ -466,27 +559,49 @@ impl Desktop {
                 .justify_center()
                 .flex_1()
                 .min_h_0()
-                .gap_2()
-                .when(compact, |v| v.child(hint("先收录并发布资料，再输入问题。")))
-                .when(!compact, |v| {
-                    v.child(kb_empty(
-                        "仅引用已发布且可用的资料。先收录、审核并发布，再输入问题。",
-                        self.busy,
-                    ))
-                })
-                .child(btn(
-                    cx,
-                    "review",
-                    "查看已发布资料",
-                    false,
-                    |s, w, cx| {
-                        s.set("query", "", w, cx);
-                        s.list_notes(Filter::Published, 0, cx)
-                    },
-                ))
+                .gap_3()
+                .child(
+                    card()
+                        .w_full()
+                        .max_w(px(520.))
+                        .gap_2()
+                        .child(section_title("开始基于资料的问答"))
+                        .child(hint("1. 收录或导入资料  →  2. 审核并发布  →  3. 检索与提问"))
+                        .child(hint("默认在本机摘录原文；如需使用大模型回答，可在应用设置中配置 AI 服务。"))
+                        .child(
+                            kb_btn_bar()
+                                .child(btn(
+                                    cx,
+                                    "review",
+                                    "查看已发布资料",
+                                    false,
+                                    |s, _, cx| {
+                                        use dj_studio::records::{Op as R, Query};
+                                        s.request(
+                                            Op::Records(Box::new(R::Browse(Query {
+                                                filter: Filter::Published,
+                                                ..Default::default()
+                                            }))),
+                                            Some(Page::Records),
+                                            cx,
+                                        )
+                                    },
+                                ))
+                                .when(!ai_ready, |r| {
+                                    r.child(btn(
+                                        cx,
+                                        "qa-empty-ai-setup",
+                                        "前往 AI 设置",
+                                        false,
+                                        |s, w, cx| s.open_ai(1, w, cx),
+                                    ))
+                                }),
+                        ),
+                )
         };
         let header = page_header(
             row()
+                .flex_wrap()
                 .gap_2()
                 .when(compact, |v| {
                     v.child(ghost_tool(
@@ -512,12 +627,7 @@ impl Desktop {
                         "compact-new-chat",
                         "新对话",
                         false,
-                        |s, _, cx| {
-                            s.desk.lib.chat = None;
-                            s.desk.chat_id = None;
-                            s.desk.filters_panel.renaming_chat = None;
-                            cx.notify();
-                        },
+                        |s, w, cx| s.start_new_chat(w, cx),
                     ))
                 })
                 .when(
@@ -533,9 +643,26 @@ impl Desktop {
                 .child(segmented(
                     cx,
                     "ask-mode",
-                    ["本地摘录", "全局模型"],
-                    usize::from(d.external),
-                    |s, i, _, cx| {
+                    [
+                        "本地摘录",
+                        if ai_ready {
+                            "全局模型"
+                        } else if !d.capture.prefs.ai {
+                            "全局模型（AI 已停用）"
+                        } else {
+                            "全局模型（未配置）"
+                        },
+                    ],
+                    usize::from(d.external && ai_ready),
+                    move |s, i, _, cx| {
+                        if i == 1 && !s.desk.capture.prefs.ai {
+                            s.alert("知识库 AI 已停用，请先在收录与审核中启用", cx);
+                            return;
+                        }
+                        if i == 1 && s.desk.ai.chat("ask").is_none() {
+                            s.alert("请先在应用设置的 AI 服务中分配问答模型", cx);
+                            return;
+                        }
                         s.desk.external = i == 1;
                         cx.notify()
                     },
@@ -545,28 +672,32 @@ impl Desktop {
                     "ai-settings",
                     "配置 AI 服务",
                     false,
-                    |s, w, cx| s.open_ai(0, w, cx),
+                    |s, w, cx| s.open_ai(1, w, cx),
                 )),
         );
-        let main = if expanded {
-            // Use the conversation area for filtering. The composer stays mounted below it.
+        let filter_drawer = if expanded {
             col()
-                .id("ask-filter-scroll")
-                .flex_1()
-                .min_h_0()
+                .id("ask-filter-drawer")
+                .flex_none()
                 .w_full()
+                .max_h(px(if d.records_panel.short { 150. } else { 230. }))
                 .overflow_y_scrollbar()
                 .child(self.filters_view(cx))
                 .into_any_element()
         } else {
             col()
-                .flex_1()
-                .min_h_0()
-                .gap_1()
+                .flex_none()
+                .w_full()
                 .child(self.filters_view(cx))
-                .child(transcript)
                 .into_any_element()
         };
+        let main = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .gap_1()
+            .child(filter_drawer)
+            .child(transcript);
         div()
             .flex()
             .flex_1()
@@ -641,7 +772,29 @@ impl Desktop {
                                     )
                                     .child(
                                         row()
+                                            .flex_wrap()
+                                            .flex_none()
                                             .gap_1()
+                                            .when_some(trust_key.clone(), |r, key| {
+                                                r.child(checkbox(
+                                                    cx,
+                                                    "qa-trust-session",
+                                                    "本会话内信任此模型/地址",
+                                                    trusted,
+                                                    false,
+                                                    move |s, checked, _, cx| {
+                                                        s.desk.filters_panel.trusted_qa =
+                                                            checked.then_some(key.clone());
+                                                        s.notice = if checked {
+                                                            "已在当前会话内信任此模型与地址（变更或关闭后自动失效）"
+                                                        } else {
+                                                            "已撤销本会话信任，下次发送前将确认"
+                                                        }
+                                                        .into();
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
                                             .child(small(
                                                 cx,
                                                 "ask-private",
