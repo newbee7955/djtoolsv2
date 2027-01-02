@@ -115,12 +115,16 @@ pub(super) fn query(c: &Config, since: Option<i64>) -> Result<String> {
         parts.push(format!(
             "{} >= \"{}\"",
             if jira { "updated" } else { "lastmodified" },
-            when(time.saturating_sub(600))
+            when_utc(time.saturating_sub(600))
         ));
     }
     let mut s = parts.join(" and ");
-    if jira {
-        s.push_str(" order by updated asc")
+    if !c.extra.to_ascii_lowercase().contains("order by") {
+        if jira {
+            s.push_str(" order by updated asc")
+        } else {
+            s.push_str(" order by lastmodified asc")
+        }
     }
     Ok(s)
 }
@@ -358,11 +362,49 @@ impl<'a> Client<'a> {
                 .as_str()
                 .or_else(|| v["version"]["when"].as_str())
                 .unwrap_or("");
-            (
-                text(&v["title"]),
-                text(&v["version"]["number"]),
-                date.into(),
-            )
+            let base_ver = text(&v["version"]["number"]);
+            let space_key = text(&v["space"]["key"]);
+            let ancestors: Vec<String> = v["ancestors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| format!("{}:{}", text(&a["id"]), text(&a["title"])))
+                .collect();
+            let attachments: Vec<String> = v["children"]["attachment"]["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    format!(
+                        "{}:{}:{}",
+                        text(&a["id"]),
+                        text(&a["title"]),
+                        text(&a["version"]["number"])
+                    )
+                })
+                .collect();
+            let ver = if !base_ver.is_empty()
+                && (!space_key.is_empty() || !ancestors.is_empty() || !attachments.is_empty())
+            {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(space_key.as_bytes());
+                h.update(b"\0");
+                for a in &ancestors {
+                    h.update(a.as_bytes());
+                    h.update(b"\x1f");
+                }
+                h.update(b"\0");
+                for a in &attachments {
+                    h.update(a.as_bytes());
+                    h.update(b"\x1f");
+                }
+                let digest = hex::encode(h.finalize());
+                format!("{base_ver}+{}", &digest[..8])
+            } else {
+                base_ver
+            };
+            (text(&v["title"]), ver, date.into())
         };
         Ok(Summary {
             issue_key: self.jira().then(|| text(&v["key"]).to_ascii_uppercase()),
@@ -384,9 +426,9 @@ impl<'a> Client<'a> {
                 &[(
                     "expand",
                     if body {
-                        "body.storage,version,space,ancestors,history.lastUpdated"
+                        "body.storage,version,space,ancestors,history.lastUpdated,children.attachment"
                     } else {
-                        "version,space"
+                        "version,space,ancestors,children.attachment"
                     },
                 )],
             )
@@ -511,7 +553,7 @@ impl<'a> Client<'a> {
                     vec![
                         ("start", off.as_str()),
                         ("limit", "50"),
-                        ("expand", "version,space"),
+                        ("expand", "version,space,ancestors,children.attachment"),
                     ]
                 };
                 if jira {
@@ -613,8 +655,14 @@ impl<'a> Client<'a> {
             if let Some(start) = md.find("\n\n## 描述") {
                 row.boundaries.push((start, "描述".into()));
             }
-            for item in f["labels"].as_array().into_iter().flatten().take(5) {
-                tags.push(clip(&text(item), 24));
+            for item in f["labels"].as_array().into_iter().flatten() {
+                if tags.len() >= 32 {
+                    break;
+                }
+                let t = clip_bytes(&text(item), 96);
+                if !t.is_empty() && !tags.iter().any(|existing| existing == &t) {
+                    tags.push(t);
+                }
             }
             if self.c.comments {
                 let comments = self.comments(id)?;
@@ -624,22 +672,27 @@ impl<'a> Client<'a> {
                     md.push_str(&comments);
                 }
             }
+            let mut img_count = 0usize;
+            let mut img_overflow = 0usize;
             for (i, file) in f["attachment"].as_array().into_iter().flatten().enumerate() {
                 if i == 0 {
                     row.boundaries.push((md.len(), "附件".into()));
                 }
                 let name = clip(&text(&file["filename"]), 120);
                 let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                if i < 20
-                    && matches!(
-                        ext.as_str(),
-                        "png" | "gif" | "jpg" | "jpeg" | "webp" | "bmp"
-                    )
-                {
-                    if let Some(path) = self.archive_attachment(&text(&file["content"])) {
-                        let name = name.replace(['[', ']'], " ");
-                        md.push_str(&format!("\n\n![{name}]({path})\n"));
-                        continue;
+                if matches!(
+                    ext.as_str(),
+                    "png" | "gif" | "jpg" | "jpeg" | "webp" | "bmp"
+                ) {
+                    if img_count < 20 {
+                        img_count += 1;
+                        if let Some(path) = self.archive_attachment(&text(&file["content"])) {
+                            let name = name.replace(['[', ']'], " ");
+                            md.push_str(&format!("\n\n![{name}]({path})\n"));
+                            continue;
+                        }
+                    } else {
+                        img_overflow += 1;
                     }
                 }
                 let source = Url::parse(&text(&file["content"]))
@@ -654,6 +707,11 @@ impl<'a> Client<'a> {
                     .unwrap_or_default();
                 md.push_str(&format!("\n- 附件 {name} {source}"));
             }
+            if img_overflow > 0 {
+                md.push_str(&format!(
+                    "\n\n> 注：另有 {img_overflow} 个图片附件超过单条归档上限（20 张），仅保留链接"
+                ));
+            }
             (md, url, format!("Jira/{project}"))
         } else {
             let storage = raw["body"]["storage"]["value"]
@@ -664,12 +722,13 @@ impl<'a> Client<'a> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|a| clip(&text(&a["title"]), 100))
+                .map(|a| sanitize_segment(&text(&a["title"])))
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("/");
             let url = format!("{}/pages/viewpage.action?pageId={id}", self.c.base);
             let mut cat = if self.c.category.trim().is_empty() {
-                format!("Confluence/{space}")
+                format!("Confluence/{}", sanitize_segment(&space))
             } else {
                 self.c.category.clone()
             };
@@ -678,15 +737,22 @@ impl<'a> Client<'a> {
                 cat.push_str(&crumbs);
             }
             let mut md = remote::storage_markdown(storage);
+            let mut referenced = HashSet::new();
             if self.assets.is_some() {
                 static IMAGE: LazyLock<regex::Regex> =
                     LazyLock::new(|| regex::Regex::new(r"\[图片 ([^\]\r\n]{1,200})\]").unwrap());
-                let names = IMAGE
-                    .captures_iter(&md)
-                    .take(20)
-                    .map(|m| m[1].to_owned())
-                    .collect::<HashSet<_>>();
-                for name in names {
+                // Preserve deterministic appearance order instead of unordered HashSet iteration.
+                let mut names = Vec::new();
+                let mut seen = HashSet::new();
+                for m in IMAGE.captures_iter(&md) {
+                    let name = m[1].to_owned();
+                    referenced.insert(name.clone());
+                    if seen.insert(name.clone()) {
+                        names.push(name);
+                    }
+                }
+                let overflow = names.len().saturating_sub(20);
+                for name in names.into_iter().take(20) {
                     self.active()?;
                     let entry = self.get(
                         &format!("/content/{id}/child/attachment"),
@@ -707,11 +773,46 @@ impl<'a> Client<'a> {
                         md = md.replace(&format!("[图片 {name}]"), &format!("![{clean}]({path})"));
                     }
                 }
+                if overflow > 0 {
+                    md.push_str(&format!(
+                        "\n\n> 注：另有 {overflow} 张图片超过单条归档上限（20 张），保留原占位标记"
+                    ));
+                }
             }
+            static ATTACH_TAG: LazyLock<regex::Regex> =
+                LazyLock::new(|| regex::Regex::new(r"\[附件 ([^\]\r\n]{1,200})\]").unwrap());
+            for m in ATTACH_TAG.captures_iter(&md) {
+                referenced.insert(m[1].to_owned());
+            }
+            if let Some(att_list) = raw["children"]["attachment"]["results"].as_array() {
+                let mut extras = Vec::new();
+                for att in att_list {
+                    let name = clip(&text(&att["title"]), 120);
+                    if name.is_empty() || referenced.contains(&name) {
+                        continue;
+                    }
+                    let dl = att["_links"]["download"].as_str().unwrap_or("");
+                    let link = if !dl.is_empty() {
+                        self.asset_url(dl).map(|u| u.to_string()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    extras.push(if link.is_empty() {
+                        format!("- 附件 {name}")
+                    } else {
+                        format!("- 附件 {name} {link}")
+                    });
+                }
+                if !extras.is_empty() {
+                    md.push_str("\n\n## 附件\n");
+                    md.push_str(&extras.join("\n"));
+                }
+            }
+            let display_ver = row.version.split('+').next().unwrap_or(&row.version);
             (
                 format!(
-                    "> 空间 {space} / {crumbs} · 版本 {}\n> 来源 {url}\n\n{}",
-                    row.version, md
+                    "> 空间 {space} / {crumbs} · 版本 {display_ver}\n> 来源 {url}\n\n{}",
+                    md
                 ),
                 url,
                 cat,
@@ -722,12 +823,7 @@ impl<'a> Client<'a> {
         if self.jira() && !self.c.category.trim().is_empty() {
             category = self.c.category.clone();
         }
-        category = format!("{}/{}", self.c.space, category.trim_matches('/'));
-        let mut end = category.len().min(128);
-        while !category.is_char_boundary(end) {
-            end -= 1;
-        }
-        category.truncate(end);
+        category = join_category(&self.c.space, &category);
         if body.contains('\0') {
             for (start, _) in &mut row.boundaries {
                 *start -= body[..*start].matches('\0').count();
@@ -756,6 +852,62 @@ impl<'a> Client<'a> {
             location,
         ))
     }
+}
+fn clip_bytes(s: &str, max_bytes: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    let mut end = trimmed.len().min(max_bytes);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim().to_owned()
+}
+pub(super) fn sanitize_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let shortened: String = trimmed.chars().take(40).collect();
+    shortened.trim().to_owned()
+}
+fn join_category(space: &str, raw_path: &str) -> String {
+    let mut segs = Vec::new();
+    let sp = sanitize_segment(space);
+    if !sp.is_empty() {
+        segs.push(sp);
+    }
+    for part in raw_path.split('/') {
+        let s = sanitize_segment(part);
+        if !s.is_empty() {
+            segs.push(s);
+        }
+    }
+    let mut out = String::new();
+    for seg in segs {
+        let needed = if out.is_empty() {
+            seg.len()
+        } else {
+            1 + seg.len()
+        };
+        if out.len() + needed > 128 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&seg);
+    }
+    out
 }
 fn issue_key(s: &str) -> bool {
     s.split_once('-')

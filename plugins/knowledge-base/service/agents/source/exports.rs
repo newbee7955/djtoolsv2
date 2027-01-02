@@ -116,7 +116,7 @@ fn read_file(path: &Path, mut consume: impl FnMut(Value) -> Result<()>) -> Resul
 fn conversation_file(s: &str) -> bool {
     rx!(r"(?i)^conversations([-_.]\d+)?\.json$").is_match(s)
 }
-pub(super) fn scan_export(root: &Path) -> Result<Vec<Source>> {
+pub(super) fn scan_export(root: &Path) -> Result<(Vec<Source>, Vec<String>)> {
     let paths = if checked(root).is_ok() {
         vec![root.to_owned()]
     } else {
@@ -124,6 +124,7 @@ pub(super) fn scan_export(root: &Path) -> Result<Vec<Source>> {
     };
     ensure!(paths.len() <= 500, OVERSIZE);
     let mut result = vec![];
+    let mut warnings = vec![];
     let mut problem = false;
     for p in paths {
         let mark = file_mark(&p).context(CHANGED)?;
@@ -141,14 +142,15 @@ pub(super) fn scan_export(root: &Path) -> Result<Vec<Source>> {
             ensure!(local.len() <= 50000, OVERSIZE);
             Ok(())
         });
-        if read.is_err() {
+        if let Err(e) = read {
             problem = true;
+            warnings.push(format!("导出文件 {} 读取失败：{e}", basename(&p.to_string_lossy())));
             continue;
         }
         result.extend(local);
     }
     ensure!(!problem || !result.is_empty(), INVALID);
-    Ok(result)
+    Ok((result, warnings))
 }
 pub(super) fn read_export(row: &Source) -> Result<Vec<Event>> {
     let mut events = None;
@@ -165,12 +167,18 @@ fn chain(v: &Value) -> Result<Vec<Event>> {
     let mut current = get(v, &["current_node"]);
     if current.is_empty() {
         let parents: HashSet<_> = map.values().filter_map(|n| n["parent"].as_str()).collect();
-        let leaves = map
+        let mut leaves = map
             .keys()
             .filter(|k| !parents.contains(k.as_str()))
             .collect::<Vec<_>>();
-        ensure!(leaves.len() == 1, "会话的当前分支无法确定");
-        current = leaves[0];
+        ensure!(!leaves.is_empty(), "会话的当前分支无法确定");
+        // Prefer the latest leaf by message create_time/update_time when multiple branches exist.
+        leaves.sort_by_key(|k| {
+            let m = &map[k.as_str()]["message"];
+            let ts = time(m, &["create_time", "update_time"]);
+            (ts, k.as_str())
+        });
+        current = leaves.last().unwrap().as_str();
     }
     let mut seen = HashSet::new();
     let mut chain = vec![];
@@ -237,6 +245,18 @@ fn chain(v: &Value) -> Result<Vec<Event>> {
         });
         awaiting = role == "user";
     }
-    ensure!(!awaiting, INCOMPLETE);
+    if awaiting {
+        let had_assistant = events.iter().any(|e| e.role == "assistant");
+        if had_assistant {
+            while let Some(last) = events.last() {
+                if last.role == "assistant" {
+                    break;
+                }
+                events.pop();
+            }
+        } else {
+            bail!(INCOMPLETE);
+        }
+    }
     Ok(events)
 }

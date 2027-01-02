@@ -94,8 +94,32 @@ impl Studio {
             }
             PreviewRemote(settings) => {
                 self.library.ensure_ready()?;
-                let (source, items) = remote::fetch(&settings, self.prefs.proxy()?.as_deref())?;
-                self.preview(source, items)
+                let (source, items, warnings) =
+                    remote::fetch_with_report(&settings, self.prefs.proxy()?.as_deref())?;
+                let mut update = self.preview(source, items)?;
+                if !warnings.is_empty() {
+                    let note = warnings.join("；");
+                    match &mut update {
+                        Update::Knowledge(v) => {
+                            if v.notice.is_empty() {
+                                v.notice = note;
+                            } else {
+                                v.notice.push_str("；");
+                                v.notice.push_str(&note);
+                            }
+                        }
+                        Update::Notice(s) => {
+                            if s.is_empty() {
+                                *s = note;
+                            } else {
+                                s.push_str("；");
+                                s.push_str(&note);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(update)
             }
             Commit(nonce) => {
                 let p = self.pending.take().context("请重新选择来源")?;

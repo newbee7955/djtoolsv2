@@ -42,6 +42,35 @@ fn when(time: i64) -> String {
         .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
+fn when_utc(time: i64) -> String {
+    if time <= 0 {
+        return String::new();
+    }
+    DateTime::from_timestamp(time, 0)
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+fn sanitize_error(msg: &str, limit: usize) -> String {
+    let cleaned = msg
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return "未知错误".into();
+    }
+    // Redact common credential/header fragments if an upstream error echoes them.
+    let redacted = if cleaned.to_ascii_lowercase().contains("bearer ")
+        || cleaned.to_ascii_lowercase().contains("authorization")
+        || cleaned.to_ascii_lowercase().contains("token=")
+        || cleaned.to_ascii_lowercase().contains("password=")
+    {
+        "请求失败（详情已脱敏）".to_owned()
+    } else {
+        cleaned.to_owned()
+    };
+    redacted.chars().take(limit).collect()
+}
 fn clip(s: &str, limit: usize) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -336,13 +365,22 @@ fn connection(home: &Path) -> Result<Connection> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS connector_runs(
         connector INTEGER PRIMARY KEY,started INTEGER DEFAULT 0,cursor INTEGER DEFAULT 0,full INTEGER DEFAULT 0,revision INTEGER DEFAULT 0,status TEXT DEFAULT '',result TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS connector_items(
-        connector INTEGER, external TEXT,entry INTEGER, stamp TEXT, revision INTEGER, missing INTEGER DEFAULT 0,url TEXT,
+        connector INTEGER, external TEXT,entry INTEGER, stamp TEXT, revision INTEGER, missing INTEGER DEFAULT 0, skipped INTEGER DEFAULT 0, url TEXT,
         PRIMARY KEY(connector,external));
         CREATE INDEX IF NOT EXISTS connector_entry ON connector_items(entry);
         CREATE TABLE IF NOT EXISTS connector_fields(entry INTEGER PRIMARY KEY,category TEXT,tags TEXT);
         CREATE TABLE IF NOT EXISTS source_hashes(entry INTEGER PRIMARY KEY,bytes INTEGER,digest TEXT,archived INTEGER);
         CREATE TABLE IF NOT EXISTS source_library(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT NOT NULL);
         INSERT OR IGNORE INTO source_library(id,scope) VALUES(1,lower(hex(randomblob(16))));")?;
+    let has_skipped: bool = db
+        .prepare("SELECT 1 FROM pragma_table_info('connector_items') WHERE name='skipped'")?
+        .exists([])?;
+    if !has_skipped {
+        db.execute(
+            "ALTER TABLE connector_items ADD COLUMN skipped INTEGER DEFAULT 0",
+            [],
+        )?;
+    }
     runs::prepare(&db)?;
     Ok(db)
 }

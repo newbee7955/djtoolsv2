@@ -769,3 +769,195 @@ fn tray_scan_uses_existing_sources_without_a_model_or_window() -> Result<()> {
     assert_eq!(bg.0.items.len(), 1);
     Ok(())
 }
+
+#[test]
+fn guard_resets_per_message_and_preserves_bare_extension_prose() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let lines = [
+        json!({"sessionId":"leak","type":"user","timestamp":"2026-01-02T12:00:00Z","message":{"role":"user","content":"先看 unclosed\n```sh\necho secret_block"}}),
+        json!({"sessionId":"leak","type":"user","timestamp":"2026-01-02T12:01:00Z","message":{"role":"user","content":"Select config.rs 和 main.go 都需要保留说明。\nUpdate main.py 只是普通描述。"}}),
+        json!({"sessionId":"leak","type":"assistant","timestamp":"2026-01-02T12:02:00Z","message":{"role":"assistant","content":"已记录 config.rs 和 schema.sql 的文档位置。"}}),
+    ];
+    fs::write(
+        f.dir.join("projects/workspace/leak.jsonl"),
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )?;
+    f.enable(Kind::Claude)?;
+    let src = f.runtime.sources.values().next().unwrap();
+    let mat = privacy::prepare(src, "salt", false)?;
+    assert!(
+        mat.evidence.iter().any(|e| e.text.contains("config.rs") && e.text.contains("main.go")),
+        "unclosed fence or bare extension wiped prose: {:?}",
+        mat.evidence.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+    assert!(
+        mat.evidence.iter().any(|e| e.text.contains("Update main.py")),
+        "prose verb followed by extension wiped"
+    );
+    assert!(mat.warnings.iter().any(|w| w.contains("代码块")), "{:?}", mat.warnings);
+    Ok(())
+}
+
+#[test]
+fn claims_distinguish_requests_normalize_polarity_and_allow_confirmed_past_tense() {
+    assert!(claims::decision("请增加导出按钮").is_none());
+    assert!(claims::decision("please add retry button").is_none());
+    assert!(claims::decision("请把通知上限改为十条").is_some());
+    let a = Claim {
+        id: "a".into(),
+        kind: "decision".into(),
+        text: "禁止使用 Redis".into(),
+        evidence: vec![Evidence {
+            id: "e1".into(),
+            role: "user".into(),
+            text: "禁止使用 Redis".into(),
+            at: 1,
+        }],
+        ..Default::default()
+    };
+    let b = Claim {
+        id: "b".into(),
+        kind: "decision".into(),
+        text: "允许使用 Redis".into(),
+        evidence: vec![Evidence {
+            id: "e2".into(),
+            role: "user".into(),
+            text: "允许使用 Redis".into(),
+            at: 2,
+        }],
+        ..Default::default()
+    };
+    assert!(claims::conflict(&a, &b));
+
+    let mut mat = privacy::Material::default();
+    let e_pass = Evidence {
+        id: "p1".into(),
+        role: "tool".into(),
+        text: "通过 12 项测试".into(),
+        at: 1,
+    };
+    let e_fail = Evidence {
+        id: "p2".into(),
+        role: "tool".into(),
+        text: "退出码 1".into(),
+        at: 2,
+    };
+    mat.evidence.push(e_pass.clone());
+    mat.evidence.push(e_fail.clone());
+    mat.failed.insert("p2".into());
+    let fact = claims::recheck(
+        vec![Claim {
+            id: "f1".into(),
+            kind: "fact".into(),
+            text: "通过 12 项测试".into(),
+            evidence: vec![e_pass],
+            ..Default::default()
+        }],
+        &mat,
+    );
+    assert!(!fact[0].blocked.is_empty(), "Chinese test result should be countered by later failure");
+
+    // Multi-sentence selection exceeds legacy 12-sentence / 2400-char limit.
+    let mut big = privacy::Material::default();
+    for i in 0..20 {
+        big.evidence.push(Evidence {
+            id: format!("m{i}"),
+            role: "user".into(),
+            text: format!(
+                "必须保留第 {i} 项方案约束和边界说明。决定采用第 {i} 批验证策略防止回归问题发生。"
+            ),
+            at: i as i64,
+        });
+    }
+    let w = claims::Workflow::new(&big, 0);
+    assert!(w.progress.parts >= 1);
+    let picked = claims::selected(&big, 0);
+    assert!(picked.len() > 12, "expected >12 sentences, got {}", picked.len());
+
+    // Confirmed past-tense wording is allowed when user/tool evidence backs it.
+    let ev = vec![Evidence {
+        id: "u1".into(),
+        role: "user".into(),
+        text: "已修复缓存失效问题，测试通过".into(),
+        at: 1,
+    }];
+    assert!(
+        claims::approved_draft(
+            &json!({"kind":"decision","text":"已修复缓存失效问题。"}),
+            ev
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn transcripts_keep_unclosed_request_completed_prefix_and_latest_leaf() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let ag = f.dir.join("brain/s1/.system_generated/logs");
+    fs::create_dir_all(&ag)?;
+    fs::write(
+        ag.join("transcript.jsonl"),
+        concat!(
+            "{\"step_type\":\"user_input\",\"content\":\"<USER_REQUEST>必须保留完整前缀。\"}\n",
+            "{\"step_type\":\"run_command\",\"status\":\"completed\",\"exit_code\":0,\"output\":\"3 passed, add rollback button\"}\n",
+            "{\"step_type\":\"planner_response\",\"content\":\"说明文本中提到 [truncated] 不算截断。\"}\n",
+            "{\"step_type\":\"user_input\",\"content\":\"最后一轮尚未回复\"}\n"
+        ),
+    )?;
+    f.enable(Kind::Antigravity)?;
+    f.parse(Mode::Local)?;
+    let r = f.review()?;
+    assert!(r.claims.iter().any(|c| c.text.contains("必须保留完整前缀")), "{:?}", r.claims);
+    assert!(r.claims.iter().any(|c| c.kind == "fact" && c.blocked.is_empty()), "{:?}", r.claims);
+
+    // Multi-leaf ChatGPT export selects latest leaf by create_time.
+    let mut f2 = Fixture::new()?;
+    fs::write(
+        f2.dir.join("conversations.json"),
+        json!([{
+            "conversation_id":"multi",
+            "title":"多分支",
+            "mapping":{
+                "root":{"message":{"author":{"role":"user"},"create_time":10,"content":{"content_type":"text","parts":["必须选择最新分支。"]}}},
+                "old":{"parent":"root","message":{"author":{"role":"assistant"},"create_time":20,"content":{"content_type":"text","parts":["旧分支"]}}},
+                "new":{"parent":"root","message":{"author":{"role":"assistant"},"create_time":30,"content":{"content_type":"text","parts":["新分支"]}}}
+            }
+        }])
+        .to_string(),
+    )?;
+    fs::write(f2.dir.join("conversations-1.json"), "{broken json")?;
+    f2.enable(Kind::ChatGpt)?;
+    assert!(f2.view.warnings.iter().any(|w| w.contains("conversations-1.json")), "{:?}", f2.view.warnings);
+    f2.parse(Mode::Local)?;
+    let r2 = f2.review()?;
+    assert!(r2.claims.iter().any(|c| c.text.contains("新分支")) && !r2.claims.iter().any(|c| c.text.contains("旧分支")), "{:?}", r2.claims);
+    Ok(())
+}
+
+#[test]
+fn refresh_preserves_active_job() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.write("job", "把通知上限改为十条。")?;
+    f.enable(Kind::Claude)?;
+    let item = f.item();
+    let v = f.runtime.run(
+        &f.store,
+        &mut f.library,
+        &mut f.model,
+        Op::Parse {
+            item,
+            mode: Mode::Manual,
+            docs: false,
+            consent: Some("model".into()),
+        },
+    )?;
+    assert!(v.progress.is_some());
+    let refreshed = f.runtime.run(&f.store, &mut f.library, &mut f.model, Op::Refresh)?;
+    assert!(refreshed.progress.is_some());
+    assert!(refreshed.notice.contains("进行中"));
+    Ok(())
+}
