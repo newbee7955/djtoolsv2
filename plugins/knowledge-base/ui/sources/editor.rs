@@ -26,6 +26,9 @@ impl Desktop {
         let p = &mut self.desk.sources_panel;
         p.clear_token(w, cx);
         p.choices.clear();
+        p.choice_query.clear();
+        p.set("choice_filter", "", w, cx);
+        p.num_error.clear();
         p.scope.reset();
         p.choice_rows.reset();
         for (id, value) in [
@@ -45,6 +48,7 @@ impl Desktop {
         ] {
             p.set(id, &value, w, cx);
         }
+        p.edit_baseline = Some(c.clone());
         p.edit = Some(c);
         self.desk.sources.notice.clear();
         cx.notify()
@@ -62,14 +66,42 @@ impl Desktop {
         c.space = p.val("space", cx);
         c.kind = p.val("kind", cx);
         c.category = p.val("category", cx);
-        c.minutes = p.val("minutes", cx).parse().unwrap_or(0);
-        c.limit = p.val("limit", cx).parse().unwrap_or(0);
-        c.delay = p.val("delay", cx).parse().unwrap_or(u32::MAX);
+        let minutes = match p.val("minutes", cx).parse::<u32>() {
+            Ok(n) if (5..=1440).contains(&n) => n,
+            _ => {
+                let msg = "轮询间隔必须是 5 到 1440 之间的整数（分钟）".to_string();
+                self.desk.sources_panel.num_error = msg.clone();
+                self.alert(msg, cx);
+                return;
+            }
+        };
+        let limit = match p.val("limit", cx).parse::<usize>() {
+            Ok(n) if (1..=50000).contains(&n) => n,
+            _ => {
+                let msg = "条数上限必须是 1 到 50000 之间的整数".to_string();
+                self.desk.sources_panel.num_error = msg.clone();
+                self.alert(msg, cx);
+                return;
+            }
+        };
+        let delay = match p.val("delay", cx).parse::<u32>() {
+            Ok(n) if n <= 5000 => n,
+            _ => {
+                let msg = "请求间隔必须是 0 到 5000 之间的整数（毫秒）".to_string();
+                self.desk.sources_panel.num_error = msg.clone();
+                self.alert(msg, cx);
+                return;
+            }
+        };
+        let secret = p.val("token", cx);
+        self.desk.sources_panel.num_error.clear();
+        c.minutes = minutes;
+        c.limit = limit;
+        c.delay = delay;
         if c.base.is_empty() {
             self.alert("请先填写站点地址", cx);
             return;
         }
-        let secret = p.val("token", cx);
         let action = match kind {
             0 => "读取当前登录用户",
             1 => "读取项目或空间清单",
@@ -225,7 +257,25 @@ impl Desktop {
             ));
         }
         let jira = c.provider == Provider::Jira;
+        let running_notice = self
+            .desk
+            .sources
+            .states
+            .iter()
+            .find(|s| s.running)
+            .map(|s| format!("后台正在同步：{}", if s.progress.is_empty() { "进行中…" } else { &s.progress }));
         let cancel = |s: &mut Desktop, w: &mut Window, cx: &mut Ctx| {
+            if s.desk.sources_panel.is_edit_dirty(cx) {
+                s.confirm(
+                    "当前连接器配置有未保存的改动（含新输入的凭据），确认放弃并返回？",
+                    cx,
+                    |s, w, cx| {
+                        s.desk.sources_panel.clear_token(w, cx);
+                        s.source_send(S::Refresh, cx)
+                    },
+                );
+                return;
+            }
             s.desk.sources_panel.clear_token(w, cx);
             s.source_send(S::Refresh, cx)
         };
@@ -246,10 +296,35 @@ impl Desktop {
                 },
             ));
         if !p.choices.is_empty() {
-            let total = p.choices.len();
+            let query = p.choice_query.clone();
+            let filtered_choices: Vec<(String, String)> = p
+                .choices
+                .iter()
+                .filter(|(key, name)| {
+                    query.is_empty()
+                        || key.to_lowercase().contains(&query)
+                        || name.to_lowercase().contains(&query)
+                })
+                .cloned()
+                .collect();
+            let total_all = p.choices.len();
+            let total = filtered_choices.len();
             let loaded = p.scope.loaded(24, total);
             let epoch = p.scope.epoch;
             let groups = loaded.div_ceil(8);
+            scope = scope.child(
+                row()
+                    .flex_wrap()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(160.))
+                            .child(kit::search(&p.fields["choice_filter"])),
+                    )
+                    .child(hint(format!("匹配 {total} / {total_all} 项"))),
+            );
             let list = p.choice_rows.render(groups + 1, cx, move |s, i, cx| {
                 if i >= groups {
                     return kit::more(
@@ -273,8 +348,8 @@ impl Desktop {
                 }
                 let p = &s.desk.sources_panel;
                 let keys = split(&p.val("keys", cx));
-                let mut options = row().flex_wrap().pb_2();
-                for (key, name) in p.choices.iter().take(loaded).skip(i * 8).take(8) {
+                let mut options = row().flex_wrap().gap_1().pb_2();
+                for (key, name) in filtered_choices.iter().take(loaded).skip(i * 8).take(8) {
                     let selected = keys.contains(key);
                     let k = key.clone();
                     options = options.child(small(
@@ -305,23 +380,33 @@ impl Desktop {
                 "页面 ID，可用逗号分隔。包含指定页面及全部子页，可以与空间合并。",
             ));
         }
-        scope = scope.child(row().child(p.field("labels", "筛选标签")).child(p.field(
-            "extra",
-            if jira {
-                "附加 JQL 条件"
-            } else {
-                "附加 CQL 条件"
-            },
-        )));
+        scope = scope.child(
+            row()
+                .flex_wrap()
+                .w_full()
+                .gap_3()
+                .child(p.field("labels", "筛选标签"))
+                .child(p.field(
+                    "extra",
+                    if jira {
+                        "附加 JQL 条件"
+                    } else {
+                        "附加 CQL 条件"
+                    },
+                )),
+        );
         col()
             .flex_none()
             .w_full()
             .gap_3()
+            .when_some(running_notice, |el, msg| {
+                el.child(banner(BadgeTone::Accent, msg))
+            })
             .child(page_header(
                 title(format!(
-                    "{} {:?} 连接器",
+                    "{} {} 连接器",
                     if c.id == 0 { "接入" } else { "编辑" },
-                    c.provider
+                    provider_label(c.provider)
                 )),
                 kb_btn_bar()
                     .child(btn(cx, "edit-back", "取消", false, cancel))
@@ -360,6 +445,7 @@ impl Desktop {
                     })
                     .child(
                         row()
+                            .flex_wrap()
                             .w_full()
                             .gap_3()
                             .child(p.field("name", "连接器名称"))
@@ -387,6 +473,7 @@ impl Desktop {
                     ))
                     .child(
                         row()
+                            .flex_wrap()
                             .w_full()
                             .gap_3()
                             .when(c.basic, |r| r.child(p.field("account", "用户名或邮箱")))
@@ -436,6 +523,7 @@ impl Desktop {
                     .child(types)
                     .child(
                         row()
+                            .flex_wrap()
                             .w_full()
                             .gap_3()
                             .child(p.field("space", "知识库空间"))
@@ -500,8 +588,12 @@ impl Desktop {
                             cx.notify();
                         }),
                     ))
+                    .when(!p.num_error.is_empty(), |r| {
+                        r.child(banner(BadgeTone::Danger, p.num_error.clone()))
+                    })
                     .child(
                         row()
+                            .flex_wrap()
                             .w_full()
                             .gap_3()
                             .child(p.field("minutes", "轮询间隔（分钟）"))
@@ -526,8 +618,8 @@ impl Desktop {
             if current.provider == provider || current.id != 0 {
                 return;
             }
-            if p.val("name", cx) == format!("{:?}", current.provider) {
-                p.set("name", &format!("{provider:?}"), w, cx);
+            if p.val("name", cx) == provider_label(current.provider) {
+                p.set("name", provider_label(provider), w, cx);
             }
         }
         for id in ["keys", "pages", "extra", "labels"] {

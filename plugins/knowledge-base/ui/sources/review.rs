@@ -84,25 +84,21 @@ impl Desktop {
             PlanMode::Reconcile => "全量核对",
             PlanMode::Incremental => "增量同步",
         };
-        let mut groups = row().flex_wrap();
+        let mut groups = row().flex_wrap().gap_2();
         for (i, a) in ACTIONS.into_iter().enumerate() {
             if plan.counts[i] == 0 {
                 continue;
             }
             let selected = p.groups[i] && !p.exceptions.values().any(|x| *x == a);
-            groups = groups.child(small(
+            groups = groups.child(checkbox(
                 cx,
                 format!("group-{i}"),
-                format!(
-                    "{} {} {}",
-                    if selected { "✓" } else { "○" },
-                    a.label(),
-                    plan.counts[i]
-                ),
+                format!("{} {}", a.label(), plan.counts[i]),
                 selected,
-                move |s, _, cx| {
+                false,
+                move |s, next, _, cx| {
                     let p = &mut s.desk.sources_panel;
-                    p.groups[i] = !selected;
+                    p.groups[i] = next;
                     p.exceptions.retain(|_, group| *group != a);
                     cx.notify();
                 },
@@ -378,7 +374,7 @@ impl Desktop {
                 ),
             );
         }
-        if n.is_none() && v.local.iter().any(|item| item.connector == 0) {
+        if n.is_none() && v.has_local_unlinked() {
             page = page.child(
                 row()
                     .flex_wrap()
@@ -491,7 +487,7 @@ impl Desktop {
                     )
                 },
             ));
-        } else if v.local.iter().any(|i| i.connector == 0) {
+        } else if v.has_local_unlinked() {
             actions = actions
                 .child(btn(cx, "local-sync", "同步所选", true, |s, _, cx| {
                     s.local_confirm(

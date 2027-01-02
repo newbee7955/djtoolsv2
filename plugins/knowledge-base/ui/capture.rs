@@ -21,6 +21,8 @@ pub(crate) struct Panel {
     limit: Entity<InputState>,
     selected: HashSet<usize>,
     pending: VecDeque<usize>,
+    interrupted_pending: usize,
+    last_prefs: Option<(String, String, String)>,
     token: u64,
 
     shot: Option<u32>,
@@ -70,6 +72,8 @@ impl Panel {
             limit: cx.new(|cx| InputState::new(w, cx).placeholder("MiB")),
             selected: HashSet::new(),
             pending: VecDeque::new(),
+            interrupted_pending: 0,
+            last_prefs: None,
             token: 0,
             archive: None,
             shot: None,
@@ -175,12 +179,35 @@ impl Desktop {
         }
         d.count = v.vectors;
         self.notice = v.notice.clone();
-        for (entry, value) in [
-            (&p.clip, v.prefs.clipboard.clone()),
-            (&p.shot_key, v.prefs.screenshot.clone()),
-            (&p.limit, v.prefs.limit_mb.to_string()),
+        let incoming_prefs = (
+            v.prefs.clipboard.clone(),
+            v.prefs.screenshot.clone(),
+            v.prefs.limit_mb.to_string(),
+        );
+        let prev_prefs = p.last_prefs.replace(incoming_prefs.clone());
+        let switched = d.capture.switched;
+        for (entry, value, prev) in [
+            (
+                &p.clip,
+                &incoming_prefs.0,
+                prev_prefs.as_ref().map(|x| &x.0),
+            ),
+            (
+                &p.shot_key,
+                &incoming_prefs.1,
+                prev_prefs.as_ref().map(|x| &x.1),
+            ),
+            (
+                &p.limit,
+                &incoming_prefs.2,
+                prev_prefs.as_ref().map(|x| &x.2),
+            ),
         ] {
-            entry.update(cx, |f, cx| f.set_value(value, w, cx));
+            let current = entry.read(cx).value().to_string();
+            let dirty = prev.is_some_and(|old| current != *old && current != *value);
+            if switched || prev.is_none() || !dirty {
+                entry.update(cx, |f, cx| f.set_value(value.clone(), w, cx));
+            }
         }
         if p.token != v.token {
             p.cards.retain(|a| !matches!(a, Action::Process { .. }));
@@ -191,6 +218,7 @@ impl Desktop {
                 .update(cx, |f, cx| f.set_value(String::new(), w, cx));
             p.archive = None;
             p.pending.clear();
+            p.interrupted_pending = 0;
             p.history.reset();
             // Never silently include an earlier scan in a new Explorer selection.
             let start = match v.queued {
@@ -285,7 +313,18 @@ impl Desktop {
                         return;
                     }
                     if s.busy || s.desk.page != Page::Capture {
+                        let remaining = s.desk.capture_panel.pending.len();
                         s.desk.capture_panel.pending.clear();
+                        s.desk.capture_panel.classify = None;
+                        if remaining > 0 {
+                            s.desk.capture_panel.interrupted_pending = remaining;
+                            s.alert(
+                                format!(
+                                    "已暂停批量收录：切换页面或忙时剩余 {remaining} 项未处理，已撤销本次批量 AI 授权"
+                                ),
+                                cx,
+                            );
+                        }
                         return;
                     }
                     s.next_capture(cx)
@@ -340,7 +379,24 @@ impl Desktop {
                 }));
         }
         head_right = head_right.child(small(cx, "drop-scan", "清空", false, |s, _, cx| {
-            s.capture_request(Action::DropScan, cx)
+            let p = &s.desk.capture_panel;
+            let active = p.pending.len();
+            let count = s.desk.capture.files.len();
+            if active > 0 || count > 0 {
+                let msg = if active > 0 {
+                    format!("批量收录正在进行（剩余 {active} 项），确定停止并清空当前核对列表？")
+                } else {
+                    format!("清空当前 {count} 个待核对文件？不会删除磁盘原文件。")
+                };
+                s.confirm(msg, cx, |s, _, cx| {
+                    s.desk.capture_panel.pending.clear();
+                    s.desk.capture_panel.classify = None;
+                    s.desk.capture_panel.interrupted_pending = 0;
+                    s.capture_request(Action::DropScan, cx)
+                });
+            } else {
+                s.capture_request(Action::DropScan, cx)
+            }
         }));
         if p.pending.is_empty() && !v.preview.as_ref().is_some_and(|t| t.from_confirmation) {
             head_right = head_right.child(btn(
@@ -353,6 +409,7 @@ impl Desktop {
                     let mut order: Vec<_> = p.selected.iter().copied().collect();
                     order.sort_unstable();
                     p.classify = None;
+                    p.interrupted_pending = 0;
                     p.batch = (p.category.read(cx).value().to_string(), p.private);
                     p.pending = order.into();
                     s.next_capture(cx)
@@ -508,6 +565,24 @@ impl Desktop {
                     ))
                     .child(hint("文件 100 MiB · 提取文本 512 KiB · 知识正文 2 MiB")),
             )
+            .when(!p.pending.is_empty(), |el| {
+                el.child(banner(
+                    BadgeTone::Accent,
+                    format!(
+                        "正在批量收录（剩余 {} 项），切换标签页会暂停队列并撤销本次批量 AI 授权。",
+                        p.pending.len()
+                    ),
+                ))
+            })
+            .when(p.pending.is_empty() && p.interrupted_pending > 0, |el| {
+                el.child(banner(
+                    BadgeTone::Warning,
+                    format!(
+                        "上次批量收录已暂停，仍有 {} 项未处理。可重新核对勾选后点击「收录所选」。",
+                        p.interrupted_pending
+                    ),
+                ))
+            })
             .child(self.preview_panel(cx, true))
             .child(card_divider());
         for (i, f) in v.files.iter().enumerate() {
@@ -559,32 +634,50 @@ impl Desktop {
                     },
                 ));
             }
-            if f.image
-                && !f.blocked
-                && v.prefs.ai
-                && !self.desk.options.private_first
-                && !p.private
-                && p.category.read(cx).value().trim().is_empty()
-            {
-                r = r.child(small(
-                    cx,
-                    format!("vision-file-{i}"),
-                    "视觉模型收录",
-                    false,
-                    move |s, _, cx| {
-                        let Some(model) = s.desk.ai.chat("vision-ingest") else {
-                            return s.alert("请先在应用设置中分配图片收录模型", cx);
-                        };
-                        let msg = format!("将向 {} 的 {} 发送这一张图片的缩略图，并收录识别结果。请确认画面中没有密钥、隐私或受限内容。", model.base_url, model.model);
-                        let op = Action::Process {
-                            token: s.desk.capture.token,
-                            index: i,
-                            archive: s.desk.capture_panel.archive,
-                            vision: Some(dj_studio::selection(model)),
-                        };
-                        s.confirm(msg, cx, move |s, _, cx| s.capture_request(op, cx));
-                    },
-                ));
+            if f.image && !f.blocked {
+                let category_filled = !p.category.read(cx).value().trim().is_empty();
+                let disabled_reason = if !v.prefs.ai {
+                    Some("已关闭知识库 AI 处理，请在「收录设置」中开启")
+                } else if self.desk.options.private_first {
+                    Some("已开启默认私密模式，禁止发送图片到外部模型")
+                } else if p.private {
+                    Some("本批已设为私密，取消私密后方可使用视觉模型收录")
+                } else if category_filled {
+                    Some("已填写空间/分类前缀，留空后方可使用视觉模型自动收录")
+                } else {
+                    None
+                };
+                if let Some(reason) = disabled_reason {
+                    r = r.child(kit::tool(
+                        cx,
+                        format!("vision-file-{i}"),
+                        "camera",
+                        "视觉模型收录",
+                        reason,
+                        kit::ActionStyle::Disabled,
+                        |_, _, _| {},
+                    ));
+                } else {
+                    r = r.child(small(
+                        cx,
+                        format!("vision-file-{i}"),
+                        "视觉模型收录",
+                        false,
+                        move |s, _, cx| {
+                            let Some(model) = s.desk.ai.chat("vision-ingest") else {
+                                return s.alert("请先在应用设置中分配图片收录模型", cx);
+                            };
+                            let msg = format!("将向 {} 的 {} 发送这一张图片的缩略图，并收录识别结果。请确认画面中没有密钥、隐私或受限内容。", model.base_url, model.model);
+                            let op = Action::Process {
+                                token: s.desk.capture.token,
+                                index: i,
+                                archive: s.desk.capture_panel.archive,
+                                vision: Some(dj_studio::selection(model)),
+                            };
+                            s.confirm(msg, cx, move |s, _, cx| s.capture_request(op, cx));
+                        },
+                    ));
+                }
             }
             ui = ui.child(
                 r.child(div().flex_1().min_w_0().truncate().child(f.name.clone()))
