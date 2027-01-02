@@ -313,7 +313,7 @@ impl Workspace {
             .or_else(|| list.last())
             .map(|&i| self.panes[i].id.clone());
     }
-    pub fn prune(&mut self) -> bool {
+    pub fn prune_for(&mut self, managed: Option<&str>) -> bool {
         let mut changed = false;
         for i in (0..self.panes.len()).rev() {
             if self.panes[i].alive() {
@@ -326,7 +326,11 @@ impl Workspace {
                 }
             }
             if self.active.as_ref() == Some(&p.id) {
-                self.fallback(i)
+                if managed == Some(p.id.as_str()) {
+                    self.active = None;
+                } else {
+                    self.fallback(i);
+                }
             }
             changed = true;
         }
@@ -366,5 +370,44 @@ mod tests {
         ui.fallback(1);
         assert!(ui.active.is_none());
         assert_eq!(ui.cycle(false), None);
+    }
+    #[test]
+    fn managed_prune_returns_home_without_falling_back_to_sibling_tab() {
+        let make = || {
+            let mut ui = Workspace::default();
+            for (id, pid) in [("a", 0), ("b", 1), ("c", 0)] {
+                ui.panes.push(Pane {
+                    id: id.into(),
+                    pid,
+                    owner: pid * 2,
+                    view: null_mut(),
+                    controller: null_mut(),
+                    hidden_since: Default::default(),
+                    level: Default::default(),
+                    frame: null_mut(),
+                });
+            }
+            ui
+        };
+        let mut ui = make();
+        ui.active = Some("b".into());
+        assert!(ui.prune_for(Some("b")));
+        assert!(ui.find("b").is_none());
+        assert!(ui.active.is_none());
+
+        let mut ui = make();
+        ui.active = Some("b".into());
+        assert!(ui.prune_for(None));
+        assert_eq!(ui.active.as_deref(), Some("c"));
+
+        let mut ui = make();
+        ui.active = Some("a".into());
+        assert!(ui.prune_for(Some("b")));
+        assert_eq!(ui.active.as_deref(), Some("a"));
+
+        let mut ui = make();
+        ui.active = None;
+        assert!(ui.prune_for(Some("b")));
+        assert!(ui.active.is_none());
     }
 }

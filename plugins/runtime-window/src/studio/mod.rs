@@ -877,6 +877,9 @@ impl Desktop {
             w.remove_window();
         }
     }
+    pub(crate) fn finishing_close(&self) -> bool {
+        self.desk.finish
+    }
     fn dispatch(&mut self, op: Op, cx: &mut Ctx) {
         if self.busy {
             return;

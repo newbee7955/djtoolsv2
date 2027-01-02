@@ -202,6 +202,7 @@ python -X utf8 -B tools/installer/build.py dist/Doujiao2-2.0.4-win-x64.zip --sha
 - 只修改应用设置界面或控制器时，用 `./build.ps1 -Plugin settings` 生成独立插件包。这个命令不会生成新的 `dj-services.exe`。
 - 修改 `dj-profile` 时重新构建受影响的调用方。公共库编入各个程序，替换设置包不会更新其他插件已编入的代码。修改公共服务、宿主或发行文件后，用 `./build.ps1` 构建完整包。需要独立升级测试包时追加 `-UpgradeSample`。
 - 完整包包含 `dj-core.exe`、`dj-services.exe`、共享运行时、十六个基础包和发行资料。`SHA256SUMS.txt` 与 `SHA256SUMS.sig` 由构建脚本生成。不要手工替换其中一个程序或仅刷新摘要。安装主程序更新时必须核验发布密钥、版本和全部成员。
+- 单插件构建仅编译 `dj-gpui` 和 `dj-plugin-window`，跳过冗余的 `dj-ui` 编译（仅 `-Plugin all/runtime` 传入 `-IncludeRenderer` 构建 `dj-ui.exe`）；UI 继续使用默认 `target/` 以保持 `dj_gpui_v1.dll` 的 ABI 哈希与已发布运行时一致。
 
 ## 验证矩阵
 
@@ -225,6 +226,7 @@ cargo fmt --manifest-path native/Cargo.toml --check
 cargo fmt --all --check
 ./tests/native-split.ps1
 cargo test --manifest-path native/Cargo.toml --locked --target-dir target/host
+# 日常开发与单测走 dev profile（已开启 incremental 并对第三方依赖启用 opt-level = 2），无需 --release
 cargo test --locked -p dj-profile
 python -B tests/ui-contract.py
 ./tests/native-split.ps1

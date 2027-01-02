@@ -31,7 +31,10 @@ dj-plugin-sdk = { path = "crates/plugin-sdk" }
 
 [profile.dev]
 debug = 0
-incremental = false
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 2

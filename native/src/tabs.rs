@@ -144,7 +144,8 @@ impl Manager {
         }
         let id = row.app.id.clone();
         let capture = is_capture(&args);
-        self.space.prune();
+        let managed = self.managed_target().map(str::to_owned);
+        self.space.prune_for(managed.as_deref());
         if let Some(n) = self.space.find(&id) {
             if capture {
                 notify_capture(&self.space.panes[n]);

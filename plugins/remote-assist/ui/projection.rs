@@ -26,6 +26,7 @@ impl Picture {
         ((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b))
             .then(|| ((a * 65535.).round() as u16, (b * 65535.).round() as u16))
     }
+    #[cfg(test)]
     pub(crate) fn pointer(self, (x, y): (u16, u16)) -> (f32, f32) {
         (
             self.x + self.width * x as f32 / 65535.,

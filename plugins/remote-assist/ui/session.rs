@@ -334,28 +334,6 @@ impl Desktop {
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             );
-            if v.cursor != "hidden" {
-                if let Some(area) = picture_box(cell.get(), v.width, v.height) {
-                    let (x, y) = area.pointer(v.pointer);
-                    let icon = match v.cursor.as_str() {
-                        "text" => "Ⅰ",
-                        "hand" => "☝",
-                        "wait" => "◷",
-                        "cross" => "＋",
-                        _ => "↖",
-                    };
-                    surface = surface.child(
-                        div()
-                            .absolute()
-                            .left(px(x))
-                            .top(px(y))
-                            .text_color(rgb(kit::tokens().on_accent))
-                            .bg(rgb(kit::tokens().accent))
-                            .rounded(kit::radius())
-                            .child(icon),
-                    );
-                }
-            }
         } else {
             surface = surface.child(kit::empty("正在等待伙伴画面…", true))
         }

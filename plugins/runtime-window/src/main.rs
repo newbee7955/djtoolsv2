@@ -159,9 +159,10 @@ impl Desktop {
                         }
                         Server::Failed(e) => s.failed(e, cx),
                         Server::RequestQuit => {
-                            dock::activate(w);
                             if s.should_close(true, cx) {
                                 s.end_session(w)
+                            } else if !s.finishing_close() {
+                                dock::activate(w);
                             }
                         }
                     })

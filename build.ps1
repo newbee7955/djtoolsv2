@@ -62,12 +62,15 @@ function Invoke-DoujiaoTool {
 # Only the UI SDK, renderer and native view use dynamic Rust linkage. Keep
 # controllers, the management host and the sandbox workers self-contained.
 function Invoke-DoujiaoUi {
-    param([string]$Mode, [string]$Operation='build')
+    param([string]$Mode, [string]$Operation='build', [switch]$IncludeRenderer)
     $prior = $env:RUSTC_WORKSPACE_WRAPPER
     try {
         $env:RUSTC_WORKSPACE_WRAPPER = $wrapper
         $features = ($Mode.Split(',') | ForEach-Object { "dj-plugin-window/$_" }) -join ','
-        $flags = @($Operation,'--release','--locked','-p','dj-gpui','-p','dj-ui','-p','dj-plugin-window','--no-default-features','--features',$features)
+        $packages = @('-p','dj-gpui')
+        if ($IncludeRenderer) { $packages += @('-p','dj-ui') }
+        $packages += @('-p','dj-plugin-window')
+        $flags = @($Operation,'--release','--locked') + $packages + @('--no-default-features','--features',$features)
         if ($Operation -eq 'test') { $flags += @('--lib','--bins') }
         Invoke-DoujiaoCargo @flags
     } finally { $env:RUSTC_WORKSPACE_WRAPPER=$prior }
@@ -114,7 +117,7 @@ try {
     }
     # All 16 plugins depend on the updated shared render contract.
     if ($Plugin -in 'all','runtime') {
-        Invoke-DoujiaoUi 'markdown'
+        Invoke-DoujiaoUi 'markdown' -IncludeRenderer
         $std = @(Get-ChildItem -Path (Join-Path (rustc --print target-libdir) 'std-*.dll'))
         if ($std.Count -ne 1) { throw 'Expected the matching Rust std DLL' }
         $stdlib=$std[0].Name

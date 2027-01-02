@@ -393,7 +393,8 @@ impl Manager {
                 self.market.percent = 0;
                 let app = o.app.clone();
                 self.market.installing = Some(o);
-                self.job(move |h| {
+                let target = app.id.clone();
+                self.job(Some(target), move |h| {
                     h.install(&temp.path().join("package.djn"), Some(&app))
                         .map(|_| false)
                 })?;

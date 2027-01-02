@@ -132,6 +132,13 @@ def release(args):
         require(
             args.base or any(files.glob("*.zip")), "No new plugin version to publish"
         )
+        if args.base and args.previous and not any(files.glob("*.zip")):
+            shutil.copyfile(args.previous / "plugins.json", files / "plugins.json")
+            shutil.copyfile(args.previous / "plugins.sig", files / "plugins.sig")
+            run("--verify-catalog", files / "plugins.json", files / "plugins.sig")
+            build_online(args.base.resolve(strict=True), files, work, dest, run)
+            print("Reused verified plugin catalog for host release (0 new packages)")
+            return
         index = dict(
             schema=1,
             generation=generation,

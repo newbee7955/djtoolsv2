@@ -400,6 +400,14 @@ unsafe fn new_frame(class: &str, title: &str, owner: HWND) -> Result<HWND> {
     ensure!(!window.is_null(), "无法创建主窗口");
     Ok(window)
 }
+struct Job {
+    rx: mpsc::Receiver<Result<bool>>,
+    target: Option<String>,
+    blocked_activate: bool,
+}
+fn suppress_job_activation(job: Option<&Job>, id: &str, dirty: bool) -> bool {
+    job.is_some_and(|job| job.target.as_deref() == Some(id)) && !dirty
+}
 struct Manager {
     w: HWND,
     host: Arc<Host>,
@@ -422,10 +430,13 @@ struct Manager {
     last_active: Option<String>,
     theme: dj_visual::Watcher,
     root: PathBuf,
-    job: Option<mpsc::Receiver<Result<bool>>>,
+    job: Option<Job>,
     changed: Option<std::time::SystemTime>,
 }
 impl Manager {
+    pub(super) fn managed_target(&self) -> Option<&str> {
+        self.job.as_ref().and_then(|job| job.target.as_deref())
+    }
     fn title(&self, id: &str) -> String {
         self.rows
             .iter()
@@ -637,7 +648,16 @@ impl Manager {
         {
             match msg - REGISTER {
                 0 => {}
-                1 => self.select(i),
+                1 => {
+                    let id = self.space.panes[i].id.clone();
+                    if suppress_job_activation(self.job.as_ref(), &id, self.dirty.contains(&id)) {
+                        if let Some(job) = self.job.as_mut() {
+                            job.blocked_activate = true;
+                        }
+                    } else {
+                        self.select(i);
+                    }
+                }
                 2 => self.close_id(self.space.panes[i].id.clone()),
                 3 | 4 => {
                     if !self.space.panes[i].floating() {
@@ -668,7 +688,8 @@ impl Manager {
         if msg != REGISTER {
             return Ok(());
         }
-        self.space.prune();
+        let managed = self.managed_target().map(str::to_owned);
+        self.space.prune_for(managed.as_deref());
         if self.changed != self.stamp() {
             self.refresh()?;
         }
@@ -713,12 +734,20 @@ impl Manager {
         }
         Ok(())
     }
-    fn job(&mut self, f: impl FnOnce(&Host) -> Result<bool> + Send + 'static) -> Result<()> {
+    fn job(
+        &mut self,
+        target: Option<String>,
+        f: impl FnOnce(&Host) -> Result<bool> + Send + 'static,
+    ) -> Result<()> {
         ensure!(self.job.is_none(), "有插件正在更新，请稍后再试");
         let (tx, rx) = mpsc::channel();
         let host = self.host.clone();
         let launches = std::mem::take(&mut self.launches);
-        self.job = Some(rx);
+        self.job = Some(Job {
+            rx,
+            target,
+            blocked_activate: false,
+        });
         self.note = "正在处理，请稍候…".into();
         self.layout(false);
         std::thread::spawn(move || {
@@ -731,7 +760,8 @@ impl Manager {
         Ok(())
     }
     fn check(&mut self) -> Result<()> {
-        let mut rebuild = self.space.prune();
+        let managed = self.managed_target().map(str::to_owned);
+        let mut rebuild = self.space.prune_for(managed.as_deref());
         if let Some(next) = self.theme.poll(&self.root) {
             self.apply_theme(next);
             rebuild = true;
@@ -768,15 +798,21 @@ impl Manager {
                 }
             }
         }
-        if let Some(rx) = &self.job {
-            let answer = match rx.try_recv() {
+        if let Some(job) = &self.job {
+            let answer = match job.rx.try_recv() {
                 Ok(v) => Some(v),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(_) => Some(Err(anyhow::anyhow!("插件管理任务已中断"))),
             };
             if let Some(answer) = answer {
-                self.job = None;
+                let job = self.job.take().unwrap();
+                self.space.prune_for(job.target.as_deref());
                 let installed = self.market.installing.take();
+                if answer.is_err() && job.blocked_activate {
+                    if let Some(i) = job.target.as_deref().and_then(|id| self.space.find(id)) {
+                        self.select(i);
+                    }
+                }
                 if let (Some(offer), Err(error)) = (&installed, &answer) {
                     self.note = format!("{} · {error}", offer.app.title);
                     self.market.failed.push((offer.clone(), error.to_string()));
@@ -862,7 +898,7 @@ impl Manager {
                 self.market.quitting = true;
                 self.control_download(STOP_DOWNLOAD)?;
             }
-            QUIT => self.job(|host| {
+            QUIT => self.job(None, |host| {
                 for id in host.store.list()?.keys() {
                     host.stop(id)?;
                 }
@@ -912,7 +948,8 @@ impl Manager {
                 };
                 let app = self.host.store.inspect(&path)?;
                 if ask(self.w,&format!("安装或升级 {} {}？\n\n{}\n\n原生插件以当前用户权限运行。更新会关闭目标插件，请先保存其内容。",app.title,app.version,app.summary)){
-                    self.job(move|h|h.install(&path,Some(&app)).map(|_|false))?;
+                    let target = app.id.clone();
+                    self.job(Some(target), move|h|h.install(&path,Some(&app)).map(|_|false))?;
                 }
             }
             TAB..=999 => {
@@ -1004,7 +1041,7 @@ impl Manager {
                                 a.version
                             ),
                         ) {
-                            self.job(move |h| h.install(&path, Some(&a)).map(|_| false))?;
+                            self.job(Some(id), move |h| h.install(&path, Some(&a)).map(|_| false))?;
                         }
                         return Ok(());
                     }
@@ -1031,7 +1068,8 @@ impl Manager {
                     STATE => Action::Enable,
                     _ => return Ok(()),
                 };
-                self.job(move |h| h.change(&id, op).map(|_| false))?;
+                let target = id.clone();
+                self.job(Some(target), move |h| h.change(&id, op).map(|_| false))?;
             }
             _ => {}
         }
@@ -1276,5 +1314,35 @@ pub fn run(
             DispatchMessageW(&msg);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn suppresses_activation_only_for_clean_managed_target() {
+        let (_tx, rx) = mpsc::channel();
+        let job = Job {
+            rx,
+            target: Some("remote-assist".into()),
+            blocked_activate: false,
+        };
+        assert!(suppress_job_activation(Some(&job), "remote-assist", false));
+        assert!(!suppress_job_activation(Some(&job), "remote-assist", true));
+        assert!(!suppress_job_activation(Some(&job), "settings", false));
+        assert!(!suppress_job_activation(None, "remote-assist", false));
+
+        let (_tx, rx) = mpsc::channel();
+        let quit_job = Job {
+            rx,
+            target: None,
+            blocked_activate: false,
+        };
+        assert!(!suppress_job_activation(
+            Some(&quit_job),
+            "remote-assist",
+            false
+        ));
     }
 }
