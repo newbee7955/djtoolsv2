@@ -157,6 +157,17 @@ pub(super) fn details(
     filter: String,
     offset: usize,
 ) -> Result<Details> {
+    details_by_status(db, id, run, filter, String::new(), offset)
+}
+
+pub(super) fn details_by_status(
+    db: &Connection,
+    id: u64,
+    run: i64,
+    filter: String,
+    status: String,
+    offset: usize,
+) -> Result<Details> {
     ensure!(
         matches!(
             filter.as_str(),
@@ -164,19 +175,36 @@ pub(super) fn details(
         ),
         "无效阶段"
     );
-    let total: usize = db.query_row(
-        "SELECT count(*) FROM kb_connector_item WHERE run=?1 AND (?2='' OR step=?2)",
-        params![run, filter],
-        |r| r.get(0),
-    )?;
+    let mut exact = "";
+    let status_sql = match status.as_str() {
+        "" | "全部" => "1=1",
+        "失败" => "status IN ('失败','已阻止','整理未完成','已中断')",
+        "跳过" | "已跳过" => "status='已跳过'",
+        "成功" => "status IN ('待审核','已保护')",
+        s @ (
+            "待审核" | "已保护" | "已阻止" | "整理未完成" | "已中断" | "待处理" | "需重新授权"
+            | "已取消"
+        ) => {
+            exact = s;
+            "status=?3"
+        }
+        _ => bail!("无效状态"),
+    };
+    let count_sql = format!(
+        "SELECT count(*) FROM kb_connector_item WHERE run=?1 AND (?2='' OR step=?2) AND {status_sql} AND (?3='' OR status=?3)"
+    );
+    let total: usize = db.query_row(&count_sql, params![run, filter, exact], |r| r.get(0))?;
     let failures = db.query_row(
         "SELECT count(*) FROM kb_connector_item WHERE run=? AND status='失败'",
         [run],
         |r| r.get(0),
     )?;
-    let mut stmt=db.prepare("SELECT number,external,step,status,reason,entry,version FROM kb_connector_item WHERE run=?1 AND (?2='' OR step=?2) ORDER BY number LIMIT ?3 OFFSET ?4")?;
+    let list_sql = format!(
+        "SELECT number,external,step,status,reason,entry,version FROM kb_connector_item WHERE run=?1 AND (?2='' OR step=?2) AND {status_sql} AND (?3='' OR status=?3) ORDER BY number LIMIT ?4 OFFSET ?5"
+    );
+    let mut stmt = db.prepare(&list_sql)?;
     let items = stmt
-        .query_map(params![run, filter, PAGE, offset], |r| {
+        .query_map(params![run, filter, exact, PAGE, offset], |r| {
             Ok(RunItem {
                 number: r.get(0)?,
                 external: r.get(1)?,
@@ -196,4 +224,101 @@ pub(super) fn details(
         failures,
         items,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn test_db() -> Result<(Connection, Connector, i64)> {
+        let db = Connection::open_in_memory()?;
+        prepare(&db)?;
+        let c = Connector {
+            config: Config {
+                id: 7,
+                ..Config::new(Provider::Jira)
+            },
+            secret: "tok".into(),
+            revision: 1,
+            scope: String::new(),
+        };
+        let run = begin(&db, &c, 1)?;
+        let rows: Vec<Summary> = (1..=8)
+            .map(|i| Summary {
+                id: i.to_string(),
+                version: "v1".into(),
+                ..Default::default()
+            })
+            .collect();
+        pending(&db, run, &rows, &HashMap::new())?;
+        // Manually assign statuses via SQL since entries/connector_items tables are absent here.
+        let statuses = [
+            (1, "获取", "失败"),
+            (2, "核对", "已阻止"),
+            (3, "整理", "整理未完成"),
+            (4, "获取", "已中断"),
+            (5, "清单", "已跳过"),
+            (6, "入库", "待审核"),
+            (7, "核对", "已保护"),
+            (8, "清单", "待处理"),
+        ];
+        for (n, step, st) in statuses {
+            db.execute(
+                "UPDATE kb_connector_item SET step=?1,status=?2 WHERE run=?3 AND number=?4",
+                params![step, st, run, n],
+            )?;
+        }
+        Ok((db, c, run))
+    }
+
+    #[test]
+    fn details_by_status_filters_all_failure_skip_success_and_exact() -> Result<()> {
+        let (db, c, run) = test_db()?;
+        assert_eq!(
+            details_by_status(&db, c.config.id, run, String::new(), "全部".into(), 0)?.total,
+            8
+        );
+        let failed = details_by_status(&db, c.config.id, run, String::new(), "失败".into(), 0)?;
+        assert_eq!(failed.total, 4);
+        assert!(failed.items.iter().all(RunItem::is_failure));
+        assert_eq!(
+            failed.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        // Combined step + status filter
+        let failed_fetch =
+            details_by_status(&db, c.config.id, run, "获取".into(), "失败".into(), 0)?;
+        assert_eq!(failed_fetch.total, 2);
+        assert_eq!(
+            failed_fetch
+                .items
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+        // Skip filter accepts both "跳过" and "已跳过"
+        assert_eq!(
+            details_by_status(&db, c.config.id, run, String::new(), "跳过".into(), 0)?.total,
+            1
+        );
+        assert_eq!(
+            details_by_status(&db, c.config.id, run, String::new(), "已跳过".into(), 0)?.total,
+            1
+        );
+        // Success filter covers created/updated ("待审核") and protected ("已保护")
+        let ok = details_by_status(&db, c.config.id, run, String::new(), "成功".into(), 0)?;
+        assert_eq!(
+            ok.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        // Exact status filter
+        let blocked =
+            details_by_status(&db, c.config.id, run, String::new(), "已阻止".into(), 0)?;
+        assert_eq!(blocked.total, 1);
+        assert_eq!(blocked.items[0].number, 2);
+        // Invalid status is rejected
+        assert!(details_by_status(&db, c.config.id, run, String::new(), "未知".into(), 0).is_err());
+        Ok(())
+    }
 }

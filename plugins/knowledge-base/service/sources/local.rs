@@ -269,7 +269,11 @@ pub(super) fn inventory_page(
     v.search = query.to_owned();
     v.filter = filter;
     v.local_offset = offset;
+    let mut unlinked = 0usize;
     for item in items {
+        if item.connector == 0 {
+            unlinked += 1;
+        }
         let k = inventory_kind(item);
         v.counts[0] += 1;
         v.counts[k] += 1;
@@ -289,6 +293,7 @@ pub(super) fn inventory_page(
         }
         v.local_total += 1;
     }
+    v.local_unlinked_total = Some(unlinked);
 }
 pub(super) fn recovered(db: &Connection) -> Result<Vec<(i64, Fingerprint)>> {
     let mut stmt=db.prepare("SELECT h.entry,h.bytes,h.digest FROM source_hashes h JOIN entries e ON h.entry=e.id WHERE e.source IN ('本地文件','本地引用') AND NOT e.trashed")?;
@@ -339,6 +344,7 @@ impl Remap {
     }
     fn page(&self, offset: usize, v: &mut View) {
         v.local_total = self.items.len();
+        v.local_unlinked_total = Some(self.items.len());
         v.local_offset = offset;
         v.remap = Some(self.nonce);
         v.local = self.items.iter().skip(offset).take(PAGE).cloned().collect();
@@ -664,6 +670,7 @@ impl Studio {
                 };
                 v.inspected = true;
                 v.local_total = 1;
+                v.local_unlinked_total = Some(usize::from(item.connector == 0));
                 v.local.push(item);
             }
             Op::Resync(ids, approved) => {
@@ -836,5 +843,38 @@ impl Studio {
             _ => bail!("未知来源请求"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_page_reports_total_unlinked_across_pages_and_filters() {
+        let mut items: Vec<Origin> = (0..45)
+            .map(|i| Origin {
+                id: i,
+                title: format!("remote-{i}"),
+                connector: 42,
+                status: "远程同步".into(),
+                ..Default::default()
+            })
+            .collect();
+        for i in 45..48 {
+            items.push(Origin {
+                id: i,
+                title: format!("local-{i}"),
+                connector: 0,
+                status: "未变化".into(),
+                ..Default::default()
+            });
+        }
+        let mut v = View::default();
+        inventory_page(&items, 0, "remote", 0, &mut v);
+        // Page 1 filtered to "remote" contains zero local items, yet the real unlinked total is 3.
+        assert!(v.local.iter().all(|i| i.connector != 0));
+        assert_eq!(v.local_unlinked_total, Some(3));
+        assert!(v.has_local_unlinked());
     }
 }

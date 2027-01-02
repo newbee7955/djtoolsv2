@@ -53,9 +53,14 @@ WHEN NEW.private OR NEW.paused OR NEW.archived OR NEW.trashed
 BEGIN
     DELETE FROM vectors WHERE id=NEW.id;
 END;
--- Purge superseded or deleted FTS rows. Note: paused/archived/trashed/private
--- rows are gated by the `eligible` view and must only be deleted via trigger
--- once write::change re-indexes on Resume.
+-- Purge superseded, non-eligible, or deleted FTS rows. write::change re-indexes on Resume.
+CREATE TRIGGER IF NOT EXISTS invalidate_chunks_status
+AFTER UPDATE OF private, paused, archived, trashed ON entries
+WHEN NEW.private OR NEW.paused OR NEW.archived OR NEW.trashed
+BEGIN
+    DELETE FROM chunks WHERE entry=NEW.id;
+    DELETE FROM kb_chunks WHERE id=NEW.id;
+END;
 CREATE TRIGGER IF NOT EXISTS invalidate_chunks_published
 AFTER UPDATE OF published ON entries
 WHEN NEW.published IS NOT OLD.published

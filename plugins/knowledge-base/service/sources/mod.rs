@@ -518,6 +518,20 @@ impl Studio {
                 runs::interrupt(&db, id)?;
                 v.details = Some(runs::details(&db, id, run, filter, offset)?);
             }
+            Op::DetailsByStatus {
+                run,
+                step,
+                status,
+                offset,
+            } => {
+                let id = runs::owner(&db, run)?;
+                ensure!(store.get(id)?.scope == scope, "资料库已切换");
+                let _lock = jobs::editable(id)?;
+                runs::interrupt(&db, id)?;
+                v.details = Some(runs::details_by_status(
+                    &db, id, run, step, status, offset,
+                )?);
+            }
             Op::Retry(run) => {
                 let id = runs::owner(&db, run)?;
                 let conn = store.get(id)?.clone();
