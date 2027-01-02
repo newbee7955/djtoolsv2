@@ -45,6 +45,31 @@ impl Encoder {
             output,
             fps,
             bps,
+            false,
+        )
+    }
+
+    pub fn desktop_baseline(
+        codec: Codec,
+        display: (u32, i32, i32, u32, u32),
+        output: (u32, u32),
+        fps: u8,
+        bps: u32,
+    ) -> Result<Self> {
+        let platform = Platform::start()?;
+        let (id, x, y, w, h) = display;
+        let (gpu, dup) = Gpu::duplicate(id, x, y, w, h)?;
+        Self::open(
+            platform,
+            gpu,
+            Some(display),
+            Some(dup),
+            codec,
+            (w, h),
+            output,
+            fps,
+            bps,
+            true,
         )
     }
 
@@ -58,7 +83,8 @@ impl Encoder {
     ) -> Result<Self> {
         let platform = Platform::start()?;
         let gpu = Gpu::open(None)?;
-        let mut encoder = Self::open(platform, gpu, None, None, codec, output, output, fps, bps)?;
+        let mut encoder =
+            Self::open(platform, gpu, None, None, codec, output, output, fps, bps, false)?;
         encoder.upload(pixels)?;
         Ok(encoder)
     }
@@ -121,6 +147,7 @@ impl Encoder {
         output: (u32, u32),
         fps: u8,
         bps: u32,
+        baseline: bool,
     ) -> Result<Self> {
         ensure!(
             valid_size(output.0, output.1) && (5..=60).contains(&fps),
@@ -155,14 +182,21 @@ impl Encoder {
                     );
                     let ty = video(codec.format(), output, fps)?;
                     ty.SetUINT32(&MF_MT_AVG_BITRATE, bps)?;
-                    let profile = match codec {
-                        Codec::Avc => eAVEncH264VProfile_Main.0,
-                        Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+                    let set_output = if codec == Codec::Avc && baseline {
+                        ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+                        t.mft.SetOutputType(0, &ty, 0).or_else(|_| {
+                            ty.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+                            t.mft.SetOutputType(0, &ty, 0)
+                        })
+                    } else {
+                        let profile = match codec {
+                            Codec::Avc => eAVEncH264VProfile_Main.0,
+                            Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+                        };
+                        ty.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+                        t.mft.SetOutputType(0, &ty, 0)
                     };
-                    ty.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
-                    t.mft
-                        .SetOutputType(0, &ty, 0)
-                        .context("set compressed format")?;
+                    set_output.context("set compressed format")?;
                     let _ = control.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
                     t.mft
                         .SetInputType(0, &video(MFVideoFormat_NV12, output, fps)?, 0)

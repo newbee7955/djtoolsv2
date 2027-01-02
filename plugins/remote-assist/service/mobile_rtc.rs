@@ -32,16 +32,21 @@ pub(super) struct Offer {
     pub codec: Codec,
     pub display: String,
     pub sdp: String,
+    pub restart: bool,
 }
 #[derive(Clone)]
 struct Sink {
     tx: wire::Sink,
     sid: String,
-    generation: u32,
+    generation: Arc<std::sync::atomic::AtomicU32>,
 }
 impl Sink {
     fn event(&self, n: Notice) -> Event {
-        Event::Mobile(self.sid.clone(), self.generation, n)
+        Event::Mobile(
+            self.sid.clone(),
+            self.generation.load(std::sync::atomic::Ordering::Acquire),
+            n,
+        )
     }
     fn post(&self, n: Notice) {
         let _ = self.tx.try_send(self.event(n));
@@ -53,11 +58,14 @@ impl Sink {
 pub(super) struct Peer {
     pub sid: String,
     pub generation: u32,
+    generation_ref: Arc<std::sync::atomic::AtomicU32>,
+    sink: Sink,
     pc: Arc<RTCPeerConnection>,
-    track: Arc<TrackLocalStaticSample>,
+    video_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    send_task: tokio::task::JoinHandle<()>,
+    disconnect_timer: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     control: Arc<OnceCell<Arc<RTCDataChannel>>>,
     rtcp: tokio::task::JoinHandle<()>,
-    last: Instant,
 }
 fn media(codec: &Codec) -> Result<(MediaEngine, RTCRtpCodecCapability)> {
     let (mime, fmtp, pt) = match codec {
@@ -87,10 +95,11 @@ fn media(codec: &Codec) -> Result<(MediaEngine, RTCRtpCodecCapability)> {
 }
 impl Peer {
     pub async fn open(offer: &Offer, turn: &Value, tx: wire::Sink) -> Result<(Self, String)> {
+        let generation_ref = Arc::new(std::sync::atomic::AtomicU32::new(offer.generation));
         let sink = Sink {
             tx,
             sid: offer.sid.clone(),
-            generation: offer.generation,
+            generation: generation_ref.clone(),
         };
         let (mut engine, caps) = media(&offer.codec)?;
         let registry = register_default_interceptors(Registry::new(), &mut engine)?;
@@ -174,14 +183,60 @@ impl Peer {
             })
         }));
         let closed = sink.clone();
+        let weak_pc = Arc::downgrade(&pc);
+        let disconnect_timer: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let timer_ref = disconnect_timer.clone();
+        let state_codec = offer.codec.name();
         pc.on_peer_connection_state_change(Box::new(move |state| {
             let tx = closed.clone();
+            let weak_pc = weak_pc.clone();
+            let timer_ref = timer_ref.clone();
             Box::pin(async move {
-                if matches!(
-                    state,
-                    PcState::Failed | PcState::Disconnected | PcState::Closed
-                ) {
-                    tx.post(Notice::Failed("视频连接已中断，请重新申请协助".into()))
+                match state {
+                    PcState::Connected => {
+                        if let Ok(mut slot) = timer_ref.lock() {
+                            if let Some(handle) = slot.take() {
+                                handle.abort();
+                            }
+                        }
+                        if let Some(pc) = weak_pc.upgrade() {
+                            let pair = pc
+                                .sctp()
+                                .transport()
+                                .ice_transport()
+                                .get_selected_candidate_pair()
+                                .await;
+                            let route = match pair {
+                                Some(p) if p.to_string().contains("relay") => "TURN 中继",
+                                Some(_) => "ICE 直连",
+                                None => "视频连接",
+                            };
+                            tx.post(Notice::Route(format!("{route} · {state_codec}")));
+                        }
+                    }
+                    PcState::Disconnected => {
+                        if let Ok(mut slot) = timer_ref.lock() {
+                            if slot.is_none() {
+                                let fail_tx = tx.clone();
+                                *slot = Some(tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    fail_tx.post(Notice::Failed(
+                                        "视频连接已中断，请重新申请协助".into(),
+                                    ));
+                                }));
+                            }
+                        }
+                    }
+                    PcState::Failed | PcState::Closed => {
+                        if let Ok(mut slot) = timer_ref.lock() {
+                            if let Some(handle) = slot.take() {
+                                handle.abort();
+                            }
+                        }
+                        tx.post(Notice::Failed("视频连接已中断，请重新申请协助".into()));
+                    }
+                    _ => {}
                 }
             })
         }));
@@ -208,16 +263,61 @@ impl Peer {
                 return Err(e);
             }
         };
+        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let send_sink = sink.clone();
+        let send_track = track.clone();
+        let send_task = tokio::spawn(async move {
+            let mut last = Instant::now();
+            let mut timeouts = 0u8;
+            while let Some(data) = video_rx.recv().await {
+                let duration = last
+                    .elapsed()
+                    .clamp(Duration::from_millis(8), Duration::from_secs(2));
+                last = Instant::now();
+                let res = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    send_track.write_sample(&Sample {
+                        data: data.into(),
+                        duration,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+                match res {
+                    Ok(Ok(())) => timeouts = 0,
+                    Err(_) if timeouts < 2 => {
+                        timeouts += 1;
+                        send_sink.post(Notice::Feedback(true, 255));
+                    }
+                    _ => {
+                        send_sink.post(Notice::Failed("视频发送失败".into()));
+                        break;
+                    }
+                }
+            }
+        });
+        let rtcp_sink = sink.clone();
         let rtcp = tokio::spawn(async move {
-            use webrtc::rtcp::payload_feedbacks::{
-                full_intra_request::FullIntraRequest,
-                picture_loss_indication::PictureLossIndication,
+            use webrtc::rtcp::{
+                payload_feedbacks::{
+                    full_intra_request::FullIntraRequest,
+                    picture_loss_indication::PictureLossIndication,
+                },
+                receiver_report::ReceiverReport,
             };
             while let Ok((packets, _)) = sender.read_rtcp().await {
-                if packets.iter().any(|p| {
-                    p.as_any().is::<PictureLossIndication>() || p.as_any().is::<FullIntraRequest>()
-                }) {
-                    sink.post(Notice::Keyframe);
+                for p in packets {
+                    let key = p.as_any().is::<PictureLossIndication>()
+                        || p.as_any().is::<FullIntraRequest>();
+                    let loss = p
+                        .as_any()
+                        .downcast_ref::<ReceiverReport>()
+                        .and_then(|r| r.reports.iter().map(|r| r.fraction_lost).max());
+                    if key {
+                        rtcp_sink.post(Notice::Feedback(true, 0));
+                    } else if let Some(loss) = loss {
+                        rtcp_sink.post(Notice::Feedback(false, loss));
+                    }
                 }
             }
         });
@@ -225,14 +325,39 @@ impl Peer {
             Self {
                 sid: offer.sid.clone(),
                 generation: offer.generation,
+                generation_ref,
+                sink,
                 pc,
-                track,
+                video_tx: Some(video_tx),
+                send_task,
+                disconnect_timer,
                 control,
                 rtcp,
-                last: Instant::now(),
             },
             sdp,
         ))
+    }
+    pub async fn restart(&mut self, offer: &Offer) -> Result<String> {
+        self.generation = offer.generation;
+        self.generation_ref
+            .store(offer.generation, std::sync::atomic::Ordering::Release);
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            self.pc
+                .set_remote_description(RTCSessionDescription::offer(offer.sdp.clone())?)
+                .await?;
+            let answer = self.pc.create_answer(None).await?;
+            ensure!(
+                answer.sdp.len() <= 65536
+                    && answer.sdp.contains("a=sendonly")
+                    && answer.sdp.contains("m=application "),
+                "对方未提供可接收的视频和协助通道"
+            );
+            self.pc.set_local_description(answer.clone()).await?;
+            Ok::<_, anyhow::Error>(answer.sdp)
+        })
+        .await
+        .context("视频重连超时")?;
+        result
     }
     pub async fn candidate(&self, c: RTCIceCandidateInit) {
         let _ = self.pc.add_ice_candidate(c).await;
@@ -240,18 +365,18 @@ impl Peer {
     pub async fn send(&mut self, lane: u8, data: Vec<u8>) -> Result<()> {
         if lane == wire::VIDEO {
             ensure!(data.len() <= 4 * 1024 * 1024, "单帧过大");
-            let duration = self
-                .last
-                .elapsed()
-                .clamp(Duration::from_millis(16), Duration::from_secs(2));
-            self.last = Instant::now();
-            self.track
-                .write_sample(&Sample {
-                    data: data.into(),
-                    duration,
-                    ..Default::default()
-                })
-                .await?;
+            if let Some(tx) = &self.video_tx {
+                match tx.try_send(data) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        // Drop old queued frame and ask encoder for a lower rate / fresh keyframe.
+                        self.sink.post(Notice::Feedback(true, 255));
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        bail!("视频发送已停止");
+                    }
+                }
+            }
         } else if lane == wire::CONTROL && data.len() <= 4096 {
             if let Some(ch) = self.control.get() {
                 ch.send_text(String::from_utf8(data)?).await?;
@@ -259,8 +384,15 @@ impl Peer {
         }
         Ok(())
     }
-    pub async fn close(self) {
+    pub async fn close(mut self) {
+        self.video_tx = None;
+        self.send_task.abort();
         self.rtcp.abort();
+        if let Ok(mut slot) = self.disconnect_timer.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), self.pc.close()).await;
     }
 }

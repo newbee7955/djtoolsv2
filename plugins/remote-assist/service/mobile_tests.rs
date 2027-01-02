@@ -314,3 +314,94 @@ async fn android_trickle_recvonly_rtp_and_profile() -> Result<()> {
     phone.close().await?;
     Ok(())
 }
+
+#[test]
+fn mobile_profile_respects_hardware_capability() -> Result<()> {
+    let mut r = Rig::new()?;
+    r.s.view.session = SID.into();
+    r.s.view.mobile = true;
+    r.s.view.sharing = true;
+    r.s.view.phase = "connected".into();
+    r.s.visible = Some(Instant::now());
+
+    // Software fallback clamps native -> 1080p and 60 -> 30 fps.
+    r.s.mobile.hardware = false;
+    r.s.mobile_event(mobile::Notice::Message(
+        false,
+        serde_json::to_vec(&json!({
+            "kind": "control",
+            "action": "set-profile",
+            "requestId": 1,
+            "profileId": "native",
+            "targetFps": 60
+        }))?,
+    ))?;
+    assert_eq!(r.s.view.quality, 2);
+    assert_eq!(r.s.view.fps, 30);
+    assert_eq!(r.s.session_fps(60), 30);
+    let Ok(Command::Data(_, wire::CONTROL, bytes)) = r.commands.try_recv() else {
+        panic!("expected profile-result ack");
+    };
+    let ack: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(ack["profileId"], "1080p");
+    assert_eq!(ack["targetFps"], 30);
+
+    // Hardware path accepts native (quality 3) and 60 fps.
+    r.s.mobile.hardware = true;
+    r.s.mobile.profile_at = None;
+    r.s.mobile_event(mobile::Notice::Message(
+        false,
+        serde_json::to_vec(&json!({
+            "kind": "control",
+            "action": "set-profile",
+            "requestId": 2,
+            "profileId": "native",
+            "targetFps": 60
+        }))?,
+    ))?;
+    assert_eq!(r.s.view.quality, 3);
+    assert_eq!(r.s.view.fps, 60);
+    assert_eq!(r.s.session_fps(60), 60);
+    let Ok(Command::Data(_, wire::CONTROL, bytes)) = r.commands.try_recv() else {
+        panic!("expected hardware profile-result ack");
+    };
+    let ack: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(ack["profileId"], "native");
+    assert_eq!(ack["targetFps"], 60);
+    Ok(())
+}
+
+#[test]
+fn mobile_accepts_mid_session_ice_restart_offer_when_connected() -> Result<()> {
+    let mut r = Rig::new()?;
+    let _ = r.signal("session-request", r.request(true))?;
+    r.view_only()?;
+    r.s.view.phase = "connected".into();
+    r.s.mobile.generation = Some(0);
+    let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 123\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:123 H264/90000\r\na=fmtp:123 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+    r.signal(
+        "offer",
+        json!({"sdp":{"type":"offer","sdp":sdp},"iceGeneration":1,"icePhase":"ice-restart"}),
+    )?;
+    let Ok(Command::Mobile(spec)) = r.commands.try_recv() else {
+        bail!("expected mobile restart offer: {}", r.s.view.message);
+    };
+    assert_eq!(spec.generation, 1);
+    assert!(spec.restart);
+    Ok(())
+}
+
+#[test]
+fn mobile_size_includes_native_1440p_tier() {
+    let area = screen::Area {
+        x: 0,
+        y: 0,
+        w: 3840,
+        h: 2160,
+        ordinal: 1,
+    };
+    assert_eq!(screen::mobile_size(area, 0), (960, 540));
+    assert_eq!(screen::mobile_size(area, 1), (1280, 720));
+    assert_eq!(screen::mobile_size(area, 2), (1920, 1080));
+    assert_eq!(screen::mobile_size(area, 3), (2560, 1440));
+}

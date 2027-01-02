@@ -80,10 +80,10 @@ pub(super) enum Encoder {
     Vp8(Vp8),
 }
 impl Encoder {
-    pub fn open(codec: &Codec, w: u32, h: u32, fps: u8, root: &Path) -> Result<Self> {
+    pub fn open(codec: &Codec, w: u32, h: u32, fps: u8, bps: u32, root: &Path) -> Result<Self> {
         match codec {
             Codec::H264(_) => Ok(Self::H264(
-                h264::Encoder::new(w, h, fps)
+                h264::Encoder::new(w, h, fps, bps)
                     .context("无法启动系统 H.264 编码器，请检查 Windows 媒体组件")?,
             )),
             Codec::Vp8 => {
@@ -91,8 +91,14 @@ impl Encoder {
                 let (file, _) = prefs
                     .verified_ffmpeg()
                     .context("此手机仅提供 VP8，请先在应用设置中配置并校验 FFmpeg")?;
-                Ok(Self::Vp8(Vp8::start(&file, w, h, fps)?))
+                let kbps = (bps / 1000).clamp(400, 4000);
+                Ok(Self::Vp8(Vp8::start(&file, w, h, fps, kbps)?))
             }
+        }
+    }
+    pub fn set_bitrate(&mut self, bps: u32) {
+        if let Self::H264(enc) = self {
+            enc.set_bitrate(bps);
         }
     }
     pub fn encode(&mut self, bgr: &[u8], keyframe: bool) -> Result<Option<Vec<u8>>> {
@@ -111,7 +117,8 @@ pub(super) struct Vp8 {
     frames: mpsc::Receiver<Vec<u8>>,
 }
 impl Vp8 {
-    fn start(file: &Path, w: u32, h: u32, fps: u8) -> Result<Self> {
+    fn start(file: &Path, w: u32, h: u32, fps: u8, kbps: u32) -> Result<Self> {
+        let bitrate = format!("{kbps}k");
         let mut process = std::process::Command::new(file)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -149,7 +156,7 @@ impl Vp8 {
                 "-g",
                 &fps.to_string(),
                 "-b:v",
-                "3000k",
+                &bitrate,
                 "-f",
                 "ivf",
                 "-flush_packets",
@@ -228,6 +235,7 @@ mod tests {
             320,
             180,
             15,
+            3000,
         )?;
         let first = encoder.encode(&vec![64; 320 * 180 * 3])?;
         assert_eq!(&first[3..6], &[0x9d, 1, 0x2a]);

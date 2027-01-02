@@ -310,10 +310,11 @@ fn cursor(a: Area) -> (String, u16, u16) {
         )
     }
 }
-fn mobile_size(area: Area, q: u8) -> (i32, i32) {
+pub(super) fn mobile_size(area: Area, q: u8) -> (i32, i32) {
     let (x, y) = match q {
         0 => (960, 540),
         2 => (1920, 1080),
+        3 => (2560, 1440),
         _ => (1280, 720),
     };
     let scale = (x as f64 / area.w as f64)
@@ -368,9 +369,11 @@ impl Camera {
             .spawn(move || {
                 let _dpi = Dpi::enter();
                 let mut dib: Option<Dib> = None;
-                let mut encoder = None;
+                let mut encoder: Option<phone_video::Encoder> = None;
                 let mut previous = None;
                 let mut desktop: Option<DesktopEncoder> = None;
+                let mut mobile_hw_failed = false;
+                let mut sw_bps: u32 = 0;
                 #[cfg(test)]
                 let mut tick = 0u8;
                 while let Ok(Request {
@@ -478,6 +481,57 @@ impl Camera {
                                 cost: start.elapsed().as_millis(),
                             });
                         }
+                        if video.is_none()
+                            && matches!(codec, Some(phone_video::Codec::H264(_)))
+                            && !mobile_hw_failed
+                            && area.ordinal != u32::MAX
+                        {
+                            let (w, h) = mobile_size(area, quality);
+                            let size = (w as u32, h as u32 & !1);
+                            let config = (Codec::Avc, quality, fps);
+                            let hw_result = (|| -> Result<Option<Vec<u8>>> {
+                                ensure!(displays().contains(&area), "显示器已脱离，停止共享");
+                                if desktop.as_ref().is_none_or(|d| d.config != config) {
+                                    drop(desktop.take());
+                                    desktop = Some(DesktopEncoder {
+                                        config,
+                                        encoder: dj_assist_video::Encoder::desktop_baseline(
+                                            Codec::Avc,
+                                            (
+                                                area.ordinal,
+                                                area.x,
+                                                area.y,
+                                                area.w as u32,
+                                                area.h as u32,
+                                            ),
+                                            size,
+                                            fps,
+                                            bps,
+                                        )?,
+                                        bitrate: bps,
+                                    });
+                                }
+                                let active = desktop.as_mut().context("视频编码器不可用")?;
+                                if active.bitrate != bps {
+                                    let _ = active.encoder.bitrate(bps);
+                                    active.bitrate = bps;
+                                }
+                                active.encoder.encode(keyframe)
+                            })();
+                            match hw_result {
+                                Ok(bytes) => {
+                                    return Ok(Frame {
+                                        bytes,
+                                        cursor: cursor(area),
+                                        cost: start.elapsed().as_millis(),
+                                    });
+                                }
+                                Err(_) => {
+                                    drop(desktop.take());
+                                    mobile_hw_failed = true;
+                                }
+                            }
+                        }
                         if let Some(codec) = &codec {
                             if previous != Some((quality, fps)) {
                                 let (w, h) = mobile_size(area, quality);
@@ -488,9 +542,17 @@ impl Camera {
                                     (w, h)
                                 };
                                 encoder = Some(phone_video::Encoder::open(
-                                    codec, w as u32, h as u32, fps, &root,
+                                    codec, w as u32, h as u32, fps, bps, &root,
                                 )?);
                                 previous = Some((quality, fps));
+                                sw_bps = bps;
+                            } else if let Some(enc) = encoder.as_mut() {
+                                if sw_bps == 0
+                                    || bps.abs_diff(sw_bps) >= (sw_bps / 7).max(1)
+                                {
+                                    enc.set_bitrate(bps);
+                                    sw_bps = bps;
+                                }
                             }
                         }
                         #[cfg(test)]

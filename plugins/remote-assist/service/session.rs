@@ -338,8 +338,7 @@ impl Service {
                 if self.view.mobile
                     && self.view.sharing
                     && self.visible.is_some()
-                    && (self.view.phase == "connecting"
-                        || (kind == "ice-candidate" && self.view.phase == "connected")) =>
+                    && matches!(self.view.phase.as_str(), "connecting" | "connected") =>
             {
                 self.mobile_signal(kind, &data)?;
             }
@@ -409,6 +408,9 @@ impl Service {
         if self.view.sharing {
             ensure!(self.visible.is_some() && self.alive(), "共享提示未显示");
             let area = screen::find(&self.view.display)?;
+            if self.view.mobile {
+                self.mobile.area = Some(area);
+            }
             self.display_checked = Instant::now();
             self.camera = Some(screen::Camera::start(
                 area,
@@ -506,7 +508,10 @@ impl Service {
                 && (self.view.phase != "connected"
                     || self.display_checked.elapsed() >= Duration::from_millis(150))
             {
-                screen::find(&self.view.display)?;
+                let area = screen::find(&self.view.display)?;
+                if self.view.mobile {
+                    self.mobile.area = Some(area);
+                }
                 self.display_checked = Instant::now();
             }
         }

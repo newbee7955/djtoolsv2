@@ -8,6 +8,8 @@ use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit as Candidate;
 pub(super) enum Notice {
     Candidate(Value),
     Open(String),
+    Route(String),
+    Feedback(bool, u8),
     Failed(String),
     Message(bool, Vec<u8>),
     Keyframe,
@@ -16,12 +18,14 @@ pub(super) enum Notice {
 pub(super) struct State {
     pub generation: Option<u32>,
     pub codec: Option<Codec>,
+    pub hardware: bool,
+    pub area: Option<screen::Area>,
     pub keyframe: bool,
     display: String,
     reliable_seq: u64,
     motion_seq: u64,
     candidates: Vec<(u32, Candidate)>,
-    profile_at: Option<Instant>,
+    pub(super) profile_at: Option<Instant>,
 }
 
 impl Service {
@@ -29,7 +33,7 @@ impl Service {
         let generation = match data.get("iceGeneration") {
             None => 0,
             Some(g) => match g.as_u64() {
-                Some(n @ 0..=1) => n as u32,
+                Some(n @ 0..=16) => n as u32,
                 _ => return Ok(()),
             },
         };
@@ -71,6 +75,13 @@ impl Service {
         let codec = Codec::select(sdp)?;
         let area = screen::find(&self.view.display)?;
         let display = area.ordinal.to_string();
+        let restart = self.view.phase == "connected";
+        if !restart {
+            self.mobile.hardware = matches!(codec, Codec::H264(_))
+                && area.ordinal != u32::MAX
+                && desktop::capabilities(VideoMode::H264, true).contains(&"avc");
+        }
+        self.mobile.area = Some(area);
         self.send(Command::Mobile(mobile_rtc::Offer {
             peer: self.view.peer.clone(),
             sid: sid.clone(),
@@ -80,6 +91,7 @@ impl Service {
             codec: codec.clone(),
             sdp: sdp.into(),
             control: self.view.control,
+            restart,
         }))?;
         self.mobile.display = display;
         self.mobile.generation = Some(generation);
@@ -92,12 +104,13 @@ impl Service {
                 self.mobile.candidates.push((g, c))
             }
         }
-        self.view.message = if generation == 0 {
-            "正在协商视频连接…"
+        self.view.message = if restart {
+            "正在恢复视频连接…".into()
+        } else if generation == 0 {
+            "正在协商视频连接…".into()
         } else {
-            "正在切换中继线路…"
-        }
-        .into();
+            "正在切换中继线路…".into()
+        };
         Ok(())
     }
     pub(super) fn mobile_event(&mut self, event: Notice) -> Result<()> {
@@ -112,6 +125,15 @@ impl Service {
             }
             Notice::Open(route) if self.view.phase == "connecting" && self.answered => {
                 self.ready(route)?
+            }
+            Notice::Route(route) => {
+                self.view.route = route;
+            }
+            Notice::Feedback(key, loss) => {
+                self.adaptation.feedback(key, loss);
+                if key {
+                    self.mobile.keyframe = true;
+                }
             }
             Notice::Failed(message) => bail!(message),
             Notice::Keyframe => self.mobile.keyframe = true,
@@ -131,7 +153,10 @@ impl Service {
                 }
                 if self.view.control && self.held.is_some() {
                     if let Some(event) = self.mobile.input(pointer, &v) {
-                        let area = screen::find(&self.view.display)?;
+                        let area = match self.mobile.area {
+                            Some(a) => a,
+                            None => screen::find(&self.view.display)?,
+                        };
                         if let Some(h) = self.held.as_mut() {
                             if let Err(e) = h.apply(area, vec![event]) {
                                 h.release();
@@ -155,12 +180,15 @@ impl Service {
         let (quality, profile) = match v["profileId"].as_str() {
             Some("540p") => (0, "540p"),
             Some("720p") => (1, "720p"),
+            Some("native") if self.mobile.hardware => (3, "native"),
             Some("native" | "1080p") => (2, "1080p"),
             _ => return Ok(()),
         };
         let fps = match v["targetFps"].as_u64() {
             Some(15) => 15,
-            Some(30 | 60) => 30,
+            Some(30) => 30,
+            Some(60) if self.mobile.hardware => 60,
+            Some(60) => 30,
             _ => return Ok(()),
         };
         // Rate limit encoder reconfiguration. This is session-local only.

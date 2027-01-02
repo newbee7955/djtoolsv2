@@ -141,21 +141,31 @@ impl Service {
         }
         if let Some(camera) = &mut self.camera {
             let relayed = self.view.route.contains("TURN") || self.view.relay;
-            let actual_size = self
-                .view
-                .display
-                .parse::<usize>()
-                .ok()
-                .map(|_| camera.output_size)
-                .unwrap_or_else(|| {
-                    screen::find(&self.view.display)
-                        .map(|a| {
-                            let (w, h) = a.size(self.view.quality);
-                            (w as u32, h as u32 & !1)
-                        })
-                        .unwrap_or(camera.output_size)
-                });
-            let effective_fps = if self.video.is_some() {
+            let actual_size = if self.view.mobile {
+                self.mobile
+                    .area
+                    .or_else(|| screen::find(&self.view.display).ok())
+                    .map(|a| {
+                        let (w, h) = screen::mobile_size(a, self.view.quality);
+                        (w as u32, h as u32 & !1)
+                    })
+                    .unwrap_or(camera.output_size)
+            } else {
+                self.view
+                    .display
+                    .parse::<usize>()
+                    .ok()
+                    .map(|_| camera.output_size)
+                    .unwrap_or_else(|| {
+                        screen::find(&self.view.display)
+                            .map(|a| {
+                                let (w, h) = a.size(self.view.quality);
+                                (w as u32, h as u32 & !1)
+                            })
+                            .unwrap_or(camera.output_size)
+                    })
+            };
+            let effective_fps = if self.video.is_some() || self.view.mobile {
                 self.view.fps
             } else {
                 self.adaptation
@@ -169,9 +179,14 @@ impl Service {
             } else {
                 None
             };
+            let rate_codec = if self.view.mobile {
+                Some(Codec::Avc)
+            } else {
+                self.video
+            };
             let bps = self
                 .adaptation
-                .bps_for(actual_size, self.view.fps, self.video, relayed);
+                .bps_for(actual_size, effective_fps, rate_codec, relayed);
             if let Some(h) = self.held.as_mut() {
                 h.local();
             }
@@ -235,6 +250,19 @@ impl Service {
                         if let Some(c) = self.video {
                             self.view.media =
                                 format!("{} · 硬件编码 · {:.1} Mbps", c.name(), bps as f32 / 1e6);
+                        } else if self.view.mobile {
+                            let name = self
+                                .mobile
+                                .codec
+                                .as_ref()
+                                .map_or("H.264", phone_video::Codec::name);
+                            let kind = if self.mobile.hardware {
+                                "硬件编码"
+                            } else {
+                                "软件编码"
+                            };
+                            self.view.media =
+                                format!("{name} · {kind} · {:.1} Mbps", bps as f32 / 1e6);
                         }
                     } else if self.video.is_some() {
                         self.adaptation.force = true;

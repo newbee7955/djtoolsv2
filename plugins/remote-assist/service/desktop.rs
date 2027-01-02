@@ -64,7 +64,7 @@ impl Service {
         let capped = if self.view.session.is_empty() {
             self.cfg.codec == VideoMode::Jpeg
         } else {
-            self.video.is_none() || self.view.mobile
+            self.video.is_none() && !(self.view.mobile && self.mobile.hardware)
         };
         if capped {
             fps.min(30)

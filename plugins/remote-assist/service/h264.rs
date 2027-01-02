@@ -44,7 +44,7 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub(super) fn new(w: u32, h: u32, fps: u8) -> Result<Self> {
+    pub(super) fn new(w: u32, h: u32, fps: u8, bps: u32) -> Result<Self> {
         ensure!(
             w > 0 && h > 0 && w <= 4096 && h <= 4096 && (w | h) & 1 == 0 && fps > 0,
             "无效的视频尺寸或帧率"
@@ -69,7 +69,7 @@ impl Encoder {
             };
             // Microsoft H.264 MFT requires output negotiation before input.
             let compressed = video(&MFVideoFormat_H264)?;
-            let bitrate = (pixels * u32::from(fps) / 6).clamp(256_000, 8_000_000);
+            let bitrate = bps.clamp(256_000, 8_000_000);
             compressed.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             compressed.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
             transform
@@ -94,6 +94,15 @@ impl Encoder {
                 duration: 10_000_000 / i64::from(fps),
                 _platform: platform,
             })
+        }
+    }
+
+    pub(super) fn set_bitrate(&self, bps: u32) {
+        unsafe {
+            let _ = self.codec.SetValue(
+                &CODECAPI_AVEncCommonMeanBitRate,
+                &VARIANT::from(bps.clamp(256_000, 8_000_000)),
+            );
         }
     }
 
@@ -183,7 +192,8 @@ mod tests {
 
     #[test]
     fn static_frame_and_requested_refresh_are_annex_b() -> anyhow::Result<()> {
-        let mut encoder = Encoder::new(160, 96, 15)?;
+        let mut encoder = Encoder::new(160, 96, 15, 1_000_000)?;
+        encoder.set_bitrate(600_000);
         let image = vec![80; 160 * 96 * 3];
         assert!(encoder.encode(&image[1..], false).is_err());
         for refresh in [true, false, false, true] {

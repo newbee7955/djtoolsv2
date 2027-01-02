@@ -261,16 +261,31 @@ async fn run(cfg: Config, mut cmds: channel::Receiver<Command>, out: Sink) -> Re
                 None=>break,
                 Some(Command::Signal(kind,to,payload)) if ready=>send=Some(prepare(&cfg,kind,&to,payload)),
                 Some(Command::Mobile(spec)) if ready=>{
-                    if let Some(p)=phone.take(){p.close().await}
-                    if let Some(p)=link.take(){p.close().await}
-                    match mobile_rtc::Peer::open(&spec,&turn,out.clone()).await{
-                        Ok((peer,sdp))=>{
-                            phone=Some(peer);
-                            send=Some(prepare(&cfg,"answer",&spec.peer,json!({"sessionId":spec.sid,
-                                "sdp":{"type":"answer","sdp":sdp},"iceGeneration":spec.generation})));
+                    let restarted = if spec.restart {
+                        if let Some(p)=phone.as_mut().filter(|p|p.sid==spec.sid && spec.generation>p.generation){
+                            match p.restart(&spec).await {
+                                Ok(sdp)=>{
+                                    send=Some(prepare(&cfg,"answer",&spec.peer,json!({"sessionId":spec.sid,
+                                        "sdp":{"type":"answer","sdp":sdp},"iceGeneration":spec.generation})));
+                                }
+                                Err(_)=>{out.send(Event::Mobile(spec.sid.clone(),spec.generation,mobile::Notice::Failed(
+                                    "安卓视频重连失败，请重新申请协助".into()))).await?;}
+                            }
+                            true
+                        } else { false }
+                    } else { false };
+                    if !restarted {
+                        if let Some(p)=phone.take(){p.close().await}
+                        if let Some(p)=link.take(){p.close().await}
+                        match mobile_rtc::Peer::open(&spec,&turn,out.clone()).await{
+                            Ok((peer,sdp))=>{
+                                phone=Some(peer);
+                                send=Some(prepare(&cfg,"answer",&spec.peer,json!({"sessionId":spec.sid,
+                                    "sdp":{"type":"answer","sdp":sdp},"iceGeneration":spec.generation})));
+                            }
+                            Err(_)=>{out.send(Event::Mobile(spec.sid,spec.generation,mobile::Notice::Failed(
+                                "安卓视频协商失败，请检查编码格式与网络后重试".into()))).await?;}
                         }
-                        Err(_)=>{out.send(Event::Mobile(spec.sid,spec.generation,mobile::Notice::Failed(
-                            "安卓视频协商失败，请检查编码格式与网络后重试".into()))).await?;}
                     }
                 }
                 Some(Command::Candidate(sid,generation,ice))=>{
