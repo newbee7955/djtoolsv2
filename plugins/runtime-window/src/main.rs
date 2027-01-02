@@ -42,6 +42,7 @@ struct Desktop {
     running: bool,
     warning: bool,
     notice: String,
+    error: String,
 }
 impl Desktop {
     fn set_rest(&mut self, hidden: bool, cx: &mut Context<Self>) {
@@ -203,6 +204,7 @@ impl Desktop {
             busy: false,
             running: false,
             notice: String::new(),
+            error: String::new(),
             warning: false,
         };
         #[cfg(feature = "tools")]
@@ -271,9 +273,14 @@ impl Desktop {
         cx.notify();
     }
     fn alert(&mut self, s: impl Into<String>, cx: &mut Context<Self>) {
-        self.warning = true;
-        self.notice = s.into();
+        self.set_error(s);
         cx.notify();
+    }
+    fn set_error(&mut self, s: impl Into<String>) {
+        let msg = s.into();
+        self.warning = true;
+        self.notice = msg.clone();
+        self.error = msg;
     }
     fn apply(&mut self, reply: Reply, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(reply, Reply::Focus) {
