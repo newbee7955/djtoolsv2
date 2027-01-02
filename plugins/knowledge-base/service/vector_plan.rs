@@ -53,6 +53,12 @@ impl Studio {
         );
         let status = self.kb.vector_coverage(key, facets)?;
         let grant = FillGrant::new(&self.home, key, facets, status.missing, status.stamp);
+        let cov_note = coverage_notice(&status);
+        let notice = if notice.is_empty() {
+            cov_note
+        } else {
+            join_notice(&notice, &cov_note)
+        };
         let plan = VectorPlan {
             key: key.to_owned(),
             facets: facets.clone(),
@@ -60,9 +66,12 @@ impl Studio {
             valid: status.valid,
             expected: status.expected,
             missing: status.missing,
-            reason: status.reason,
+            reason: status.reason.clone(),
             total_valid: self.count()?,
             notice,
+            coverage_ratio: status.ratio(),
+            is_partial: status.is_partial(),
+            semantic_weight: status.semantic_weight(),
         };
         self.fill_grant = Some(grant);
         Ok(Update::VectorPlan(Box::new(plan)))
