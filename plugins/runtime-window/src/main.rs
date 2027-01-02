@@ -22,6 +22,18 @@ use dialog::Pick;
 mod kit;
 mod view;
 
+/// Update `entity` inside the exact window owned by `cx`.
+/// `WeakEntity::update_in` resolves the entity's most recent render window
+/// instead. After an auxiliary window that read the entity is removed, that
+/// lookup fails and ends long-lived receive loops.
+pub(crate) fn update_in<T: 'static, R>(
+    entity: &WeakEntity<T>,
+    cx: &mut AsyncWindowContext,
+    update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
+) -> gpui_kit::Result<R> {
+    cx.update(|w, cx| entity.update(cx, |s, cx| update(s, w, cx)))?
+}
+
 struct Desktop {
     handle: AnyWindowHandle,
     pending: Option<dialog::Confirmation>,
@@ -109,70 +121,67 @@ impl Desktop {
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(reply) = rx.recv().await {
-                if this
-                    .update_in(cx, |s, w, cx| match reply {
-                        Server::Rest => {
-                            let hidden = dock::hidden();
-                            if hidden && s.resting {
-                                if !s.running && !s.busy {
-                                    dock::release_free_blocks()
-                                }
-                            } else {
-                                s.set_rest(hidden, cx);
+                if crate::update_in(&this, cx, |s, w, cx| match reply {
+                    Server::Rest => {
+                        let hidden = dock::hidden();
+                        if hidden && s.resting {
+                            if !s.running && !s.busy {
+                                dock::release_free_blocks()
                             }
+                        } else {
+                            s.set_rest(hidden, cx);
                         }
-                        Server::Tools(r) => s.apply(*r, w, cx),
-                        Server::Studio(result) => s.received(*result, w, cx),
-                        Server::Progress(part) => s.receive_part(part, cx),
-                        Server::Status { message, percent } => {
-                            s.receive_status(message, percent, cx)
+                    }
+                    Server::Tools(r) => s.apply(*r, w, cx),
+                    Server::Studio(result) => s.received(*result, w, cx),
+                    Server::Progress(part) => s.receive_part(part, cx),
+                    Server::Status { message, percent } => s.receive_status(message, percent, cx),
+                    #[cfg(feature = "clips")]
+                    Server::Capture(253) => s.refresh_clips(cx),
+                    #[cfg(feature = "picture")]
+                    Server::Capture(1) => s.picture_snip(cx),
+                    #[cfg(feature = "stash")]
+                    Server::Capture(1) => s.toggle_stash(cx),
+                    Server::Capture(254) => s.incoming_link(w, cx),
+                    Server::Capture(kind) => {
+                        #[cfg(feature = "knowledge")]
+                        s.incoming_capture(kind, w, cx);
+                    }
+                    Server::DownloaderEvent(ev) => {
+                        let _ = &ev;
+                        #[cfg(feature = "downloader")]
+                        s.downloader_event(*ev, cx);
+                    }
+                    Server::SambaEvent(ev) => {
+                        let _ = &ev;
+                        #[cfg(feature = "samba")]
+                        s.samba_event(*ev, cx);
+                    }
+                    Server::AlbumEvent(ev) => {
+                        let _ = &ev;
+                        #[cfg(feature = "album")]
+                        s.album_event(*ev, cx);
+                    }
+                    Server::AssistEvent(view) => {
+                        let _ = &view;
+                        #[cfg(feature = "assist")]
+                        s.received_assist_event(*view, w, cx);
+                    }
+                    Server::Failed(e) => s.failed(e, cx),
+                    Server::RequestQuit => {
+                        if s.should_close(true, cx) {
+                            s.end_session(w)
+                        } else if !s.finishing_close() {
+                            dock::activate(w);
                         }
-                        #[cfg(feature = "clips")]
-                        Server::Capture(253) => s.refresh_clips(cx),
-                        #[cfg(feature = "picture")]
-                        Server::Capture(1) => s.picture_snip(cx),
-                        #[cfg(feature = "stash")]
-                        Server::Capture(1) => s.toggle_stash(cx),
-                        Server::Capture(254) => s.incoming_link(w, cx),
-                        Server::Capture(kind) => {
-                            #[cfg(feature = "knowledge")]
-                            s.incoming_capture(kind, w, cx);
-                        }
-                        Server::DownloaderEvent(ev) => {
-                            let _ = &ev;
-                            #[cfg(feature = "downloader")]
-                            s.downloader_event(*ev, cx);
-                        }
-                        Server::SambaEvent(ev) => {
-                            let _ = &ev;
-                            #[cfg(feature = "samba")]
-                            s.samba_event(*ev, cx);
-                        }
-                        Server::AlbumEvent(ev) => {
-                            let _ = &ev;
-                            #[cfg(feature = "album")]
-                            s.album_event(*ev, cx);
-                        }
-                        Server::AssistEvent(view) => {
-                            let _ = &view;
-                            #[cfg(feature = "assist")]
-                            s.received_assist_event(*view, w, cx);
-                        }
-                        Server::Failed(e) => s.failed(e, cx),
-                        Server::RequestQuit => {
-                            if s.should_close(true, cx) {
-                                s.end_session(w)
-                            } else if !s.finishing_close() {
-                                dock::activate(w);
-                            }
-                        }
-                    })
-                    .is_err()
+                    }
+                })
+                .is_err()
                 {
                     return;
                 }
             }
-            let _ = this.update_in(cx, |_, w, _| w.remove_window());
+            let _ = crate::update_in(&this, cx, |_, w, _| w.remove_window());
         })
         .detach();
         Self::watch_theme(window, cx);
@@ -228,17 +237,16 @@ impl Desktop {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(110))
                         .await;
-                    if this
-                        .update_in(cx, |s, _, _| {
-                            if s.busy {
-                                return false;
-                            }
-                            if !s.warning {
-                                let _ = s.tx.send(Client::Quit);
-                            }
-                            true
-                        })
-                        .unwrap_or(true)
+                    if crate::update_in(&this, cx, |s, _, _| {
+                        if s.busy {
+                            return false;
+                        }
+                        if !s.warning {
+                            let _ = s.tx.send(Client::Quit);
+                        }
+                        true
+                    })
+                    .unwrap_or(true)
                     {
                         break;
                     }

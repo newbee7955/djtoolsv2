@@ -664,3 +664,383 @@ fn desktop_rtp_hardware_loopback() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn trusted_grant_passwordless_loopback() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct HubState {
+        devices: Vec<(String, String, String)>, // (token, publicKey, deviceCode)
+        grants: Vec<Value>,
+        leases: Vec<Value>,
+        seq: u64,
+        ended_leases: usize,
+        saw_session_request_with_lease: bool,
+    }
+
+    let state = Arc::new(Mutex::new(HubState::default()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let listener = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let address = format!("ws://{}/v1/signal", listener.local_addr()?);
+    let hub_state = state.clone();
+    let http_state = state.clone();
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        String,
+    )>();
+    let _hub = std::thread::spawn(move || {
+        runtime.block_on(async move {
+            tokio::spawn(async move {
+                let Some((mut a, ka)) = ws_rx.recv().await else {
+                    return;
+                };
+                let Some((mut b, kb)) = ws_rx.recv().await else {
+                    return;
+                };
+                let relay_state = hub_state;
+                loop {
+                    let (message, key, to) = tokio::select! {
+                        x = a.next() => (x, &ka, &mut b),
+                        x = b.next() => (x, &kb, &mut a),
+                    };
+                    let Some(Ok(Message::Text(text))) = message else {
+                        break;
+                    };
+                    let Ok(mut data) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    if data["type"] == "session-request"
+                        && data["payload"]["accountLeaseId"]
+                            .as_str()
+                            .is_some_and(|s| s.len() == 36)
+                    {
+                        relay_state.lock().unwrap().saw_session_request_with_lease = true;
+                    }
+                    data["publicKey"] = json!(key);
+                    if to.send(Message::Text(data.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = http_state.clone();
+                let ws_tx = ws_tx.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 2048];
+                    let n = match socket.peek(&mut peek).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let head = String::from_utf8_lossy(&peek[..n]).to_ascii_lowercase();
+                    if head.contains("upgrade: websocket") {
+                        let Ok(mut ws) = accept_async(socket).await else {
+                            return;
+                        };
+                        let challenge = "c".repeat(64);
+                        let m = json!({"v":1,"type":"challenge","from":"server","timestamp":now_ms(),"payload":{"challenge":challenge}});
+                        if ws.send(Message::Text(m.to_string().into())).await.is_err() {
+                            return;
+                        }
+                        let Some(Ok(r)) = ws.next().await else {
+                            return;
+                        };
+                        let Ok(text) = r.to_text() else { return };
+                        let Ok(data) = serde_json::from_str::<Value>(text) else {
+                            return;
+                        };
+                        let (Ok(from), Ok(key)) = (field(&data, "from"), field(&data["payload"], "publicKey")) else {
+                            return;
+                        };
+                        let m = json!({"v":1,"type":"registered","from":"server","to":from,"timestamp":now_ms(),"payload":{"deviceCode":from}});
+                        if ws.send(Message::Text(m.to_string().into())).await.is_err() {
+                            return;
+                        }
+                        let _ = ws_tx.send((ws, key));
+                        return;
+                    }
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buf.extend_from_slice(&tmp[..read]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_len = 0usize;
+                    let mut bearer = String::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let name = k.trim().to_ascii_lowercase();
+                            let val = v.trim();
+                            if name == "content-length" {
+                                content_len = val.parse().unwrap_or(0);
+                            } else if name == "authorization" {
+                                bearer = val.strip_prefix("Bearer ").unwrap_or("").to_owned();
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => buf.extend_from_slice(&tmp[..read]),
+                        }
+                    }
+                    let body: Value = if content_len > 0 {
+                        serde_json::from_slice(&buf[header_end..header_end + content_len])
+                            .unwrap_or_default()
+                    } else {
+                        Value::Null
+                    };
+                    let reply = {
+                        let mut st = state.lock().unwrap();
+                        let me = st
+                            .devices
+                            .iter()
+                            .find(|(tok, _, _)| tok == &bearer)
+                            .map(|(_, k, _)| k.clone())
+                            .unwrap_or_default();
+                        match (method, path) {
+                            ("GET", "/v1/account/me") => json!({"email": "test@example.com"}),
+                            ("GET", "/v1/account/devices") => {
+                                let rows: Vec<Value> = st
+                                    .devices
+                                    .iter()
+                                    .map(|(_, k, c)| {
+                                        json!({
+                                            "publicKey": k,
+                                            "deviceCode": c,
+                                            "name": "Peer PC",
+                                            "kind": "windows",
+                                            "online": true,
+                                        })
+                                    })
+                                    .collect();
+                                json!({"devices": rows})
+                            }
+                            ("GET", "/v1/account/grants") => json!({"grants": st.grants}),
+                            ("POST", "/v1/account/devices/challenge") => {
+                                json!({"challenge": "a".repeat(64)})
+                            }
+                            ("POST", "/v1/account/devices/bind") => json!({"ok": true}),
+                            ("POST", "/v1/account/grants") => {
+                                st.seq += 1;
+                                let gid = format!("grant-{}", st.seq);
+                                st.grants.push(json!({
+                                    "grantId": gid,
+                                    "controllerKey": body["controllerKey"],
+                                    "targetKey": me,
+                                    "permission": body["permission"],
+                                }));
+                                json!({"grantId": gid})
+                            }
+                            ("POST", "/v1/account/leases") => {
+                                st.seq += 1;
+                                let lid = format!("{:08x}-0000-4000-8000-{:012x}", st.seq, st.seq);
+                                let gid = body["grantId"].as_str().unwrap_or("");
+                                let target = st
+                                    .grants
+                                    .iter()
+                                    .find(|g| g["grantId"] == gid)
+                                    .and_then(|g| g["targetKey"].as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let lease = json!({
+                                    "leaseId": lid,
+                                    "grantId": gid,
+                                    "sessionId": body["sessionId"],
+                                    "permission": body["permission"],
+                                    "controllerKey": me,
+                                    "targetKey": target,
+                                    "expiresAt": now_ms() + 30_000,
+                                });
+                                st.leases.push(lease);
+                                json!({"leaseId": lid, "expiresAt": now_ms() + 30_000})
+                            }
+                            ("POST", "/v1/account/leases/check") => {
+                                let lid = body["leaseId"].as_str().unwrap_or("");
+                                st.leases
+                                    .iter()
+                                    .find(|l| l["leaseId"] == lid)
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}))
+                            }
+                            ("POST", "/v1/account/leases/end") => {
+                                st.ended_leases += 1;
+                                json!({"ok": true})
+                            }
+                            _ => Value::Null,
+                        }
+                    };
+                    let (status, payload) = if reply.is_null() {
+                        ("404 Not Found", "{}".to_owned())
+                    } else {
+                        ("200 OK", reply.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    });
+
+    let dir = tempfile::tempdir()?;
+    let mut a = Service::new(&dir.path().join("a"))?;
+    let mut b = Service::new(&dir.path().join("b"))?;
+    a.cfg.url = address.clone();
+    b.cfg.url = address.clone();
+    a.cfg.email = "test@example.com".into();
+    a.cfg.token = "token-a".into();
+    b.cfg.email = "test@example.com".into();
+    b.cfg.token = "token-b".into();
+    let wake_a = Arc::new(AtomicUsize::new(0));
+    let wake_b = Arc::new(AtomicUsize::new(0));
+    {
+        let wa = wake_a.clone();
+        a.attach_wake(Arc::new(move || {
+            wa.fetch_add(1, Ordering::Relaxed);
+        }));
+        let wb = wake_b.clone();
+        b.attach_wake(Arc::new(move || {
+            wb.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+    state.lock().unwrap().devices = vec![
+        ("token-a".into(), a.cfg.public(), a.cfg.id()),
+        ("token-b".into(), b.cfg.public(), b.cfg.id()),
+    ];
+    for s in [&mut a, &mut b] {
+        s.action(Op::Online {
+            address: address.clone(),
+            clear: false,
+        })?;
+        wait_for(s, |v| v.online)?;
+    }
+    a.action(Op::Codec(VideoMode::Jpeg))?;
+
+    b.action(Op::Trust {
+        key: a.cfg.public(),
+        control: false,
+        display: "synthetic-display".into(),
+    })?;
+    wait_for(&mut b, |v| !v.account_busy)?;
+    assert_eq!(b.view.account_message, "账号和设备状态已更新");
+
+    a.action(Op::Account)?;
+    wait_for(&mut a, |v| !v.account_busy)?;
+    let target = a
+        .view
+        .devices
+        .iter()
+        .find(|d| d.key == b.cfg.public())
+        .cloned()
+        .context("missing trusted device")?;
+    assert!(!target.grant.is_empty() && !target.can_control);
+
+    a.action(Op::Pause(true))?;
+    let paused_err = a
+        .action(Op::Request {
+            peer: target.code.clone(),
+            code: String::new(),
+            control: false,
+            grant: target.grant.clone(),
+            key: target.key.clone(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(paused_err.contains("免确认访问已暂停"), "{paused_err}");
+    a.action(Op::Pause(false))?;
+
+    let wakes_a_before = wake_a.load(Ordering::Relaxed);
+    let wakes_b_before = wake_b.load(Ordering::Relaxed);
+    a.action(Op::Request {
+        peer: target.code,
+        code: String::new(),
+        control: false,
+        grant: target.grant,
+        key: target.key,
+    })?;
+    assert_eq!(a.view.phase, "validating");
+
+    let start = Instant::now();
+    let mut b_saw_consent = false;
+    let mut b_saw_validating = false;
+    loop {
+        let bv = if b.view.sharing && matches!(b.view.phase.as_str(), "connecting" | "connected") {
+            b.handle(Op::Visible(b.view.session.clone()))?
+        } else {
+            b.handle(Op::Refresh)?
+        };
+        let av = a.handle(Op::Refresh)?;
+        b_saw_consent |= bv.phase == "consent";
+        b_saw_validating |= bv.phase == "validating";
+        ensure!(
+            start.elapsed() < Duration::from_secs(18),
+            "passwordless timed out: a={} {} / b={} {}",
+            av.phase,
+            av.message,
+            bv.phase,
+            bv.message
+        );
+        if let Some(data) = av.frame {
+            assert!(!b_saw_consent, "passwordless request must skip consent");
+            assert!(b_saw_validating, "target must validate lease");
+            assert!(STANDARD.decode(data)?.starts_with(&[0xff, 0xd8]));
+            assert!(!av.control && !bv.control && bv.sharing && !av.sharing);
+            assert!(
+                wake_a.load(Ordering::Relaxed) > wakes_a_before,
+                "controller lease thread must trigger wake"
+            );
+            assert!(
+                wake_b.load(Ordering::Relaxed) > wakes_b_before,
+                "target lease check must trigger wake"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    a.action(Op::Disconnect)?;
+    let end_wait = Instant::now();
+    loop {
+        let av = a.handle(Op::Refresh)?;
+        let bv = b.handle(Op::Refresh)?;
+        if av.phase == "idle" && bv.phase == "idle" && state.lock().unwrap().ended_leases > 0 {
+            break;
+        }
+        ensure!(
+            end_wait.elapsed() < Duration::from_secs(5),
+            "disconnect cleanup timed out: a={} b={} ended={}",
+            av.phase,
+            bv.phase,
+            state.lock().unwrap().ended_leases
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(state.lock().unwrap().saw_session_request_with_lease);
+    a.action(Op::Offline)?;
+    b.action(Op::Offline)?;
+    Ok(())
+}

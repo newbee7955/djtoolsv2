@@ -1,28 +1,28 @@
-# 豆角 2.0.6 · Windows x64
+# 豆角 2.0.7 · Windows x64
 
 豆角把日常文件、照片、笔记和媒体工具放在一个原生 Windows 窗口内。按 Ctrl + K 查找并打开插件，按 Ctrl + Shift + Enter 将当前标签移到独立窗口。
 
-**[下载在线版安装程序（推荐，约 23 MiB）](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.6/Doujiao2-2.0.6-Online-win-x64-Setup.exe)**
+**[下载在线版安装程序（推荐，约 23 MiB）](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.7/Doujiao2-2.0.7-Online-win-x64-Setup.exe)**
 
 首次启动会从 GitHub 自动安装“应用设置”，其他工具按需安装。无需登录 GitHub。如果电脑无法访问 GitHub，请选择完整离线版。
 
-## 下载 2.0.6
+## 下载 2.0.7
 
 | Windows x64 | 安装程序 EXE | 免安装 ZIP | 插件 |
 | --- | --- | --- | --- |
-| **在线版（推荐）** | [下载安装程序](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.6/Doujiao2-2.0.6-Online-win-x64-Setup.exe) · 约 23 MiB | [下载免安装包](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.6/Doujiao2-2.0.6-Online-win-x64.zip) · 约 24 MiB | 零预装，按需下载 |
-| 完整离线版 | [下载安装程序](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.6/Doujiao2-2.0.6-win-x64-Setup.exe) · 约 163 MiB | [下载免安装包](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.6/Doujiao2-2.0.6-win-x64.zip) · 约 192 MiB | 自带全部 16 个签名插件 |
+| **在线版（推荐）** | [下载安装程序](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.7/Doujiao2-2.0.7-Online-win-x64-Setup.exe) · 约 23 MiB | [下载免安装包](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.7/Doujiao2-2.0.7-Online-win-x64.zip) · 约 24 MiB | 零预装，按需下载 |
+| 完整离线版 | [下载安装程序](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.7/Doujiao2-2.0.7-win-x64-Setup.exe) · 约 163 MiB | [下载免安装包](https://github.com/newbee7955/djtoolsv2/releases/download/v2.0.7/Doujiao2-2.0.7-win-x64.zip) · 约 192 MiB | 自带全部 16 个签名插件 |
 
-[发布说明与 SHA-256 校验文件](https://github.com/newbee7955/djtoolsv2/releases/tag/v2.0.6) · [独立插件下载](https://github.com/newbee7955/djtools-plugins/releases/latest) · [提交反馈](https://github.com/newbee7955/djtoolsv2/issues)
+[发布说明与 SHA-256 校验文件](https://github.com/newbee7955/djtoolsv2/releases/tag/v2.0.7) · [独立插件下载](https://github.com/newbee7955/djtools-plugins/releases/latest) · [提交反馈](https://github.com/newbee7955/djtoolsv2/issues)
 
 - **安装程序**　双击下载的 EXE，按中文向导安装。默认安装在当前用户的 `%LOCALAPPDATA%\Programs\Doujiao2`，可在开始菜单启动，桌面快捷方式可选。无需另下 ZIP。
 - **免安装包**　将 ZIP 完整解压到新目录，保留所有文件，运行 `dj-core.exe`。请勿直接在压缩包内启动。
 
-## 2.0.6 更新
+## 2.0.7 更新
 
-- **修复安装或管理插件后误跳无关标签**：API 3 插件退出前不再无条件抢占前台（仅在存在未保存内容或进行中任务拦截关闭时激活提示）；宿主在安装、升级、回滚、停用和卸载期间保护当前页面，完成后停留在插件中心而不 `fallback` 跳到其他已打开标签。
-- **完整离线版随包更新插件**：内置**远程协助 2.10.6**（修复核显硬件视频回退、优化中继延迟与画面实时推送，取消画面中叠画的远端光标浮标并保留本地鼠标形状同步）与 **Samba 文件管理 2.11.4**（支持双向/单向目录同步与 SMB 3.1.1）。
-- **沿用 2.0.5 签名在线升级**：已在 2.0.5 上的用户可直接在「应用设置 → 版本与更新」一键在线升级到 2.0.6。
+- **修复远程协助“使用已有授权连接”一直显示“正在处理…”**：点击“使用已有授权连接”或“临时码连接”后，账号窗口会立即关闭，主界面随后收不到后台回复，“正在处理…”不消失且按钮无响应。现在所有长期运行的界面接收与轮询循环改为直接在所属窗口内更新，关闭账号窗口不再中断它们。授权核验完成后立即唤醒界面，暂停免确认访问或正在刷新设备列表时给出明确提示。
+- **完整离线版随包更新插件**：内置**远程协助 2.10.8**（含上述修复及 2.10.7 的安卓视频管线优化）与**知识库 2.11.5**（检索问答准确率与界面易用性优化）。
+- **沿用签名在线升级**：已在 2.0.6 上的用户可直接在「应用设置 → 版本与更新」一键在线升级到 2.0.7。
 
 ## 按需安装插件
 
@@ -46,7 +46,7 @@
 - **切换**　点击顶部标签，或用 Ctrl + Tab 与 Ctrl + Shift + Tab 前后切换。用 Ctrl + 1 至 Ctrl + 9 直接选择主窗口中对应位置的标签，已弹出的窗口单独保留。点左下角 **插件中心** 或按 Ctrl + Shift + P 管理插件，返回原标签可继续工作。
 - **弹出与收回**　在活动标签右上角点 **弹出窗口**，在独立窗口右上角点 **收回主窗口**。也可使用 Ctrl + Shift + Enter。两种方式都会保留原来的界面。独立窗口可以和主窗口并排使用。
 - **关闭**　标签上的 × 或 Ctrl + W 关闭当前插件界面。独立窗口右上角系统 × 会关闭该界面，要保留当前内容请点 **收回主窗口**。主窗口 × 隐藏至托盘，不会关闭已弹出的窗口。退出全部窗口请用托盘菜单。
-- **独立升级**　插件可在插件中心单独更新，无需重装主程序。2.0.6 发布时，知识库与 Samba 文件管理为 2.11.4，远程协助为 2.10.6，时光相册和应用设置为 2.10.4，视频下载器为 2.10.2，其余 10 个插件为 2.10.1。
+- **独立升级**　插件可在插件中心单独更新，无需重装主程序。2.0.7 发布时，知识库为 2.11.5，Samba 文件管理为 2.11.4，远程协助为 2.10.8，时光相册和应用设置为 2.10.4，视频下载器为 2.10.2，其余 10 个插件为 2.10.1。
 - **共享运行时**　十六个插件都使用 `runtime/2.2.2` 中的同一份界面程序、GPUI 和 Rust 运行库。每个打开的插件仍有独立窗口进程，界面和业务随插件更新。请完整解压本版，使用配套签名包。
 
 ## 时光相册
@@ -230,4 +230,4 @@ JWT 仅解析，不验证签名。正则引擎使用 fancy-regex，与旧版 Jav
 ./build.ps1 -Plugin screen-recorder
 ```
 
-第一条构建完整包、生成升级样本并运行验证。后面的命令可分别构建宿主、共享运行时和十六个插件。原生界面模块绑定 GPUI 构建摘要，请使用同一套 SDK。正式升级需要先提高相应 `plugins/<id>/app.json` 的版本号，再构建该插件。构建私钥留在 `build/local.key`，不要上传或随包分发。完整包位于 `dist/Doujiao2-2.0.6-win-x64.zip`，各独立安装包在 `dist/2.0.6-Packages`。使用 `./build.ps1 -Online -Installer` 同时生成在线版、完整离线版、两种安装程序和独立插件附件。依赖与增量发布步骤见 [项目规范](CONTRIBUTING.md#在线插件发行)。
+第一条构建完整包、生成升级样本并运行验证。后面的命令可分别构建宿主、共享运行时和十六个插件。原生界面模块绑定 GPUI 构建摘要，请使用同一套 SDK。正式升级需要先提高相应 `plugins/<id>/app.json` 的版本号，再构建该插件。构建私钥留在 `build/local.key`，不要上传或随包分发。完整包位于 `dist/Doujiao2-2.0.7-win-x64.zip`，各独立安装包在 `dist/2.0.7-Packages`。使用 `./build.ps1 -Online -Installer` 同时生成在线版、完整离线版、两种安装程序和独立插件附件。依赖与增量发布步骤见 [项目规范](CONTRIBUTING.md#在线插件发行)。

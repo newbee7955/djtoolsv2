@@ -1688,24 +1688,23 @@ impl Desktop {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
-            if view
-                .update_in(cx, |s, w, cx| {
-                    if s.busy || s.desk.next.is_some() {
-                        return false;
+            if crate::update_in(&view, cx, |s, w, cx| {
+                if s.busy || s.desk.next.is_some() {
+                    return false;
+                }
+                match dj_plugin_service::receive() {
+                    Ok(Some(link)) => {
+                        s.follow(link, w, cx);
+                        false
                     }
-                    match dj_plugin_service::receive() {
-                        Ok(Some(link)) => {
-                            s.follow(link, w, cx);
-                            false
-                        }
-                        Ok(None) => true,
-                        Err(e) => {
-                            s.alert(e.to_string(), cx);
-                            true
-                        }
+                    Ok(None) => true,
+                    Err(e) => {
+                        s.alert(e.to_string(), cx);
+                        true
                     }
-                })
-                .unwrap_or(true)
+                }
+            })
+            .unwrap_or(true)
             {
                 break;
             }

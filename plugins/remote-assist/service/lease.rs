@@ -205,6 +205,7 @@ impl Service {
         let id = lease.id.clone();
         let key = self.peer_key.clone();
         let permission = permission(self.view.control);
+        let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("support-lease".into())
@@ -240,8 +241,12 @@ impl Service {
                     );
                     Ok((id, deadline(&v, start)?))
                 })();
-                if let Err(mpsc::SendError(Ok((id, _)))) = tx.send(result) {
-                    let _ = cfg.call("leases/end", Some(json!({"leaseId":id})), true);
+                match tx.send(result) {
+                    Ok(()) => (wake)(),
+                    Err(mpsc::SendError(Ok((id, _)))) => {
+                        let _ = cfg.call("leases/end", Some(json!({"leaseId":id})), true);
+                    }
+                    Err(_) => {}
                 }
             })?;
         lease.job = Some(rx);

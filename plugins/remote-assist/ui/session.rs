@@ -78,7 +78,7 @@ impl Desktop {
         });
         cx.spawn_in(w, async move |this, cx| {
             let (image, reader) = job.await;
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_in(&this, cx, |s, w, cx| {
                 let p = &mut s.desk.assist_panel;
                 p.decoding = false;
                 if p.session == session

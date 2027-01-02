@@ -529,7 +529,7 @@ impl Prompt {
                     .timer(expires.saturating_duration_since(Instant::now()))
                     .await;
                 let Some(token) = token.upgrade() else { return };
-                let _ = this.update_in(cx, |s, w, cx| {
+                let _ = crate::update_in(&this, cx, |s, w, cx| {
                     if s.active.as_ref().is_some_and(|r| Rc::ptr_eq(r, &token)) {
                         s.active = None;
                         windows::hide(w);

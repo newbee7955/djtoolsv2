@@ -44,10 +44,10 @@ impl Service {
         );
         let code = code.trim();
         if !grant.is_empty() {
+            ensure!(!self.cfg.paused, "免确认访问已暂停，请先恢复后再连接");
+            ensure!(self.account.is_none(), "正在刷新设备列表，请稍后重试");
             ensure!(
-                self.account.is_none()
-                    && !self.cfg.paused
-                    && !self.cfg.token.is_empty()
+                !self.cfg.token.is_empty()
                     && account::code(&key)? == peer
                     && self
                         .view
@@ -217,6 +217,9 @@ impl Service {
         self.peer_key = key;
         self.view.control = control;
         self.view.sharing = true;
+        if self.lease.is_some() {
+            (self.wake)();
+        }
         Ok(())
     }
     pub(super) fn consent_wait(&self) -> Duration {

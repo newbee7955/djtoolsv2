@@ -153,6 +153,8 @@ impl Render for Account {
                 v.account_busy,
                 false,
             ))
+        } else if v.account_busy && !v.email.is_empty() {
+            body = body.child(kit::status("正在刷新账号与设备…", true, false))
         }
         if let Some((question, op)) = self.confirm.clone() {
             body = body.child(

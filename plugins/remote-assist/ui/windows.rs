@@ -223,33 +223,32 @@ impl Indicator {
                         .timer(Duration::from_millis(interval))
                         .await;
                     let mut sent = false;
-                    if !this
-                        .update_in(cx, |s, w, cx| {
-                            if s.session != session {
-                                return false;
-                            }
-                            if !s.ready || !visible(w) {
-                                s.disconnect(cx);
-                                hide(w);
-                                return false;
-                            }
-                            s.owner
-                                .update(cx, |d, cx| {
-                                    if d.desk.assist_panel.bar != session
-                                        || !sharing(&d.desk.assist)
-                                        || d.desk.assist_panel.closing
-                                    {
-                                        return false;
-                                    }
-                                    if !d.busy {
-                                        d.assist_do(A::Visible(session.clone()), cx);
-                                        sent = true;
-                                    }
-                                    true
-                                })
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(false)
+                    if !crate::update_in(&this, cx, |s, w, cx| {
+                        if s.session != session {
+                            return false;
+                        }
+                        if !s.ready || !visible(w) {
+                            s.disconnect(cx);
+                            hide(w);
+                            return false;
+                        }
+                        s.owner
+                            .update(cx, |d, cx| {
+                                if d.desk.assist_panel.bar != session
+                                    || !sharing(&d.desk.assist)
+                                    || d.desk.assist_panel.closing
+                                {
+                                    return false;
+                                }
+                                if !d.busy {
+                                    d.assist_do(A::Visible(session.clone()), cx);
+                                    sent = true;
+                                }
+                                true
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
                     {
                         break;
                     }

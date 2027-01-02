@@ -333,7 +333,7 @@ impl Desktop {
                     cx.background_executor()
                         .timer(Duration::from_millis(delay))
                         .await;
-                    let Ok(next) = this.update_in(cx, |s, w, cx| {
+                    let Ok(next) = crate::update_in(&this, cx, |s, w, cx| {
                         if !poll(&s.desk.assist) && s.desk.assist_panel.actions.is_empty() {
                             s.desk.assist_panel.polling = false;
                             return 0;
