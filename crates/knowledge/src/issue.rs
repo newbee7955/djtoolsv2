@@ -22,12 +22,73 @@ pub fn legacy(title: &str, category: &str) -> Option<String> {
         .then(|| key.to_ascii_uppercase())
 }
 
+fn ambiguous_prefix(project: &str) -> bool {
+    matches!(
+        project.to_ascii_uppercase().as_str(),
+        "HTTP"
+            | "HTTPS"
+            | "SHA"
+            | "UTF"
+            | "ASCII"
+            | "ISO"
+            | "RFC"
+            | "TLS"
+            | "SSL"
+            | "TCP"
+            | "UDP"
+            | "IP"
+            | "DNS"
+            | "URL"
+            | "URI"
+            | "AES"
+            | "RSA"
+            | "MD"
+            | "MD5"
+            | "CRC"
+            | "HMAC"
+            | "JWT"
+            | "OAUTH"
+            | "CORS"
+            | "CSRF"
+            | "XSS"
+            | "SQL"
+            | "HTML"
+            | "CSS"
+            | "XML"
+            | "JSON"
+            | "YAML"
+            | "TOML"
+            | "PDF"
+            | "PNG"
+            | "JPEG"
+            | "GIF"
+            | "SVG"
+            | "MPEG"
+            | "ERR"
+            | "WIN"
+            | "MAC"
+            | "LNX"
+            | "GB"
+            | "MB"
+            | "KB"
+            | "TB"
+    )
+}
+
+fn compare_phrase(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    ["对比", "比较", "差异", "区别"]
+        .iter()
+        .any(|w| query.contains(w))
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "vs")
+}
+
 fn lookup_phrase(query: &str) -> bool {
     let plain = query
         .trim()
         .trim_end_matches(['?', '？', '。', '!', '！'])
         .trim();
-    let request = ["怎么样", "怎样", "如何", "呢"]
+    let request = ["怎么样", "怎样", "如何", "呢", "是什么", "怎么处理", "怎么办"]
         .iter()
         .find_map(|suffix| plain.strip_suffix(suffix))
         .unwrap_or(plain)
@@ -80,6 +141,7 @@ pub fn exact(
         || q.contains("工单")
         || words.into_iter().any(|s| s.eq_ignore_ascii_case("jira"));
     let property = lookup_phrase(q)
+        || compare_phrase(q)
         || keys.len() > 1
         || [
             "状态",
@@ -99,46 +161,112 @@ pub fn exact(
             "创建时间",
             "更新时间",
             "需求编号",
+            "方案",
+            "原因",
+            "怎么",
+            "是什么",
+            "结论",
+            "报错",
+            "影响",
         ]
         .iter()
         .any(|s| q.contains(s));
     if !explicit && !property {
         return Ok(None);
     }
-    let mut known = false;
-    let mut found = vec![];
+    let all_ambiguous = keys
+        .iter()
+        .all(|k| k.split_once('-').is_some_and(|(p, _)| ambiguous_prefix(p)));
     let join = scope::join(filtered);
-    let mut stmt = db.prepare(&format!(
-        "SELECT e.id,e.published,r.title,r.category,i.issue_key
-        FROM eligible e {join} JOIN revisions r ON r.id=e.id AND r.version=e.published
-        LEFT JOIN kb_revision_info i ON i.id=e.id AND i.version=e.published
-        WHERE (e.source='Jira' OR e.source GLOB 'Jira-*')
-          AND (NOT (SELECT paused FROM native_settings WHERE id=1)
-            OR EXISTS(SELECT 1 FROM chunks WHERE entry=e.id AND version=e.published))
-        ORDER BY e.id"
-    ))?;
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let key: Option<String> = r.get(4)?;
-        let Some(key) = key.or_else(|| {
-            legacy(
-                r.get_ref(2).ok()?.as_str().ok()?,
-                r.get_ref(3).ok()?.as_str().ok()?,
-            )
-        }) else {
-            continue;
-        };
-        known |= keys
-            .iter()
-            .any(|s| s.split_once('-').map(|v| v.0) == key.split_once('-').map(|v| v.0));
-        if keys.contains(&key) {
-            found.push((r.get(0)?, r.get(1)?))
+    let mut found = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut matched_keys = BTreeSet::new();
+    let mut known = false;
+
+    // Fast path: probe the kb_issue_key partial index directly for exact hits.
+    {
+        let placeholders = (1..=keys.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = db.prepare(&format!(
+            "SELECT e.id,e.published,i.issue_key
+            FROM kb_revision_info i
+            JOIN eligible e ON e.id=i.id AND e.published=i.version {join}
+            WHERE i.issue_key IN ({placeholders})
+              AND (e.source='Jira' OR e.source GLOB 'Jira-*')
+              AND (NOT (SELECT paused FROM native_settings WHERE id=1)
+                OR EXISTS(SELECT 1 FROM chunks WHERE entry=e.id AND version=e.published))
+            ORDER BY e.id"
+        ))?;
+        let params: Vec<rusqlite::types::Value> =
+            keys.iter().map(|k| k.clone().into()).collect();
+        let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+        while let Some(r) = rows.next()? {
+            let (id, ver, key): (i64, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            if seen_ids.insert(id) {
+                matched_keys.insert(key);
+                found.push((id, ver));
+                known = true;
+            }
         }
     }
+
+    // Ambiguous acronyms (e.g. HTTP-404, SHA-256) require either explicit Jira
+    // context or an exact indexed ticket match to avoid hijacking tech queries.
+    if all_ambiguous && !explicit && found.is_empty() {
+        return Ok(None);
+    }
+
+    // Check whether any requested project prefix exists (and cover legacy rows
+    // whose kb_revision_info.issue_key is NULL).
+    if !known || found.len() < keys.len() {
+        let mut stmt = db.prepare(&format!(
+            "SELECT e.id,e.published,r.title,r.category,i.issue_key
+            FROM eligible e {join} JOIN revisions r ON r.id=e.id AND r.version=e.published
+            LEFT JOIN kb_revision_info i ON i.id=e.id AND i.version=e.published
+            WHERE (e.source='Jira' OR e.source GLOB 'Jira-*')
+              AND (NOT (SELECT paused FROM native_settings WHERE id=1)
+                OR EXISTS(SELECT 1 FROM chunks WHERE entry=e.id AND version=e.published))
+            ORDER BY e.id"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let stored_key: Option<String> = r.get(4)?;
+            let is_legacy = stored_key.is_none();
+            let Some(key) = stored_key.or_else(|| {
+                legacy(
+                    r.get_ref(2).ok()?.as_str().ok()?,
+                    r.get_ref(3).ok()?.as_str().ok()?,
+                )
+            }) else {
+                continue;
+            };
+            let proj = key.split_once('-').map(|v| v.0);
+            if !all_ambiguous || explicit || keys.contains(&key) {
+                known |= keys
+                    .iter()
+                    .any(|s| s.split_once('-').map(|v| v.0) == proj);
+            }
+            if is_legacy && keys.contains(&key) {
+                let id: i64 = r.get(0)?;
+                if seen_ids.insert(id) {
+                    matched_keys.insert(key);
+                    found.push((id, r.get(1)?));
+                }
+            }
+        }
+    }
+
     if !explicit && !known {
         return Ok(None);
     }
-    ensure!(keys.len() == 1, "请逐个查询工单号");
+    found.sort_by_key(|(id, _)| *id);
+    if keys.len() > 1 {
+        let allow_multi =
+            compare_phrase(q) || (!found.is_empty() && matched_keys.len() == keys.len());
+        ensure!(allow_multi, "请逐个查询工单号");
+    }
     Ok(Some(found))
 }
 pub fn exact_request(db: &Connection, query: &str, scope: &Facets) -> Result<bool> {
