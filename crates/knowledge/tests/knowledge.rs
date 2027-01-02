@@ -509,3 +509,115 @@ fn local_source_only_replaces_verified_original_before_manual_notes() -> Result<
     assert_eq!(kb.handle(sync("周四"))?.sync.unwrap().skipped, 1);
     Ok(())
 }
+
+#[test]
+fn fts_indexes_only_raw_start_and_purges_superseded_versions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    let prefix = "## AI 摘要\n生成独有词 PREFIX_ONLY_77\n\n";
+    let raw = "正文独有词 VERIFIED_RAW_88";
+    let id = kb
+        .capture_with_info(
+            draft("混合资料", &format!("{prefix}{raw}")),
+            RevisionInfo {
+                source_kind: "mixed".into(),
+                raw_start: prefix.len(),
+                ..Default::default()
+            },
+        )?
+        .selected
+        .unwrap()
+        .id;
+    change(&mut kb, id, Action::Publish);
+    assert_eq!(list(&mut kb, Filter::Search, "PREFIX_ONLY_77").total, 0);
+    assert_eq!(list(&mut kb, Filter::Search, "VERIFIED_RAW_88").total, 1);
+
+    let db = rusqlite::Connection::open(dir.path().join("knowledge.sqlite3"))?;
+    let prefix_rows: i64 = db.query_row(
+        "SELECT count(*) FROM chunks WHERE chunks MATCH 'prefix_only_77'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(prefix_rows, 0);
+
+    let orig = publish(&mut kb, "原版", "旧版正文 OLD_VER_11");
+    kb.handle(Op::Edit {
+        id: orig.id,
+        draft: draft("新版本", "第二版正文 UPDATED_99"),
+    })?;
+    change(&mut kb, orig.id, Action::Publish);
+    let old_chunks: i64 = db.query_row(
+        "SELECT count(*) FROM chunks WHERE entry=? AND version=1",
+        [orig.id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(old_chunks, 0);
+    assert_eq!(list(&mut kb, Filter::Search, "OLD_VER_11").total, 0);
+    assert_eq!(list(&mut kb, Filter::Search, "UPDATED_99").total, 1);
+    Ok(())
+}
+
+#[test]
+fn non_search_list_supports_multi_word_body_filtering() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    let target = kb
+        .handle(Op::Capture(draft("手册", "包含财务与报销流程的草稿正文")))?
+        .selected
+        .unwrap()
+        .id;
+    kb.handle(Op::Capture(draft("无关", "只有财务没有其他")))?;
+    let res = list(&mut kb, Filter::All, "财务 报销");
+    assert_eq!(res.total, 1);
+    assert_eq!(res.cards[0].id, target);
+    Ok(())
+}
+
+#[test]
+fn issue_lookup_phrases_multi_key_and_ambiguous_acronyms() -> Result<()> {
+    use dj_knowledge_model::records::Facets;
+    let dir = tempfile::tempdir()?;
+    let mut kb = Knowledge::open(dir.path())?;
+    for (ref_id, key, body) in [
+        ("1", "ERP-12", "方案：升级连接池，原因：超时"),
+        ("2", "ERP-13", "结论：回滚版本，影响：登录页"),
+    ] {
+        kb.sync_with_info(
+            "Jira-site",
+            vec![(
+                Draft {
+                    title: format!("{key} 工单"),
+                    reference: ref_id.into(),
+                    category: "工作/Jira/ERP".into(),
+                    body: body.into(),
+                    ..Default::default()
+                },
+                RevisionInfo {
+                    issue_key: Some(key.into()),
+                    ..Default::default()
+                },
+            )],
+        )?;
+        let id = kb.by_source("Jira-site", ref_id)?.unwrap().id;
+        change(&mut kb, id, Action::Publish);
+    }
+    publish(&mut kb, "网络排错", "HTTP-404 报错原因排查");
+    let all = Facets::default();
+    for q in [
+        "ERP-12 方案",
+        "ERP-12 原因",
+        "ERP-12 结论",
+        "ERP-12 报错",
+        "ERP-12 影响",
+    ] {
+        assert!(kb.exact_issue(q, &all)?, "{q}");
+    }
+    let cmp = kb.scoped_search("ERP-12 和 ERP-13 对比", 0, None, &all)?;
+    assert!(cmp.exact);
+    assert_eq!(cmp.total, 2);
+
+    assert!(!kb.exact_issue("HTTP-404 报错原因", &all)?);
+    assert!(!kb.exact_issue("SHA-256 方案", &all)?);
+    assert_eq!(kb.scoped_search("HTTP-404 报错原因", 0, None, &all)?.total, 1);
+    Ok(())
+}

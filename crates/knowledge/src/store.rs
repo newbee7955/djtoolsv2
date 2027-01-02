@@ -100,14 +100,43 @@ pub fn list(db: &Connection, filter: Filter, query: &str, offset: usize) -> Resu
     } else {
         "NOT (e.trashed OR e.archived)"
     };
-    let from=format!("FROM {scope} WHERE {condition} AND {active} AND (?2='' OR instr(lower(r.title||' '||r.category||' '||r.tags),lower(?2))>0)");
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .take(12)
+        .map(str::to_lowercase)
+        .collect();
+    let haystack = "lower(r.title||' '||r.category||' '||r.tags||' '||r.body)";
+    let mut count_sql = String::new();
+    let mut count_params: Vec<rusqlite::types::Value> = Vec::new();
+    let mut list_sql = String::new();
+    let mut list_params: Vec<rusqlite::types::Value> = vec![false.into()];
+    for term in &terms {
+        count_sql.push_str(&format!(
+            " AND instr({haystack}, ?{})>0",
+            count_params.len() + 1
+        ));
+        count_params.push(term.clone().into());
+        list_sql.push_str(&format!(
+            " AND instr({haystack}, ?{})>0",
+            list_params.len() + 1
+        ));
+        list_params.push(term.clone().into());
+    }
     let total = db.query_row(
-        &format!("SELECT count(*) {from}"),
-        params![false, query],
+        &format!("SELECT count(*) FROM {scope} WHERE {condition} AND {active}{count_sql}"),
+        rusqlite::params_from_iter(count_params.iter()),
         |r| r.get(0),
     )?;
-    let mut cards:Vec<_>=db.prepare(&format!("SELECT {COLUMNS} {from} ORDER BY e.favorite DESC,e.updated_at DESC,e.id DESC LIMIT ?3 OFFSET ?4"))?
-       .query_map(params![false,query,PAGE_SIZE,offset],card)?.collect::<rusqlite::Result<_>>()?;
+    let limit_idx = list_params.len() + 1;
+    let offset_idx = list_params.len() + 2;
+    list_params.push((PAGE_SIZE as i64).into());
+    list_params.push((offset as i64).into());
+    let mut cards: Vec<_> = db
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM {scope} WHERE {condition} AND {active}{list_sql} ORDER BY e.favorite DESC,e.updated_at DESC,e.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        ))?
+        .query_map(rusqlite::params_from_iter(list_params.iter()), card)?
+        .collect::<rusqlite::Result<_>>()?;
     if published {
         for c in &mut cards {
             c.source.clear();
