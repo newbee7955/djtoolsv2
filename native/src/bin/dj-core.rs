@@ -26,8 +26,8 @@ fn find(name: &str) -> HWND {
 // arbitrary upgrade candidate from the external plugin catalog.
 fn bundled(id: &str) -> &'static str {
     match id {
-        "knowledge-base" => "2.11.4",
-        "remote-assist" => "2.10.6",
+        "knowledge-base" => "2.11.5",
+        "remote-assist" => "2.10.7",
         "samba-manager" => "2.11.4",
         "time-album" | "settings" => "2.10.4",
         "video-downloader" => "2.10.2",
