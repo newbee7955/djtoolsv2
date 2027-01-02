@@ -125,12 +125,18 @@ pub(super) fn snapshot(root: &Path, db: &Connection, target: &str) -> Result<usi
             .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
             .take(50)
             .collect::<String>();
+        let tag_list: Vec<&str> = tags
+            .lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut file = fs::File::create_new(dest.join(format!("{id}-{stem}.md")))?;
         write!(
             file,
-            "---\ntitle: {}\ncategory: {}\ntags: {tags}\n---\n\n{body}\n",
+            "---\ntitle: {}\ncategory: {}\ntags: {}\n---\n\n{body}\n",
             serde_json::to_string(&title)?,
-            serde_json::to_string(&category)?
+            serde_json::to_string(&category)?,
+            serde_json::to_string(&tag_list)?
         )?;
         count += 1;
     }

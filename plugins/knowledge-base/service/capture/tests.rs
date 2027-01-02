@@ -693,3 +693,87 @@ fn clipboard_windows_bitmap_is_normalized_before_archival() -> Result<()> {
     assert!(clipboard_png(vec![0; 18]).is_err());
     Ok(())
 }
+
+#[test]
+fn snapshot_serializes_tags_as_yaml_list() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("profile");
+    let out = temp.path().join("export");
+    fs::create_dir(&root)?;
+    fs::create_dir(&out)?;
+    let mut k = Knowledge::open(&root)?;
+    let c = k
+        .handle(Note::Capture(kb::Draft {
+            title: "快照测试".into(),
+            body: "内容".into(),
+            tags: vec!["标签甲".into(), "标签:乙".into()],
+            ..Default::default()
+        }))?
+        .selected
+        .unwrap();
+    k.handle(Note::Change {
+        id: c.id,
+        action: kb::Action::Publish,
+    })?;
+    let count = storage::snapshot(&root, &database(&root)?, out.to_str().unwrap())?;
+    assert_eq!(count, 1);
+    let dir = fs::read_dir(&out)?.next().unwrap()?.path();
+    let md_path = fs::read_dir(&dir)?.next().unwrap()?.path();
+    let md = fs::read_to_string(md_path)?;
+    assert!(md.contains("tags: [\"标签甲\",\"标签:乙\"]"), "{md}");
+    Ok(())
+}
+
+#[test]
+fn scan_supports_unified_office_formats_metadata_digest_and_skip_breakdown() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("profile");
+    let _kb = Knowledge::open(&root)?;
+    let docs = t.path().join("docs");
+    fs::create_dir(&docs)?;
+    for name in ["a.xlsb", "b.rtf", "c.odt", "d.odp"] {
+        fs::write(docs.join(name), "content")?;
+    }
+    fs::write(docs.join("bad.exe"), "blocked")?;
+    fs::write(docs.join(".hidden.md"), "hidden")?;
+    let big = docs.join("big.txt");
+    fs::File::create(&big)?.set_len(104_857_601)?;
+    let mut scan = Scan::default();
+    scan.collect(&root, vec![docs.to_string_lossy().into()])?;
+    for name in ["a.xlsb", "b.rtf", "c.odt", "d.odp"] {
+        let e = scan
+            .files
+            .iter()
+            .find(|e| e.path.ends_with(name))
+            .context(name)?;
+        assert!(!e.link_only, "{name} should be supported");
+    }
+    let big_entry = scan.files.iter().find(|e| e.path.ends_with("big.txt")).unwrap();
+    assert!(big_entry.hash.starts_with("metadata:") && big_entry.hash.matches(':').count() == 2, "{}", big_entry.hash);
+    assert!(scan.skip_reasons.blocked_ext >= 1);
+    assert!(scan.skip_reasons.hidden_or_link >= 1);
+    let summary = scan.skip_reasons.summary();
+    assert!(summary.contains("禁收扩展名") && summary.contains("隐藏或链接"), "{summary}");
+    Ok(())
+}
+
+#[test]
+fn preview_allows_text_between_512k_and_2m() -> Result<()> {
+    use super::preview::*;
+    use dj_studio::processing::{Recipe, Status};
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("library");
+    let _kb = Knowledge::open(&root)?;
+    let path = d.path().join("big.md");
+    let body = "a".repeat(700 * 1024);
+    fs::write(&path, &body)?;
+    let mut scan = Scan::default();
+    scan.collect(&root, vec![path.to_string_lossy().into()])?;
+    let parsed = parse(&scan.files[0], Recipe::Legacy, |_, _| {
+        Ok(serde_json::json!({"status":"text","text":body,"groups":[]}).to_string())
+    })?;
+    assert_eq!(parsed.status, Status::Text);
+    let (s_text, _) = structured(&serde_json::json!({"status":"text","text":body,"groups":[]}).to_string())?;
+    assert_eq!(s_text.len(), body.len());
+    Ok(())
+}

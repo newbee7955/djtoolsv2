@@ -136,7 +136,7 @@ pub(super) fn failures(
 ) -> Result<Vec<(String, Vec<u8>)>> {
     ensure!(latest(db,c.config.id)?==Some(run) && db.prepare("SELECT 1 FROM kb_connector_run WHERE run=? AND source_rev=? AND policy_rev=? AND finished IS NOT NULL AND NOT auth_blocked")?
         .exists(params![run,c.revision,rev])?,"来源或规则已变化，请重新增量预览");
-    let mut stmt=db.prepare("SELECT external,digest FROM kb_connector_item WHERE run=? AND status='失败' ORDER BY number LIMIT 50001")?;
+    let mut stmt=db.prepare("SELECT external,digest FROM kb_connector_item WHERE run=? AND status IN ('失败','已阻止','整理未完成','已中断') ORDER BY number LIMIT 50001")?;
     let rows = stmt
         .query_map([run], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
